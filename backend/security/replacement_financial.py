@@ -20,7 +20,7 @@ from security.models import AuditAction, AuditEvent
 
 from accounting.balances import EFFECTIVE_STATUSES, normal_balance_of
 from accounting.models import JournalLine
-from core.money import line_total, quantize_half_up
+from core.money import fx_equivalent, line_total, quantize_half_up
 from inventory.models import StockMovement, WarehouseInventoryAccount
 from inventory.stock import AVCO_DECIMALS, valuation_for
 from party_ledger.ledger import reconcile_party_ledger
@@ -214,17 +214,35 @@ def _financial_report():
                            # exact accounting carrying basis or GL tie-out.
                            "rounded_avco_extension_afn": None if average is None else _money(line_total(quantity, average))})
 
+    ledger = defaultdict(Decimal)
+    warehouse_lines = JournalLine.objects.filter(
+        entry__status__in=EFFECTIVE_STATUSES, account__code__in=inventory_codes
+    ).order_by("pk").values_list("account__code", "debit", "credit", "entry__currency__code",
+                                "entry__rate", "entry__rate_date", "entry__rate_direction",
+                                "entry__total_debit", "entry__afn_total")
+    for code, debit, credit, currency, rate, day, direction, total, afn_total in warehouse_lines.iterator():
+        if (not currency or rate is None or rate <= 0 or day is None
+                or direction != f"{currency}->AFN" or currency == "AFN" and rate != 1
+                or afn_total != fx_equivalent(total, rate)):
+            incomplete.add(code)
+            continue
+        signed = debit - credit
+        value = fx_equivalent(signed, rate)
+        # Only the journal-wide AFN equivalent is posted. A fractional cent
+        # on a partial line has no independently stored allocation.
+        if abs(signed) != total and value != signed * rate:
+            incomplete.add(code)
+        ledger[code] += value
+
     tie_out = []
     for code in sorted(inventory_codes):
-        rows = [r for r in account_rows if r["account_code"] == code]
-        gl = sum((Decimal(r["debit"]) - Decimal(r["credit"]) for r in rows
-                  if r["currency"] == "AFN"), Decimal("0"))
+        gl = ledger[code]
         basis = quantize_half_up(inventory_basis[code], 2)
-        comparable = not unmapped and code not in incomplete and all(r["currency"] == "AFN" for r in rows)
+        comparable = not unmapped and code not in incomplete
         tie_out.append({"account_code": code, "stock_basis_afn": _money(basis),
                         "ledger_afn": _money(gl), "comparable": comparable,
                         "difference_afn": _money(basis - gl) if comparable else None})
-    report = {"schema": "hesabdari.replacement-financial.v2",
+    report = {"schema": "hesabdari.replacement-financial.v3",
               "trial_by_currency": trial, "account_balances": account_rows,
               "party_balances": party_rows, "party_control_totals": controls,
               "stock_and_avco": stock_rows, "warehouse_gl": tie_out,

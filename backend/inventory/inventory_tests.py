@@ -1815,3 +1815,21 @@ class Stage6ConcurrencyTests(InventoryFixture, AuditTriggerAwareTransactionTestC
             40,
         )
         self.assertEqual(stock_for(self.product, self.warehouse), 10)
+
+class RecoveryWarehouseControlTests(InventoryFixture, TestCase):
+    def test_usd_opening_and_unrounded_cost_basis(self):
+        from security.replacement_financial import _financial_report
+
+        self._open(quantity=1000, unit_cost="1.00", currency=self.usd, rate="70", rate_date=self.day)
+        report = _financial_report()
+        control = next(row for row in report["warehouse_gl"] if row["account_code"] == "1410")
+        self.assertTrue(control["comparable"])
+        self.assertEqual(control["ledger_afn"], "70000.00")
+        self.assertEqual(control["difference_afn"], "0.00")
+
+        self._receive(quantity=1, unit_cost="70.04")
+        report = _financial_report()
+        control = next(row for row in report["warehouse_gl"] if row["account_code"] == "1410")
+        self.assertEqual(report["stock_and_avco"][0]["rounded_avco_extension_afn"], "70070.00")
+        self.assertEqual(control["stock_basis_afn"], "70070.04")
+        self.assertEqual(control["difference_afn"], "70.04")

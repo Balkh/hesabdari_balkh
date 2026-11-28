@@ -70,7 +70,7 @@ The unpublished staging service `collect_replacement_financial_report` is read-o
 
 An optional complete same-schema independently retained report can be compared exactly; a mismatch fails without changing financial data. Passing a report generated from the restored copy itself does not establish independent evidence. The extended real disposable restore test uses two currencies, party attribution, cash GL and stock with independently specified fixture expectations, checks exact match and mismatch denial and unchanged financial history. This is not an operator-facing source-report generator, complete document/stock valuation tie-out, or publication command. Production orchestrator, actual independent comparison and physical isolation/acceptance remain gates. CI pending. No migrations, libraries, background work or changes to normal accounting paths.
 
-### Source evidence and warehouse controls (report v2)
+### Source evidence and warehouse controls (report v3)
 
 At the source console, pause business writes for the backup interval. Run
 `python manage.py recovery_financial_digest --actor-username GM_NAME --record-source`.
@@ -87,8 +87,10 @@ After identity preparation, at the isolated staging console run
 A mismatch, unknown journal currency, incomplete party attribution, or
 unresolved warehouse comparison stops this check. Warehouse values use the
 unrounded canonical replay basis, summed per account and rounded once to AFN
-cents. Remapped accounts, absent mappings, foreign-currency warehouse lines
-and unresolved negative costs require review. A warehouse comparison excludes
+cents. Foreign-currency warehouse entries use the journal's historical conversion
+to AFN. Missing exchange evidence, fractional-cent allocations on partial
+journal lines, remapped accounts, absent mappings and unresolved negative
+costs require review. A warehouse comparison excludes
 goods still in transit. Matching documents establish preservation across the
 restore. The physical cash count, bank confirmation, source isolation,
 authority/freshness and final publication decision still require separate evidence.
