@@ -657,11 +657,54 @@ raise SystemExit(result)
             self.assertNotEqual(source_digest, source_financial_digest())
             Product.objects.filter(pk=product.pk).update(name=product.name)
         snapshot = verify_audit_chain()
-        with patch("security.replacement_financial.require_local_console"):
+        # Deterministically interleave a real independent database writer
+        # after report materialization but before the physical backup starts.
+        # This synthetic mutation intentionally bypasses application audit so
+        # the audit before/after check cannot mask a snapshot consistency bug.
+        writes = []
+        if connection.vendor == "sqlite":
+            original_snapshot = service._snapshot_sqlite
+            def concurrent_snapshot(path):
+                writer = sqlite3.connect(str(connection.settings_dict["NAME"]), timeout=0.05)
+                try:
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                        writer.execute("UPDATE products_product SET name = ? WHERE id = ?",
+                                       ["Concurrent change", product.pk])
+                    writer.rollback()
+                    writes.append("excluded")
+                    return original_snapshot(path)
+                finally:
+                    writer.close()
+            target_snapshot = "_snapshot_sqlite"
+        else:
+            import psycopg
+            original_snapshot = service._snapshot_postgresql
+            def concurrent_snapshot(path, *, snapshot_id=None):
+                self.assertTrue(snapshot_id)
+                db = connection.settings_dict
+                with psycopg.connect(dbname=db["NAME"], user=db["USER"], password=db["PASSWORD"],
+                                     host=db["HOST"] or "localhost", port=db["PORT"] or 5432,
+                                     connect_timeout=5, options="-c statement_timeout=5000") as writer:
+                    writer.execute("UPDATE products_product SET name = %s WHERE id = %s",
+                                   ["Concurrent change", product.pk])
+                writes.append("committed")
+                return original_snapshot(path, snapshot_id=snapshot_id)
+            target_snapshot = "_snapshot_postgresql"
+        with patch("security.replacement_financial.require_local_console"), patch.object(
+                service, target_snapshot, side_effect=concurrent_snapshot):
             backup = create_encrypted_database_backup(
                 self.root, provider=self.provider, retention_class="pre_upgrade",
                 include_financial_digest=True,
             )
+        self.assertEqual(writes, ["excluded" if connection.vendor == "sqlite" else "committed"])
+        if connection.vendor == "postgresql":
+            self.assertEqual(Product.objects.get(pk=product.pk).name, "Concurrent change")
+            with patch("security.replacement_financial.require_local_console"):
+                self.assertNotEqual(source_financial_digest(), source_digest)
+            Product.objects.filter(pk=product.pk).update(name=product.name)
+        else:
+            self.assertEqual(Product.objects.get(pk=product.pk).name, product.name)
+        print(f"ODR SNAPSHOT [{connection.vendor}]: independent writer {writes[0]}; original report bound to backup")
         self.assertEqual(backup["financial_report_sha256"], source_digest)
         self.assertEqual(backup["financial_report_schema"], "hesabdari.replacement-financial.v3")
         signed = verify_signed_checkpoint(backup["checkpoint_path"], provider=self.provider,
@@ -847,6 +890,21 @@ with patch("security.replacement_identity.require_local_console"):
                      compare_isolated_replacement="0"*64)
     except CommandError: pass
     else: raise AssertionError("incorrect source digest accepted")
+    strict = dict(actor_username=gm.username, accept_bound_replacement=data["source_digest"],
+                  checkpoint=data["checkpoint_path"], trusted_checkpoint_sha256=data["checkpoint_pin"],
+                  trusted_public_sha256=data["public_pin"])
+    call_command("recovery_financial_digest", **strict)
+    for changes in ({"trusted_checkpoint_sha256": "0"*64}, {"trusted_public_sha256": "0"*64},
+                    {"accept_bound_replacement": "0"*64}, {"checkpoint": None}):
+        try: call_command("recovery_financial_digest", **(strict | changes))
+        except CommandError: pass
+        else: raise AssertionError("invalid bound evidence accepted")
+    # Independently signed fixtures model incompatible evidence, not a trusted
+    # replacement signer. A valid signature does not bypass the chain or schema.
+    for invalid in data["invalid_manifests"]:
+        try: call_command("recovery_financial_digest", **(strict | invalid))
+        except CommandError: pass
+        else: raise AssertionError("incompatible signed evidence accepted")
     assert report["trial_by_currency"] == [
         {"currency": "AFN", "debit": "195.50", "credit": "195.50"},
         {"currency": "USD", "debit": "10.25", "credit": "10.25"}]
@@ -868,6 +926,16 @@ assert verify_audit_chain() == after
 connection.close()
 print("RESTORED GM: new MFA key, old session/owner revoked, rollback and financial history verified")
 """
+        invalid_manifests = []
+        for index, changes in enumerate((
+                {"financial_report_schema": "unsupported"},
+                {"chain_head_hash": "0"*64},
+                {"financial_report_sha256": "invalid"},
+                {"financial_report_schema": None},
+        )):
+            path = self.root / f"invalid-financial-{index}.json"
+            written = create_signed_checkpoint({**signed, **changes}, path, provider=self.provider)
+            invalid_manifests.append({"checkpoint": str(path), "trusted_checkpoint_sha256": written["sha256"]})
         seen = []
         def exercise(db):
             env = os.environ.copy()
@@ -875,7 +943,10 @@ print("RESTORED GM: new MFA key, old session/owner revoked, rollback and financi
             result = subprocess.run([sys.executable, "-c", child], input=json.dumps({
                 "database": db, "snapshot": snapshot, "owner": owner, "owner_row": owner_row.pk,
                 "assignment": assignment.pk, "party_id": party.pk, "product_id": product.pk,
-                "warehouse_id": warehouse.pk, "source_digest": source_digest}), env=env, capture_output=True, text=True, timeout=300)
+                "warehouse_id": warehouse.pk, "source_digest": source_digest,
+                "checkpoint_path": backup["checkpoint_path"], "checkpoint_pin": backup["checkpoint_sha256"],
+                "public_pin": metadata["trusted_public_sha256"], "invalid_manifests": invalid_manifests}),
+                env=env, capture_output=True, text=True, timeout=300)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("RESTORED GM:", result.stdout)
             seen.append(True)

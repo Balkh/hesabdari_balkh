@@ -450,7 +450,7 @@ def verify_audit_chain(*, using="default") -> dict:
         )
 
 
-def has_verified_replacement_preparation(gm_user, *, using="default") -> bool:
+def has_verified_replacement_preparation(gm_user, *, using="default", expected_checkpoint=None) -> bool:
     """Read the specific preparation marker only from a verified audit chain.
 
     Retain the verifier's serialization boundary through the marker query.
@@ -458,12 +458,19 @@ def has_verified_replacement_preparation(gm_user, *, using="default") -> bool:
     """
     with transaction.atomic(using=using):
         verify_audit_chain(using=using)
-        return AuditEvent.objects.using(using).filter(
+        markers = AuditEvent.objects.using(using).filter(
             entity="REPLACEMENT_IDENTITY_PREPARATION",
             action=AuditAction.ACCOUNT_EMERGENCY_RECOVERY,
             user_id=gm_user.pk,
             entity_id=str(gm_user.pk),
-        ).exists()
+        )
+        if expected_checkpoint is None:
+            return markers.exists()
+        # Strict acceptance requires one unambiguous marker recording the
+        # chain actually checked before credential recovery began.
+        states = list(markers.values_list("new_state", flat=True)[:2])
+        return (len(states) == 1 and isinstance(states[0], dict)
+                and states[0].get("restored_checkpoint") == expected_checkpoint)
 
 
 SQLITE_REPLACEMENT_GUARD_SQL = (

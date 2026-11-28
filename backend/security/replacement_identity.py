@@ -87,7 +87,8 @@ def prepare_replacement_identity(raw_owner_key, *, expected_checkpoint, expected
             new_state={"registry_sessions_retired": gm_revoked + other_sessions,
                        "django_sessions_removed": django_rows,
                        "historical_mfa_devices_retired": gm_disabled + old_devices,
-                       "employee_recovery_codes_retired": old_codes},
+                       "employee_recovery_codes_retired": old_codes,
+                       "restored_checkpoint": expected_checkpoint},
             reason="Isolated replacement preparation; source isolation attested; employee MFA policy preserved",
         )
     return gm, codes

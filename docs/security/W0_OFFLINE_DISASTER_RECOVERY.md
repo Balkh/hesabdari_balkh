@@ -127,3 +127,21 @@ provide snapshot binding. Old backups without signed financial evidence remain
 verifiable for disposable recovery, but do not satisfy the new bound-evidence
 requirement for future activation. No activation mechanism or physical-custody
 proof is added. Real dual-engine recovery test extended; CI pending.
+
+### Strict bound financial comparison (engineering candidate)
+
+After the independently pinned disposable verification and identity preparation,
+use `recovery_financial_digest --actor-username GM_NAME --accept-bound-replacement SOURCE_SHA256 --checkpoint PATH --trusted-checkpoint-sha256 CHECKPOINT_SHA256 --trusted-public-sha256 PUBLIC_SHA256`.
+All three digests must come from independent owner custody. The command verifies
+the exact signed manifest and public-key fingerprint without importing a private
+key, checks the selected chain against the single verified preparation marker,
+then compares the report schema and digest and enforces warehouse and party
+controls. Old preparation markers without the selected checkpoint are ineligible
+for this strict mode. Never derive the pins from the restored database or from
+an untrusted manifest. The earlier comparison command is diagnostic only.
+Cash/bank external evidence, source isolation, current owner authority, transit
+and operational reconciliation, and physical acceptance remain separate gates.
+No publication or activation is implemented. The extended dual-engine restore
+test interleaves a real independent writer after report creation; SQLite must
+exclude it and PostgreSQL must retain the exported snapshot despite its commit.
+Signed malformed, wrong-schema and wrong-chain evidence must fail. CI pending.

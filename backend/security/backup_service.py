@@ -379,10 +379,17 @@ def create_signed_checkpoint(
 def verify_signed_checkpoint(
     checkpoint_path: str | Path,
     *,
-    provider: BackupKeyProvider,
+    provider: BackupKeyProvider | None = None,
     trusted_checkpoint_sha256: str | None = None,
+    trusted_public_sha256: str | None = None,
 ) -> dict:
-    """Verify both the Ed25519 signature and the independently trusted public key."""
+    """Verify the signature using a provider or an independently pinned public key."""
+    if (provider is None) == (trusted_public_sha256 is None):
+        raise BackupError("exactly one checkpoint public trust source is required")
+    if trusted_public_sha256 is not None and (
+            not isinstance(trusted_public_sha256, str) or len(trusted_public_sha256) != 64
+            or any(c not in "0123456789abcdef" for c in trusted_public_sha256)):
+        raise BackupError("independent public key SHA-256 is malformed")
     # Pin the exact bytes used for signature verification, not a second read.
     # A public-key pin alone cannot distinguish older valid signed manifests.
     if trusted_checkpoint_sha256 is not None:
@@ -403,13 +410,16 @@ def verify_signed_checkpoint(
         public_bytes = base64.b64decode(envelope["public_key"], validate=True)
         signature = base64.b64decode(envelope["signature"], validate=True)
         key_id = payload["signing_key_id"]
-        trusted_public = provider.get_checkpoint_signing_public_key(key_id)
+        trusted_public = provider.get_checkpoint_signing_public_key(key_id) if provider is not None else None
     except Exception as exc:
         raise BackupError("audit checkpoint is malformed or its trust key is unavailable") from exc
     if len(public_bytes) != ED25519_KEY_BYTES or len(signature) != 64:
         raise BackupError("audit checkpoint signature envelope has invalid lengths")
-    if not hmac.compare_digest(public_bytes, trusted_public):
+    if provider is not None and not hmac.compare_digest(public_bytes, trusted_public):
         raise BackupError("audit checkpoint public key is not trusted by this key provider")
+    if trusted_public_sha256 is not None and not hmac.compare_digest(
+            hashlib.sha256(public_bytes).hexdigest(), trusted_public_sha256):
+        raise BackupError("audit checkpoint public key does not match independent fingerprint")
     if hashlib.sha256(public_bytes).hexdigest() != payload.get("signing_public_key_sha256"):
         raise BackupError("audit checkpoint public key fingerprint is invalid")
 

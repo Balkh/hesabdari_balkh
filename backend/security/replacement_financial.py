@@ -120,7 +120,7 @@ def financial_digest(report):
     return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
 
-def collect_replacement_financial_report(*, source_isolated, expected_report=None):
+def collect_replacement_financial_report(*, source_isolated, expected_report=None, expected_checkpoint=None):
     """Read prepared staging data; optionally compare an independent report.
 
     The expected report, if supplied, must be the full same-schema business
@@ -131,8 +131,8 @@ def collect_replacement_financial_report(*, source_isolated, expected_report=Non
     with _report_snapshot():
         gm = get_current_gm_for_local_operation().user
         assert_audit_trigger_schema()
-        if not has_verified_replacement_preparation(gm):
-            raise RecoveryReconciliationError("replacement identity preparation is not verified")
+        if not has_verified_replacement_preparation(gm, expected_checkpoint=expected_checkpoint):
+            raise RecoveryReconciliationError("replacement identity preparation is not verified for the selected checkpoint")
         if SecurityLoginSession.objects.filter(revoked_at__isnull=True).exists() or Session.objects.exists():
             raise RecoveryReconciliationError("replacement report requires no historical or live sessions")
 
