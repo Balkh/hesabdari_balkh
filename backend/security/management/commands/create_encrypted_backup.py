@@ -20,6 +20,8 @@ class Command(BaseCommand):
             default="daily",
         )
         parser.add_argument("--actor-username", required=True)
+        parser.add_argument("--include-financial-digest", action="store_true",
+                            help="Sign a financial digest from the same source database snapshot")
 
     def handle(self, *args, **options):
         actor = require_active_gm(options["actor_username"])
@@ -30,6 +32,7 @@ class Command(BaseCommand):
                 provider=provider,
                 actor=actor,
                 retention_class=options["retention_class"],
+                **({"include_financial_digest": True} if options["include_financial_digest"] else {}),
             )
         except (BackupError, BackupKeyUnavailable) as exc:
             raise CommandError(str(exc)) from None
@@ -43,3 +46,6 @@ class Command(BaseCommand):
             f"Covered chain head: {result['covered_head_hash']}\n"
             f"Retention class: {result['retention_class']}"
         ))
+        if options["include_financial_digest"]:
+            self.stdout.write(f"Source financial report schema: {result['financial_report_schema']}\n"
+                              f"Source financial SHA-256 (record independently with checkpoint): {result['financial_report_sha256']}")

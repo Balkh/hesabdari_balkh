@@ -93,6 +93,28 @@ def source_financial_digest():
         return financial_digest(_financial_report())
 
 
+@contextmanager
+def financial_backup_snapshot():
+    """Hold a source report and physical backup on the same committed snapshot."""
+    from django.conf import settings
+    if getattr(settings, "ERP_OFFLINE_REPLACEMENT_STAGING", False):
+        raise RecoveryReconciliationError("source evidence requires the source profile")
+    require_local_console()
+    if connection.vendor == "sqlite" and str(connection.transaction_mode).upper() != "IMMEDIATE":
+        raise RecoveryReconciliationError("financial backup requires SQLite IMMEDIATE transaction mode")
+    with _report_snapshot():
+        report = _financial_report()
+        snapshot_id = None
+        if connection.vendor == "postgresql":
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_export_snapshot()")
+                snapshot_id = cursor.fetchone()[0]
+        elif connection.vendor != "sqlite":
+            raise RecoveryReconciliationError("unsupported financial backup engine")
+        yield {"financial_report_schema": report["schema"],
+               "financial_report_sha256": financial_digest(report)}, snapshot_id
+
+
 def financial_digest(report):
     data = json.dumps(report, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(data.encode("utf-8")).hexdigest()

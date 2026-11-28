@@ -657,7 +657,17 @@ raise SystemExit(result)
             self.assertNotEqual(source_digest, source_financial_digest())
             Product.objects.filter(pk=product.pk).update(name=product.name)
         snapshot = verify_audit_chain()
-        backup = self._backup()
+        with patch("security.replacement_financial.require_local_console"):
+            backup = create_encrypted_database_backup(
+                self.root, provider=self.provider, retention_class="pre_upgrade",
+                include_financial_digest=True,
+            )
+        self.assertEqual(backup["financial_report_sha256"], source_digest)
+        self.assertEqual(backup["financial_report_schema"], "hesabdari.replacement-financial.v3")
+        signed = verify_signed_checkpoint(backup["checkpoint_path"], provider=self.provider,
+                                          trusted_checkpoint_sha256=backup["checkpoint_sha256"])
+        self.assertEqual(signed["financial_report_sha256"], source_digest)
+        self.assertEqual(signed["financial_report_schema"], backup["financial_report_schema"])
         live = verify_audit_chain()
         before_dbs = self._temporary_databases()
         bundle = self.root / "gm-recovery.hbr"
@@ -889,8 +899,11 @@ print("RESTORED GM: new MFA key, old session/owner revoked, rollback and financi
         with patch.object(service, target, side_effect=inspect):
             result = verify_offline_recovery(backup_path=backup["backup_path"], checkpoint_path=backup["checkpoint_path"],
                 bundle_path=bundle, recovery_secret=secret, trusted_public_sha256=metadata["trusted_public_sha256"],
-                vendor=connection.vendor, restore_database_config=pg)
+                vendor=connection.vendor, restore_database_config=pg,
+                trusted_checkpoint_sha256=backup["checkpoint_sha256"])
         self.assertTrue(result["valid"])
+        self.assertEqual(result["financial_report_sha256"], source_digest)
+        self.assertEqual(result["financial_report_schema"], backup["financial_report_schema"])
         self.assertEqual(seen, [True])
         self.assertEqual(self._temporary_databases(), before_dbs)
         self.assertEqual(verify_audit_chain(), live)
@@ -906,6 +919,16 @@ print("RESTORED GM: new MFA key, old session/owner revoked, rollback and financi
         print(f"ODR RESTORED GM [{connection.vendor}]: isolated identity, financial report comparison, failure rollback, source unchanged")
 
 
+
+    def test_financial_backup_rejects_staging_without_publication(self):
+        from django.test import override_settings
+        initial = verify_audit_chain()
+        with override_settings(ERP_OFFLINE_REPLACEMENT_STAGING=True):
+            with self.assertRaisesMessage(BackupError, "source evidence requires the source profile"):
+                create_encrypted_database_backup(self.root, provider=self.provider,
+                                                 include_financial_digest=True)
+        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertEqual(verify_audit_chain(), initial)
 
     def test_readiness_rejects_inconsistent_signed_financial_snapshot(self):
         from accounting.models import JournalEntry

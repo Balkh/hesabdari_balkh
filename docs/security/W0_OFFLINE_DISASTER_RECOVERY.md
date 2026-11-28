@@ -104,3 +104,26 @@ ledger rows in the evidence, duplicate controls and amount differences fail.
 Retain the original till counts, statements and reconciliations separately.
 The ERP currently has no independent per-till ledger. Comparing the totals
 cannot detect offsetting differences between two tills in the same currency.
+
+### Snapshot-bound financial evidence (engineering candidate)
+
+For recovery acceptance candidates, use the existing source backup command with
+`--include-financial-digest` from the local console. This opt-in mode derives
+and signs the V3 financial report SHA-256 and schema in the very same manifest
+as the encrypted artifact digest. SQLite holds an IMMEDIATE transaction while
+the separate read-only backup connection copies the committed database;
+PostgreSQL exports the report's repeatable-read snapshot and passes it to
+pg_dump. The existing audit-chain before/after check remains mandatory. No
+reporting overhead is added to ordinary backup or accounting paths.
+
+Independently retain the printed source financial digest, schema and exact
+checkpoint SHA-256 together, under owner custody, only after successful backup
+issuance. Use the independently pinned checkpoint during disposable recovery
+verification. The signed financial fields are metadata, not by themselves proof
+of reconciliation: the prepared replacement report must still match the
+independently retained digest, pass all controls, and use the same schema.
+The separate legacy source digest command remains diagnostic; it does not
+provide snapshot binding. Old backups without signed financial evidence remain
+verifiable for disposable recovery, but do not satisfy the new bound-evidence
+requirement for future activation. No activation mechanism or physical-custody
+proof is added. Real dual-engine recovery test extended; CI pending.

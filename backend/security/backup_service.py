@@ -513,7 +513,7 @@ def _snapshot_sqlite(destination: Path) -> None:
     os.chmod(destination, 0o600)
 
 
-def _snapshot_postgresql(destination: Path) -> None:
+def _snapshot_postgresql(destination: Path, *, snapshot_id: str | None = None) -> None:
     executable = getattr(settings, "ERP_PG_DUMP_COMMAND", None) or shutil.which("pg_dump")
     if not executable:
         raise BackupError("pg_dump is unavailable; refusing an unverified PostgreSQL backup")
@@ -533,6 +533,8 @@ def _snapshot_postgresql(destination: Path) -> None:
         str(db["USER"]),
         str(db["NAME"]),
     ]
+    if snapshot_id is not None:
+        args.insert(-1, f"--snapshot={snapshot_id}")
     with _postgres_password_file(db) as env:
         try:
             subprocess.run(
@@ -624,6 +626,7 @@ def create_encrypted_database_backup(
     provider: BackupKeyProvider,
     actor=None,
     retention_class: str = "daily",
+    include_financial_digest: bool = False,
 ) -> dict:
     """Create a consistent snapshot, encrypt it, sign its chain checkpoint and audit it."""
     if connection.in_atomic_block:
@@ -649,7 +652,24 @@ def create_encrypted_database_backup(
         snapshot_path = Path(temp_dir) / (
             "database.sqlite3" if connection.vendor == "sqlite" else "database.pgdump"
         )
-        if connection.vendor == "sqlite":
+        financial_evidence = {}
+        if include_financial_digest:
+            # Import lazily: the standalone offline verifier uses a dummy ORM.
+            from security.replacement_financial import financial_backup_snapshot
+            from security.recovery_readiness import RecoveryReconciliationError
+            from security.local_console import LocalConsoleRequiredError
+            try:
+                with financial_backup_snapshot() as (financial_evidence, snapshot_id):
+                    if connection.vendor == "sqlite":
+                        # The IMMEDIATE reservation excludes writers while the
+                        # separate read-only backup connection copies the DB.
+                        _snapshot_sqlite(snapshot_path)
+                    else:
+                        # pg_dump imports the report's exported MVCC snapshot.
+                        _snapshot_postgresql(snapshot_path, snapshot_id=snapshot_id)
+            except (RecoveryReconciliationError, LocalConsoleRequiredError) as exc:
+                raise BackupError(str(exc)) from None
+        elif connection.vendor == "sqlite":
             _snapshot_sqlite(snapshot_path)
         elif connection.vendor == "postgresql":
             _snapshot_postgresql(snapshot_path)
@@ -682,6 +702,7 @@ def create_encrypted_database_backup(
             "chain_event_count": before["event_count"],
             "chain_head_hash": before["head_hash"],
             "chain_last_event_id": before["last_event_id"],
+            **financial_evidence,
         }
         checkpoint = create_signed_checkpoint(
             checkpoint_payload,
@@ -712,6 +733,7 @@ def create_encrypted_database_backup(
         "covered_event_count": before["event_count"],
         "covered_head_hash": before["head_hash"],
         "retention_class": retention_class,
+        **financial_evidence,
     }
 
 
@@ -1000,6 +1022,15 @@ def verify_encrypted_database_backup(
         or (payload["chain_event_count"] == 0) != (payload["chain_last_event_id"] is None)
     ):
         raise BackupError("signed database backup manifest has invalid fields")
+    financial_evidence = {}
+    if "financial_report_schema" in payload or "financial_report_sha256" in payload:
+        schema = payload.get("financial_report_schema")
+        digest = payload.get("financial_report_sha256")
+        if (not isinstance(schema, str) or not schema
+                or not isinstance(digest, str) or len(digest) != 64
+                or any(c not in "0123456789abcdef" for c in digest)):
+            raise BackupError("signed financial report evidence is malformed")
+        financial_evidence = {"financial_report_schema": schema, "financial_report_sha256": digest}
     if expected_vendor is not None and payload["database_vendor"] != expected_vendor:
         raise BackupError("signed backup database engine does not match selected recovery engine")
     if restore_database_config is not None and expected_vendor != "postgresql":
@@ -1057,5 +1088,6 @@ def verify_encrypted_database_backup(
         "head_hash": result["head_hash"],
         "last_event_id": result["last_event_id"],
         "retention_class": payload["retention_class"],
+        **financial_evidence,
         **({"readiness": result["readiness"]} if include_readiness else {}),
     }
