@@ -938,3 +938,25 @@ print("RESTORED GM: new MFA key, old session/owner revoked, rollback and financi
         self.entry.refresh_from_db()
         self.assertEqual(self.entry.total_credit, Decimal("125.51"))
         print(f"ODR READINESS [{connection.vendor}]: authenticated inconsistent journal rejected; source unchanged and cleanup verified")
+
+
+class CashBankEvidenceTests(SimpleTestCase):
+    def test_independent_currency_controls(self):
+        from django.core.management.base import CommandError
+        from security.management.commands.recovery_financial_digest import check_cash_bank_evidence
+
+        ledger = [{"account_code": "1110", "currency": "USD", "balance": "12.50"},
+                  {"account_code": "1120", "currency": "AFN", "balance": "-80.00"}]
+        valid = "1110,USD,12.50\n1120,AFN,-80.00\n"
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "counts.csv"
+            for lines in (valid, "", valid.splitlines()[0], valid + "1110,USD,12.50\n",
+                          valid.replace("-80.00", "80.00"), valid.replace("12.50", "NaN"),
+                          valid.replace("USD", "AFN"), valid + "1110,ZZZ,0.00\n"):
+                with self.subTest(lines=lines):
+                    path.write_text("account_code,currency,balance\n" + lines, encoding="utf-8")
+                    if lines == valid:
+                        check_cash_bank_evidence(path, ledger, {"AFN", "USD"})
+                    else:
+                        with self.assertRaises(CommandError):
+                            check_cash_bank_evidence(path, ledger, {"AFN", "USD"})

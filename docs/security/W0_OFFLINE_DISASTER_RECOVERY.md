@@ -92,3 +92,13 @@ and unresolved negative costs require review. A warehouse comparison excludes
 goods still in transit. Matching documents establish preservation across the
 restore. The physical cash count, bank confirmation, source isolation,
 authority/freshness and final publication decision still require separate evidence.
+
+For cash and bank acceptance append `--cash-bank-evidence PATH.csv` to the
+replacement comparison. The UTF-8 header is `account_code,currency,balance`.
+For 1110 use independently counted cash across tills. For 1120 use reconciled
+bank statement totals as of the selected point, including documented timing
+items. Provide one signed decimal balance per account and currency. Missing
+ledger rows in the evidence, duplicate controls and amount differences fail.
+Retain the original till counts, statements and reconciliations separately.
+The ERP currently has no independent per-till ledger. Comparing the totals
+cannot detect offsetting differences between two tills in the same currency.
