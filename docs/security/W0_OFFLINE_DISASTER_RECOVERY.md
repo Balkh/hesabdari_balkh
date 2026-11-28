@@ -69,3 +69,26 @@ This does not establish that the source is physically offline, that independentl
 The unpublished staging service `collect_replacement_financial_report` is read-only, requires the existing isolated/local staging boundary, a verified GM preparation marker, no sessions, and intact audit trigger schema. It derives trial and account totals per transaction currency (legacy unknown stays separate), party balances and the existing party-ledger reconciliation control, and stock quantities plus the existing canonical AVCO including landed-cost layers. The rounded AVCO extension is explicitly NOT the exact carrying basis or a GL valuation reconciliation. Cash/bank GL accounts are included in account balances; physical cash master balances are not implemented in the existing domain. The report does not print credentials or names; local party/product/warehouse IDs and balances are sensitive business data and must remain under owner custody.
 
 An optional complete same-schema independently retained report can be compared exactly; a mismatch fails without changing financial data. Passing a report generated from the restored copy itself does not establish independent evidence. The extended real disposable restore test uses two currencies, party attribution, cash GL and stock with independently specified fixture expectations, checks exact match and mismatch denial and unchanged financial history. This is not an operator-facing source-report generator, complete document/stock valuation tie-out, or publication command. Production orchestrator, actual independent comparison and physical isolation/acceptance remain gates. CI pending. No migrations, libraries, background work or changes to normal accounting paths.
+
+### Source evidence and warehouse controls (report v2)
+
+At the source console, pause business writes for the backup interval. Run
+`python manage.py recovery_financial_digest --actor-username GM_NAME --record-source`.
+Retain the printed SHA-256 independently with the corresponding signed manifest
+digest, date, and current owner-key record. Use the same software revision on
+both machines. A digest from a later business day cannot establish the earlier
+recovery point. The digest covers per-currency balances, warehouse valuation,
+and ordered concrete fields of business models, including drafts, posted
+documents, allocations and reversals. Collection reads a consistent database
+snapshot and runs only on demand.
+
+After identity preparation, at the isolated staging console run
+`python manage.py recovery_financial_digest --actor-username GM_NAME --compare-isolated-replacement SOURCE_SHA256`.
+A mismatch, unknown journal currency, incomplete party attribution, or
+unresolved warehouse comparison stops this check. Warehouse values use the
+unrounded canonical replay basis, summed per account and rounded once to AFN
+cents. Remapped accounts, absent mappings, foreign-currency warehouse lines
+and unresolved negative costs require review. A warehouse comparison excludes
+goods still in transit. Matching documents establish preservation across the
+restore. The physical cash count, bank confirmation, source isolation,
+authority/freshness and final publication decision still require separate evidence.

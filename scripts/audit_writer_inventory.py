@@ -40,6 +40,7 @@ REVIEWED_MODEL_ACCESS = {
     "security/audit_chain.py",  # Single event writer and verifier.
     "security/audit_chain_signals.py",  # Empty-ledger genesis initialization.
     "security/audit_views.py",  # Verified read/export.
+    "security/replacement_financial.py",  # Read historical warehouse mapping changes.
     "security/backup_service.py",  # Read-only restored snapshot verification.
     "accounting/management/commands/bootstrap_fresh_database.py",  # Marker reads.
 }

@@ -40,16 +40,19 @@ def stock_for(product, warehouse):
 
 def avco_for(product, warehouse):
     """4dp AVCO in AFN, including posted late landed-cost valuation layers."""
-    # Landed costs are immutable overlays on the movement history. Once a
-    # landed-cost document is posted, the same chronological replay used by
-    # its posting service must drive future issue/transfer costs as well.
-    from purchases.landed_cost_posting import effective_avco_for_product_warehouse
+    quantity, cost = valuation_for(product, warehouse)
+    if quantity <= 0:
+        return None
+    return quantize_half_up(cost / quantity, AVCO_DECIMALS)
 
-    has_landed_cost, effective_average = effective_avco_for_product_warehouse(
-        product, warehouse
-    )
-    if has_landed_cost:
-        return effective_average
+
+def valuation_for(product, warehouse):
+    """Return quantity and unrounded AFN cost basis from the canonical replay."""
+    from purchases.landed_cost_posting import effective_valuation_for_product_warehouse
+
+    layered = effective_valuation_for_product_warehouse(product, warehouse)
+    if layered is not None:
+        return layered
 
     quantity = 0
     cost = Decimal("0")
@@ -84,6 +87,4 @@ def avco_for(product, warehouse):
                     cost = Decimal("0")
             else:
                 quantity -= taken
-    if quantity <= 0:
-        return None
-    return quantize_half_up(cost / quantity, AVCO_DECIMALS)
+    return quantity, cost

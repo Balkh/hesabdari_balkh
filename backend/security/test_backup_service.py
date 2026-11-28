@@ -611,6 +611,12 @@ raise SystemExit(result)
             category=Category.objects.create(name="Recovery AVCO"),
             primary_uom=UnitOfMeasure.objects.create(name="Piece"))
         warehouse = Warehouse.objects.create(name="Recovery AVCO")
+        from inventory.models import WarehouseInventoryAccount
+        stock_account = Account.objects.create(code="1410", name="Warehouse", account_type=AccountType.ASSET)
+        WarehouseInventoryAccount.objects.create(warehouse=warehouse, account=stock_account)
+        post_journal(number="JE-1405-99003", posting_date="2026-09-06", currency=afn,
+            description="Fixture warehouse control", lines=[
+                {"account": stock_account, "debit": "70.00"}, {"account": cash, "credit": "70.00"}])
         common = dict(product=product, warehouse=warehouse, currency=afn,
                       movement_date="2026-09-06", rate_date="2026-09-06", rate=1,
                       unit_cost=10, unit_cost_afn=10)
@@ -644,6 +650,12 @@ raise SystemExit(result)
             created_at=now, last_seen_at=now, idle_expires_at=now+timedelta(minutes=15),
             absolute_expires_at=now+timedelta(hours=12), mfa_verified_at=now)
         Session.objects.create(session_key="odr-historical", session_data="synthetic", expire_date=now+timedelta(hours=12))
+        from security.replacement_financial import source_financial_digest
+        with patch("security.replacement_financial.require_local_console"):
+            source_digest = source_financial_digest()
+            Product.objects.filter(pk=product.pk).update(name="Changed with unchanged balances")
+            self.assertNotEqual(source_digest, source_financial_digest())
+            Product.objects.filter(pk=product.pk).update(name=product.name)
         snapshot = verify_audit_chain()
         backup = self._backup()
         live = verify_audit_chain()
@@ -813,15 +825,27 @@ after = verify_audit_chain()
 assert after["event_count"] == before["event_count"] + 3
 with patch("security.replacement_identity.require_local_console"):
     report = collect_replacement_financial_report(source_isolated=True)
+    from security.replacement_financial import financial_digest
+    assert financial_digest(report) == data["source_digest"]
+    assert report["warehouse_gl"][0] == {"account_code": "1410", "stock_basis_afn": "70.00",
+        "ledger_afn": "70.00", "comparable": True, "difference_afn": "0.00"}
+    from django.core.management import call_command, CommandError
+    call_command("recovery_financial_digest", actor_username=gm.username,
+                 compare_isolated_replacement=data["source_digest"])
+    try:
+        call_command("recovery_financial_digest", actor_username=gm.username,
+                     compare_isolated_replacement="0"*64)
+    except CommandError: pass
+    else: raise AssertionError("incorrect source digest accepted")
     assert report["trial_by_currency"] == [
-        {"currency": "AFN", "debit": "125.50", "credit": "125.50"},
+        {"currency": "AFN", "debit": "195.50", "credit": "195.50"},
         {"currency": "USD", "debit": "10.25", "credit": "10.25"}]
     assert report["party_balances"] == [{"currency": "USD", "party_id": data["party_id"],
         "balance_type": "RECEIVABLE", "debit": "10.25", "credit": "0.00", "balance": "10.25", "line_count": 1}]
     assert all(row["reconciled"] for row in report["party_control_totals"])
     assert report["stock_and_avco"] == [{"product_id": data["product_id"], "warehouse_id": data["warehouse_id"],
-        "quantity": 7, "avco_afn": "10.0000", "rounded_avco_extension_afn": "70.00"}]
-    assert next(row for row in report["account_balances"] if row["account_code"] == "1110")["balance"] == "-10.25"
+        "basis_afn": "70.0000", "quantity": 7, "avco_afn": "10.0000", "rounded_avco_extension_afn": "70.00"}]
+    assert next(row for row in report["account_balances"] if row["account_code"] == "1110" and row["currency"] == "USD")["balance"] == "-10.25"
     assert report["unattributed_party_lines"] == report["unknown_currency_lines"] == 0
     assert collect_replacement_financial_report(source_isolated=True, expected_report=report) == report
     try: collect_replacement_financial_report(source_isolated=True, expected_report={**report, "unknown_currency_lines": 1})
@@ -841,7 +865,7 @@ print("RESTORED GM: new MFA key, old session/owner revoked, rollback and financi
             result = subprocess.run([sys.executable, "-c", child], input=json.dumps({
                 "database": db, "snapshot": snapshot, "owner": owner, "owner_row": owner_row.pk,
                 "assignment": assignment.pk, "party_id": party.pk, "product_id": product.pk,
-                "warehouse_id": warehouse.pk}), env=env, capture_output=True, text=True, timeout=300)
+                "warehouse_id": warehouse.pk, "source_digest": source_digest}), env=env, capture_output=True, text=True, timeout=300)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("RESTORED GM:", result.stdout)
             seen.append(True)
