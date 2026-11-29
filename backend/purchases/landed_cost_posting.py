@@ -959,13 +959,15 @@ def post_landed_cost(*, cost_document, user=None):
 
 
 def effective_avco_for_product_warehouse(product, warehouse):
-    """Return (has_posted_landed_cost, effective_AVCO) for existing cost layers.
+    state = effective_valuation_for_product_warehouse(product, warehouse)
+    if state is None:
+        return False, None
+    quantity, basis = state
+    return True, _q4(basis / Decimal(quantity)) if quantity > 0 else None
 
-    This is the read-side counterpart of posting: it replays the exact same
-    stock history with posted landed-cost layers included, while never editing
-    StockMovement snapshots. When no landed costs exist, the caller should use
-    the original lightweight AVCO implementation.
-    """
+
+def effective_valuation_for_product_warehouse(product, warehouse):
+    """Return replayed quantity and basis when posted landed-cost layers exist."""
     product_id = getattr(product, "pk", product)
     warehouse_id = getattr(warehouse, "pk", warehouse)
     allocations = list(LandedCostAllocation.objects.filter(
@@ -976,7 +978,7 @@ def effective_avco_for_product_warehouse(product, warehouse):
         "cost_document__cost_date", "id"
     ))
     if not allocations:
-        return False, None
+        return None
     line_ids = sorted({row.purchase_line_id for row in allocations})
     lines = list(PurchaseLine.objects.filter(pk__in=line_ids).select_related(
         "purchase", "purchase__warehouse", "product"
@@ -994,14 +996,11 @@ def effective_avco_for_product_warehouse(product, warehouse):
             movement = _source_movement(line, lock=False)
             dates.append(movement.movement_date)
     if not dates:
-        return True, None
+        return 0, Decimal("0")
     movements, _baseline, revised, _before, final_state, _pairs = _simulate_product(
         product_id, extra, extra, min(dates), strict=False
     )
-    quantity, basis = final_state.get(warehouse_id, [0, Decimal("0")])
-    if quantity <= 0:
-        return True, None
-    return True, _q4(basis / Decimal(quantity))
+    return tuple(final_state.get(warehouse_id, (0, Decimal("0"))))
 
 
 def _lot_for_read(line):
