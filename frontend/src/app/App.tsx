@@ -1,27 +1,119 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import type { FormEvent } from "react";
 import { BrowserRouter, Link, Route, Routes } from "react-router-dom";
-import { getHealth } from "../services/api";
+import { ApiRequestError, getCurrentUser, login, logout } from "../services/api";
+import type { CurrentUser, LoginInput } from "../services/api";
 import { translations, type Language } from "../i18n/translations";
 import { tokens } from "../theme/tokens";
-import { Button, Card, StatusBadge } from "../components";
+import { Button, Card } from "../components";
+import { FiscalPeriodsPage, LandedCostsPage } from "../pages/OperationalLists";
 
-function FoundationHome({ language, setLanguage }: { language: Language; setLanguage: (value: Language) => void }) {
+type Session = { state: "checking" } | { state: "guest" } | { state: "unavailable" } | { state: "authenticated"; user: CurrentUser };
+const fieldStyle = { padding: tokens.spacing.sm, border: "1px solid " + tokens.colors.border, borderRadius: tokens.radius.sm, width: "100%", boxSizing: "border-box" as const };
+
+function LoginForm({ language, onSuccess, onCheck }: { language: Language; onSuccess: (user: CurrentUser) => void; onCheck: () => void }) {
   const t = translations[language];
-  const [backendStatus, setBackendStatus] = useState(language === "fa" ? "در حال بررسی…" : "Checking…");
-  useEffect(() => {
-    getHealth().then((health) => setBackendStatus(`${health.status} / ${health.database}`))
-      .catch(() => setBackendStatus(language === "fa" ? "اتصال برقرار نیست" : "Not connected"));
-  }, [language]);
-  return <Card>
-    <Button variant="secondary" onClick={() => setLanguage(language === "fa" ? "en" : "fa")} style={{ float: t.dir === "rtl" ? "left" : "right" }}>{language === "fa" ? "English" : "دری"}</Button>
-    <div style={{ paddingTop: "2rem" }}><p style={{ color: tokens.colors.primary, fontWeight: 700 }}>PHASE 1 · FOUNDATION</p><h1>{t.title}</h1><p style={{ color: tokens.colors.muted }}>{t.subtitle}</p><p>✓ React · TypeScript · Design Tokens · RTL/LTR · i18n</p><p>Backend: <strong>{backendStatus}</strong> <StatusBadge status={backendStatus.startsWith("ok") ? "success" : "warning"} /></p><Link to="/about">Foundation details</Link></div>
-  </Card>;
+  const [username, setUsername] = useState("");
+  const [recovery, setRecovery] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const locked = useRef(false);
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (locked.current) return;
+    const form = event.currentTarget;
+    const values = new FormData(form);
+    const input: LoginInput = { username, password: String(values.get("password") ?? "") };
+    const code = String(values.get("verification") ?? "").trim();
+    if (code) input[recovery ? "recovery_code" : "totp_code"] = code;
+    form.reset(); // Do not retain passwords or verification codes in React state.
+    locked.current = true;
+    setBusy(true);
+    setError(null);
+    try { onSuccess(await login(input)); }
+    catch (e) {
+      const key = e instanceof ApiRequestError ? e.code : "";
+      const message = key === "mfa_verification_required" ? t.mfaRequired :
+        key === "mfa_enrollment_required" ? t.enrollment :
+        key === "gm_recovery_local_only" ? t.localRecovery :
+        key === "authentication_rate_limited" || (e instanceof ApiRequestError && e.status === 429) ? t.rate :
+        key === "session_limit_or_registry_unavailable" ? t.sessionLimit :
+        key === "invalid_credentials" ? t.invalid : t.unavailable;
+      setError(message);
+    } finally { locked.current = false; setBusy(false); }
+  }
+  return <Card><h1>{t.login}</h1><p>{t.mfaHelp}</p>
+    <form onSubmit={submit} style={{ display: "grid", gap: tokens.spacing.md, maxWidth: 420 }}>
+      <label>{t.username}<input style={fieldStyle} name="username" autoComplete="username" value={username} onChange={e => setUsername(e.target.value)} required disabled={busy}/></label>
+      <label>{t.password}<input style={fieldStyle} name="password" type="password" autoComplete="current-password" required disabled={busy}/></label>
+      <label><input type="checkbox" checked={recovery} onChange={e => setRecovery(e.target.checked)} disabled={busy}/> {t.useRecovery}</label>
+      <label>{recovery ? t.recovery : t.mfa}<input key={String(recovery)} style={fieldStyle} name="verification" type="password" autoComplete="one-time-code" inputMode={recovery ? "text" : "numeric"} disabled={busy}/></label>
+      {error && <p role="alert" style={{ color: tokens.colors.danger }}>{error}</p>}
+      <Button type="submit" disabled={busy}>{busy ? t.loading : t.login}</Button>
+      <Button type="button" variant="secondary" disabled={busy} onClick={onCheck}>{t.retry}</Button>
+    </form></Card>;
 }
-
-function About() { return <section style={{ maxWidth: 900, margin: "0 auto", background: tokens.colors.surface, borderRadius: tokens.radius.md, padding: "2rem" }}><h1>Application Foundation</h1><p>Business modules will be added only after their approved domain contracts.</p><Link to="/">Back to dashboard</Link></section>; }
 
 export function App() {
   const [language, setLanguage] = useState<Language>("fa");
+  const [session, setSession] = useState<Session>({ state: "checking" });
+  const [check, setCheck] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [logoutError, setLogoutError] = useState(false);
+  const lock = useRef(false);
   const t = translations[language];
-  return <BrowserRouter><main dir={t.dir} style={{ minHeight: "100vh", background: tokens.colors.background, color: tokens.colors.text, fontFamily: "Tahoma, sans-serif", padding: tokens.spacing.lg }}><Routes><Route path="/" element={<FoundationHome language={language} setLanguage={setLanguage} />} /><Route path="/about" element={<About />} /></Routes></main></BrowserRouter>;
+  function recheck() {
+    setLogoutError(false);
+    setSession({ state: "checking" });
+    setCheck(n => n + 1);
+  }
+  useEffect(() => {
+    const controller = new AbortController();
+    getCurrentUser(controller.signal).then(user => {
+      if (!controller.signal.aborted) setSession({ state: "authenticated", user });
+    }).catch(error => {
+      if (controller.signal.aborted) return;
+      setSession({ state: error instanceof ApiRequestError && [401, 403].includes(error.status) ? "guest" : "unavailable" });
+    });
+    return () => controller.abort();
+  }, [check]);
+  async function signOut() {
+    if (lock.current) return;
+    lock.current = true;
+    setBusy(true);
+    setLogoutError(false);
+    try { await logout(); setSession({ state: "guest" }); }
+    catch { setLogoutError(true); }
+    finally { lock.current = false; setBusy(false); }
+  }
+  return <BrowserRouter><main dir={t.dir} lang={language} style={{ minHeight: "100vh", background: tokens.colors.background, color: tokens.colors.text, fontFamily: "Tahoma, sans-serif", padding: tokens.spacing.lg }}>
+    <header style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: tokens.spacing.md }}>
+      <h1>{t.title}</h1><Button variant="secondary" onClick={() => setLanguage(language === "fa" ? "en" : "fa")}>{language === "fa" ? "English" : "دری"}</Button>
+    </header>
+    {session.state === "checking" ? <p role="status">{t.loading}</p> :
+      session.state === "unavailable" ? <Card><p role="alert">{t.unavailable}</p><Button onClick={recheck}>{t.retry}</Button></Card> :
+      session.state === "guest" ? <LoginForm language={language} onSuccess={user => setSession({ state: "authenticated", user })} onCheck={recheck}/> :
+      <>
+        <Card>
+          <div style={{ display: "flex", gap: tokens.spacing.md, flexWrap: "wrap", alignItems: "center" }}>
+            <span>{t.signedIn}: <b dir="auto">{session.user.username}</b></span>
+            <Button variant="secondary" onClick={recheck} disabled={busy}>{t.retry}</Button>
+            <Button onClick={signOut} disabled={busy}>{t.logout}</Button>
+          </div>
+          {logoutError && <p role="alert">{t.logoutFailed}</p>}
+          <nav style={{ display: "flex", gap: tokens.spacing.md, flexWrap: "wrap", marginTop: tokens.spacing.md }}>
+            <Link to="/">{t.home}</Link><Link to="/periods">{t.periods}</Link><Link to="/landed-costs">{t.landed}</Link><Link to="/about">{t.about}</Link>
+          </nav>
+        </Card>
+        <div style={{ marginTop: tokens.spacing.md }}>
+          <Routes>
+            <Route path="/" element={<Card><h2>{t.welcome}</h2><p>{t.limited}</p></Card>}/>
+            <Route path="/periods" element={<FiscalPeriodsPage language={language}/>}/>
+            <Route path="/landed-costs" element={<LandedCostsPage language={language}/>}/>
+            <Route path="/about" element={<Card><h2>{t.about}</h2><p>{t.subtitle}</p><p>{t.limited}</p></Card>}/>
+            <Route path="*" element={<Card><Link to="/">{t.home}</Link></Card>}/>
+          </Routes>
+        </div>
+      </>}
+  </main></BrowserRouter>;
 }
