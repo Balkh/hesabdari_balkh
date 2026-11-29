@@ -7,6 +7,7 @@ import { translations, type Language } from "../i18n/translations";
 import { tokens } from "../theme/tokens";
 import { Button, Card } from "../components";
 import { FiscalPeriodsPage, LandedCostsPage } from "../pages/OperationalLists";
+import { workspaceVisible } from "./workspaceVisibility";
 
 type Session = { state: "checking" } | { state: "guest" } | { state: "unavailable" } | { state: "authenticated"; user: CurrentUser };
 const fieldStyle = { padding: tokens.spacing.sm, border: "1px solid " + tokens.colors.border, borderRadius: tokens.radius.sm, width: "100%", boxSizing: "border-box" as const };
@@ -93,14 +94,18 @@ export function App() {
     {session.state === "checking" ? <p role="status">{t.loading}</p> :
       session.state === "unavailable" ? <Card><p role="alert">{t.unavailable}</p><Button onClick={recheck}>{t.retry}</Button></Card> :
       session.state === "guest" ? <LoginForm language={language} onSuccess={user => setSession({ state: "authenticated", user })} onCheck={recheck}/> :
-      <>
+      !workspaceVisible(busy, logoutError) ? <Card>
+        {busy ? <p role="status">{t.loading}</p> : <>
+          <p role="alert">{t.logoutFailed}</p>
+          <Button onClick={signOut}>{t.logout}</Button> <Button variant="secondary" onClick={recheck}>{t.retry}</Button>
+        </>}
+      </Card> : <>
         <Card>
           <div style={{ display: "flex", gap: tokens.spacing.md, flexWrap: "wrap", alignItems: "center" }}>
             <span>{t.signedIn}: <b dir="auto">{session.user.username}</b></span>
             <Button variant="secondary" onClick={recheck} disabled={busy}>{t.retry}</Button>
             <Button onClick={signOut} disabled={busy}>{t.logout}</Button>
           </div>
-          {logoutError && <p role="alert">{t.logoutFailed}</p>}
           <nav style={{ display: "flex", gap: tokens.spacing.md, flexWrap: "wrap", marginTop: tokens.spacing.md }}>
             <Link to="/">{t.home}</Link><Link to="/periods">{t.periods}</Link><Link to="/landed-costs">{t.landed}</Link><Link to="/about">{t.about}</Link>
           </nav>

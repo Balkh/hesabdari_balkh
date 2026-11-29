@@ -97,3 +97,14 @@ test('development proxy binds to loopback without broad host or CORS trust', asy
   assert.match(source, /cors:\s*false/);
   assert.match(source, /strictPort:\s*true/);
 });
+
+test('financial workspace is hidden during pending and unconfirmed logout', async () => {
+  const { workspaceVisible } = await import('../src/app/workspaceVisibility.ts');
+  assert.equal(workspaceVisible(false, false), true);
+  assert.equal(workspaceVisible(true, false), false);
+  assert.equal(workspaceVisible(false, true), false);
+  assert.equal(workspaceVisible(true, true), false);
+  const source = await read('../src/app/App.tsx');
+  assert.match(source, /!workspaceVisible\(busy, logoutError\) \? <Card>/);
+  assert.ok(source.indexOf('!workspaceVisible(busy, logoutError)') < source.indexOf('<Routes>'));
+});
