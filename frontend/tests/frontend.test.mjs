@@ -51,7 +51,7 @@ test('real API client sends same-origin CSRF requests and verifies admitted sess
   globalThis.fetch = async (path, init) => {
     requests.push({ path, init });
     const result = responder(path);
-    return new Response(JSON.stringify(result.body ?? result), { status: result.status ?? 200 });
+    return new Response(JSON.stringify(result.body ?? result), { status: typeof result.status === 'number' ? result.status : 200 });
   };
   try {
     assert.deepEqual(await login({ username: 'fixture', password: 'synthetic', totp_code: '123456' }), user);
