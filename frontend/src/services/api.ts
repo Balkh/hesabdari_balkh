@@ -47,10 +47,11 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return data as T;
 }
 
-async function post<T>(path: string, input: object): Promise<T> {
-  await request("/security/csrf/");
+async function post<T>(path: string, input: object, signal?: AbortSignal, method: "POST" | "PATCH" = "POST"): Promise<T> {
+  await request("/security/csrf/", { signal });
+  signal?.throwIfAborted();
   return request<T>(path, {
-    method: "POST",
+    method, signal,
     headers: { "Content-Type": "application/json", "X-CSRFToken": csrfToken() },
     body: JSON.stringify(input),
   });
@@ -96,4 +97,82 @@ export async function getLandedCosts(signal?: AbortSignal): Promise<LandedCost[]
   return checkedList<LandedCost>(await request("/purchases/landed-costs/", { signal }), row =>
     Number.isSafeInteger(row.id) && typeof row.is_reversed === "boolean" &&
     [row.document_number, row.payee_name, row.cost_date, row.currency_code, row.amount, row.afn_amount, row.status].every(v => typeof v === "string"));
+}
+
+export type PartySummary = {
+  id: number; name: string; name_fa: string;
+  is_customer: boolean; is_supplier: boolean; is_active: boolean;
+};
+export type PartyDetail = PartySummary & { phone?: string; address?: string; note?: string };
+export type PartyInput = {
+  name: string; name_fa: string; is_customer: boolean; is_supplier: boolean;
+  phone: string; address: string; note: string;
+};
+export type PartyQuery = {
+  q?: string; role?: "customer" | "supplier" | "both"; active?: "true" | "false";
+  page: number; page_size: number;
+};
+export type PartyPageResult = { count: number; page: number; page_size: number; results: PartySummary[] };
+
+function invalidPartyResponse(): never { throw new ApiRequestError(200, "invalid_response"); }
+function partyRecord(data: unknown): Record<string, unknown> {
+  if (!data || typeof data !== "object" || Array.isArray(data)) invalidPartyResponse();
+  return data as Record<string, unknown>;
+}
+function positiveId(id: unknown): id is number {
+  return typeof id === "number" && Number.isSafeInteger(id) && id > 0;
+}
+function checkedPartySummary(data: unknown): PartySummary {
+  const r = partyRecord(data);
+  if (!positiveId(r.id) || typeof r.name !== "string" || !r.name.trim() || typeof r.name_fa !== "string" ||
+      typeof r.is_customer !== "boolean" || typeof r.is_supplier !== "boolean" ||
+      typeof r.is_active !== "boolean" || !(r.is_customer || r.is_supplier)) invalidPartyResponse();
+  return { id: r.id, name: r.name, name_fa: r.name_fa, is_customer: r.is_customer,
+    is_supplier: r.is_supplier, is_active: r.is_active };
+}
+function checkedPartyDetail(data: unknown): PartyDetail {
+  const r = partyRecord(data);
+  const summary = checkedPartySummary(r);
+  const fields = [r.phone, r.address, r.note];
+  if (fields.every(v => v === undefined)) return summary;
+  if (typeof r.phone !== "string" || typeof r.address !== "string" || typeof r.note !== "string")
+    invalidPartyResponse();
+  return { ...summary, phone: r.phone, address: r.address, note: r.note };
+}
+export async function getParties(query: PartyQuery, signal?: AbortSignal): Promise<PartyPageResult> {
+  const params = new URLSearchParams({ page: String(query.page), page_size: String(query.page_size) });
+  if (query.q) params.set("q", query.q);
+  if (query.role) params.set("role", query.role);
+  if (query.active) params.set("active", query.active);
+  const r = partyRecord(await request("/parties/?" + params.toString(), { signal }));
+  if (typeof r.count !== "number" || !Number.isSafeInteger(r.count) || r.count < 0 ||
+      !positiveId(r.page) || !positiveId(r.page_size) || r.page !== query.page || r.page_size !== query.page_size ||
+      r.page_size > 100 || !Array.isArray(r.results) || r.results.length > r.page_size ||
+      r.results.length > r.count) invalidPartyResponse();
+  const results = r.results.map(checkedPartySummary);
+  if (new Set(results.map(row => row.id)).size !== results.length) invalidPartyResponse();
+  return { count: r.count, page: r.page, page_size: r.page_size, results };
+}
+function partyPath(id: number): string {
+  if (!positiveId(id)) throw new ApiRequestError(0, "invalid_party_id");
+  return "/parties/" + id + "/";
+}
+export async function getParty(id: number, signal?: AbortSignal): Promise<PartyDetail> {
+  const result = checkedPartyDetail(await request(partyPath(id), { signal }));
+  if (result.id !== id) invalidPartyResponse();
+  return result;
+}
+function checkedPartyMutation(data: unknown, expectedId?: number): number {
+  const r = partyRecord(data);
+  if (!positiveId(r.id) || (expectedId !== undefined && r.id !== expectedId)) invalidPartyResponse();
+  return r.id;
+}
+export async function createParty(input: PartyInput, signal?: AbortSignal): Promise<number> {
+  return checkedPartyMutation(await post("/parties/", input, signal));
+}
+export async function updateParty(id: number, input: Partial<PartyInput>, signal?: AbortSignal): Promise<number> {
+  return checkedPartyMutation(await post(partyPath(id), input, signal, "PATCH"), id);
+}
+export async function setPartyActive(id: number, is_active: boolean, reason: string, signal?: AbortSignal): Promise<number> {
+  return checkedPartyMutation(await post(partyPath(id) + "active/", { is_active, reason }, signal), id);
 }

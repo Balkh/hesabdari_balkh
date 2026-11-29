@@ -1,0 +1,159 @@
+// Actual Chromium + real Django/SQLite + Vite. No transport stubs.
+// Uses the hosted runner's installed Chrome and Node's native WebSocket.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+const evidence = process.env.ERP_BROWSER_EVIDENCE;
+assert.ok(evidence, 'isolated evidence directory required');
+const profile = await mkdtemp(join(tmpdir(), 'erp-party-chrome-'));
+const chrome = spawn(process.env.CHROME_BIN || 'google-chrome', [
+  '--headless=new', '--disable-dev-shm-usage', '--no-first-run',
+  '--no-default-browser-check', '--remote-debugging-address=127.0.0.1',
+  '--remote-debugging-port=0', '--window-size=1280,900',
+  '--user-data-dir=' + profile, 'about:blank',
+], { stdio: ['ignore', 'ignore', 'ignore'] });
+let launchError;
+chrome.on('error', error => { launchError = error; });
+let ws;
+let sequence = 0;
+const commands = new Map();
+const url = 'http://127.0.0.1:5173';
+async function until(fn, label, timeout = 20000) {
+  const end = Date.now() + timeout;
+  let last;
+  while (Date.now() < end) {
+    try { const value = await fn(); if (value) return value; }
+    catch (error) { last = error; }
+    await sleep(100);
+  }
+  throw new Error('Timed out: ' + label, { cause: last });
+}
+function call(method, params = {}) {
+  const id = ++sequence;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { commands.delete(id); reject(new Error('CDP timeout: ' + method)); }, 20000);
+    commands.set(id, { resolve, reject, timer });
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+}
+async function evaluate(expression) {
+  const r = await call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+  if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
+  return r.result.value;
+}
+const literal = JSON.stringify;
+async function clickText(text) {
+  await until(() => evaluate('Array.from(document.querySelectorAll("button,a")).some(e => e.textContent.trim() === ' + literal(text) + ' && !e.disabled)'), 'button ' + text);
+  assert.equal(await evaluate('(() => { const e = Array.from(document.querySelectorAll("button,a")).find(e => e.textContent.trim() === ' + literal(text) + ' && !e.disabled); if (!e) return false; e.click(); return true; })()'), true);
+}
+async function fill(selector, value) {
+  await until(() => evaluate('Boolean(document.querySelector(' + literal(selector) + '))'), selector);
+  await evaluate('(() => { const e = document.querySelector(' + literal(selector) + '); const p = e instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; Object.getOwnPropertyDescriptor(p, "value").set.call(e, ' + literal(value) + '); e.dispatchEvent(new Event("input", {bubbles:true})); e.dispatchEvent(new Event("change", {bubbles:true})); })()');
+}
+async function waitText(text) {
+  await until(() => evaluate('document.body.innerText.includes(' + literal(text) + ')'), text);
+}
+async function screenshot(name) {
+  const r = await call('Page.captureScreenshot', { format: 'png' });
+  await writeFile(join(evidence, name + '.png'), Buffer.from(r.data, 'base64'));
+}
+async function login(username) {
+  await fill('input[name="username"]', username);
+  await fill('input[name="password"]', 'Browser-fixture-only-2026!');
+  await clickText('Sign in');
+  await waitText(username);
+}
+try {
+  const port = await until(async () => {
+    if (launchError) throw launchError;
+    if (chrome.exitCode !== null) throw new Error('Chrome exited: ' + chrome.exitCode);
+    const value = await readFile(join(profile, 'DevToolsActivePort'), 'utf8');
+    return value.split('\n')[0];
+  }, 'Chrome remote debugging port', 30000);
+  const targets = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json();
+  const target = targets.find(t => t.type === 'page');
+  assert.ok(target);
+  ws = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Chrome connection timeout')), 10000);
+    ws.addEventListener('open', () => { clearTimeout(timer); resolve(); }, { once: true });
+    ws.addEventListener('error', () => { clearTimeout(timer); reject(new Error('Chrome connection failed')); }, { once: true });
+  });
+  ws.addEventListener('message', event => {
+    const message = JSON.parse(event.data);
+    const entry = commands.get(message.id);
+    if (!entry) return;
+    commands.delete(message.id); clearTimeout(entry.timer);
+    if (message.error) entry.reject(new Error(message.error.message));
+    else entry.resolve(message.result);
+  });
+  await call('Page.enable');
+  await call('Page.navigate', { url });
+  await clickText('English');
+  await login('browser-accountant');
+  await clickText('Customers and suppliers');
+  await waitText('Browser seed');
+  assert.equal(await evaluate('document.querySelector("main").dir'), 'ltr');
+  await clickText('New party');
+  await until(() => evaluate('Boolean(document.querySelector("fieldset input"))'), 'create form');
+  await fill('fieldset input[required]', 'Browser created');
+  await fill('fieldset input[type="tel"]', '12345');
+  await evaluate('document.querySelectorAll("fieldset input[type=checkbox]")[1].click()');
+  await clickText('Save');
+  await waitText('Changes saved successfully.');
+  await waitText('Browser created');
+  await until(() => evaluate('Boolean(Array.from(document.querySelectorAll("button")).find(e => e.getAttribute("aria-label") === "Details: Browser created"))'), 'created row');
+  await evaluate('Array.from(document.querySelectorAll("button")).find(e => e.getAttribute("aria-label") === "Details: Browser created").click()');
+  await waitText('12345');
+  await clickText('Edit');
+  await evaluate('(() => { const fields = document.querySelectorAll("fieldset input[dir=auto]"); const e = fields[1]; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(e, "ویرایش مرورگر"); e.dispatchEvent(new Event("input",{bubbles:true})); e.dispatchEvent(new Event("change",{bubbles:true})); })()');
+  await clickText('Save');
+  await waitText('ویرایش مرورگر');
+  await evaluate('Array.from(document.querySelectorAll("button")).find(e => e.getAttribute("aria-label") === "Details: Browser created").click()');
+  await clickText('Deactivate');
+  await clickText('Confirm');
+  await waitText('Changes saved successfully.');
+  await until(() => evaluate('Array.from(document.querySelectorAll("tbody tr")).some(e => e.innerText.includes("Browser created") && e.innerText.includes("Inactive"))'), 'inactive row');
+  await evaluate('Array.from(document.querySelectorAll("button")).find(e => e.getAttribute("aria-label") === "Details: Browser created").click()');
+  await clickText('Activate');
+  await clickText('Confirm');
+  await until(() => evaluate('Array.from(document.querySelectorAll("tbody tr")).some(e => e.innerText.includes("Browser created") && e.innerText.includes("Active"))'), 'reactivated row');
+  await fill('input[maxlength="200"]', 'does-not-exist');
+  await clickText('Search');
+  await waitText('No parties match the filters.');
+  assert.equal(await evaluate('Boolean(document.querySelector("tbody tr"))'), false);
+  await clickText('Clear filters');
+  await waitText('Browser created');
+  await screenshot('party-workspace-en');
+  await clickText('دری');
+  await waitText('مشتریان و تأمین‌کنندگان');
+  assert.equal(await evaluate('document.querySelector("main").dir'), 'rtl');
+  await screenshot('party-workspace-fa');
+  await clickText('English');
+  await clickText('Sign out');
+  await waitText('Sign in');
+  assert.equal(await evaluate('document.body.innerText.includes("Browser created")'), false);
+  await login('browser-keeper');
+  // Direct URL cannot bypass the access gate. Reload preserves real cookies.
+  await call('Page.navigate', { url: url + '/parties' });
+  await waitText('دسترسی مجاز نیست یا نشست پایان یافته است.');
+  assert.equal(await evaluate('Array.from(document.querySelectorAll("nav a")).some(a => a.getAttribute("href") === "/parties")'), false);
+  assert.equal(await evaluate('document.body.innerText.includes("Browser created") || document.body.innerText.includes("private-fixture")'), false);
+  await screenshot('keeper-denied');
+  console.log('REAL BROWSER PASS: accountant create/edit/deactivate/reactivate, EN/LTR, FA/RTL, logout clearing, Keeper direct route denial.');
+} catch (error) {
+  if (ws?.readyState === WebSocket.OPEN) {
+    await screenshot('failure').catch(() => {});
+    await writeFile(join(evidence, 'failure.txt'), String(error.stack || error)).catch(() => {});
+  }
+  throw error;
+} finally {
+  ws?.close();
+  chrome.kill();
+  await Promise.race([new Promise(resolve => chrome.once('exit', resolve)), sleep(2000)]);
+  await rm(profile, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+}

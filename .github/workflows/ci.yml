@@ -38,6 +38,34 @@ jobs:
         working-directory: frontend
       - run: scripts/verify_frontend.sh
 
+  party-browser:
+    name: Party workspace real browser (SQLite)
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: python -m venv backend/.venv
+      - run: backend/.venv/bin/python -m pip install -r requirements.txt
+      - run: npm ci
+        working-directory: frontend
+      - name: Real browser authenticated Party workflow
+        run: bash scripts/verify_party_browser.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: party-browser-evidence
+          path: ${{ runner.temp }}/party-browser-evidence/
+          if-no-files-found: warn
+          retention-days: 7
+
   postgresql:
     runs-on: ubuntu-latest
     services:

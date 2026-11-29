@@ -108,3 +108,103 @@ test('financial workspace is hidden during pending and unconfirmed logout', asyn
   assert.match(source, /!workspaceVisible\(busy, logoutError\) \? <Card>/);
   assert.ok(source.indexOf('!workspaceVisible(busy, logoutError)') < source.indexOf('<Routes>'));
 });
+
+test('party input helpers preserve shared identity and never overwrite absent fields', async () => {
+  const { emptyParty, editableParty, changedPartyInput, cleanPartyInput, validPartyInput } = await import('../src/pages/partyForm.ts');
+  const input = { ...emptyParty(), name: '  Alpha  ', name_fa: 'الف', is_supplier: true, phone: ' 123 ' };
+  assert.equal(validPartyInput(input), true);
+  assert.equal(validPartyInput({ ...input, is_customer: false, is_supplier: false }), false);
+  assert.equal(validPartyInput({ ...input, name: '  ' }), false);
+  assert.equal(validPartyInput({ ...input, phone: 'x'.repeat(51) }), false);
+  const cleaned = cleanPartyInput(input);
+  assert.equal(cleaned.name, 'Alpha');
+  assert.equal(cleaned.phone, '123');
+  assert.deepEqual(changedPartyInput(input, { ...input, name_fa: 'جدید' }), { name_fa: 'جدید' });
+  assert.deepEqual(changedPartyInput(input, { ...input, is_supplier: false }), { is_supplier: false });
+  assert.deepEqual(changedPartyInput(input, cleaned), {});
+  const summary = { id: 1, name: 'Alpha', name_fa: '', is_customer: true, is_supplier: false, is_active: true };
+  assert.equal(editableParty(summary), null);
+  assert.equal(editableParty({ ...summary, phone: '', address: '', note: '' }).name, 'Alpha');
+});
+
+test('party transport validates projections, pagination, CSRF, mutations and denied requests', async () => {
+  const { getParties, getParty, createParty, updateParty, setPartyActive } = await import('../src/services/api.ts');
+  const originalFetch = globalThis.fetch;
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const requests = [];
+  const token = 'B'.repeat(32);
+  const summary = { id: 7, name: 'Alpha', name_fa: 'الف', is_customer: true, is_supplier: true, is_active: true };
+  const page = { count: 1, page: 1, page_size: 25, results: [summary] };
+  let responder = path => path.includes('/parties/?') ? page : summary;
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: { cookie: 'csrftoken=' + token } });
+  globalThis.fetch = async (path, init) => {
+    requests.push({ path, init });
+    const result = responder(path, init);
+    return new Response(JSON.stringify(result.body ?? result), { status: typeof result.status === 'number' ? result.status : 200 });
+  };
+  try {
+    const controller = new AbortController();
+    assert.deepEqual(await getParties({ page: 1, page_size: 25, q: 'الف & x', role: 'both', active: 'true' }, controller.signal), page);
+    const url = new URL(requests.at(-1).path, 'https://example.test');
+    assert.equal(url.searchParams.get('q'), 'الف & x');
+    assert.equal(url.searchParams.get('role'), 'both');
+    assert.equal(url.searchParams.get('active'), 'true');
+    assert.equal(requests.at(-1).init.signal, controller.signal);
+    assert.equal(requests.at(-1).init.cache, 'no-store');
+    responder = () => ({ ...page, results: [{ ...summary, phone: 'must not be retained', balance: 12 }] });
+    assert.deepEqual(await getParties({ page: 1, page_size: 25 }), page);
+    responder = () => ({ ...page, results: [{ ...summary, is_customer: 'true' }] });
+    await assert.rejects(getParties({ page: 1, page_size: 25 }), { code: 'invalid_response' });
+    responder = () => ({ ...page, page: 2 });
+    await assert.rejects(getParties({ page: 1, page_size: 25 }), { code: 'invalid_response' });
+    responder = () => summary;
+    assert.deepEqual(await getParty(7), summary);
+    responder = () => ({ ...summary, phone: '123', address: '', note: '', balance: 12 });
+    assert.deepEqual(await getParty(7), { ...summary, phone: '123', address: '', note: '' });
+    responder = () => ({ ...summary, phone: '123' });
+    await assert.rejects(getParty(7), { code: 'invalid_response' });
+    responder = () => ({ ...summary, id: 8 });
+    await assert.rejects(getParty(7), { code: 'invalid_response' });
+    responder = path => path.endsWith('/csrf/') ? {} : { id: 7 };
+    const input = { name: 'Alpha', name_fa: '', is_customer: true, is_supplier: false, phone: '', address: '', note: '' };
+    assert.equal(await createParty(input, controller.signal), 7);
+    assert.equal(requests.at(-2).path, '/api/v1/security/csrf/');
+    assert.equal(requests.at(-1).init.method, 'POST');
+    assert.equal(requests.at(-1).init.headers['X-CSRFToken'], token);
+    assert.equal(requests.at(-1).init.credentials, 'same-origin');
+    assert.deepEqual(JSON.parse(requests.at(-1).init.body), input);
+    assert.equal(await updateParty(7, { name_fa: 'جدید' }), 7);
+    assert.equal(requests.at(-1).init.method, 'PATCH');
+    assert.deepEqual(JSON.parse(requests.at(-1).init.body), { name_fa: 'جدید' });
+    assert.equal(await setPartyActive(7, false, 'test'), 7);
+    assert.equal(requests.at(-1).path, '/api/v1/parties/7/active/');
+    assert.deepEqual(JSON.parse(requests.at(-1).init.body), { is_active: false, reason: 'test' });
+    responder = path => path.endsWith('/csrf/') ? {} : { status: 403, body: { error: { code: 'http_403' } } };
+    await assert.rejects(updateParty(7, { name: 'Denied' }), { status: 403 });
+    responder = path => path.endsWith('/csrf/') ? {} : { id: 8 };
+    await assert.rejects(updateParty(7, { name: 'Mismatch' }), { code: 'invalid_response' });
+    const aborted = new AbortController();
+    aborted.abort();
+    const before = requests.length;
+    await assert.rejects(createParty(input, aborted.signal), { name: 'AbortError' });
+    assert.equal(requests.length, before + 1);
+    assert.equal(requests.at(-1).path, '/api/v1/security/csrf/');
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument);
+    else delete globalThis.document;
+  }
+});
+
+test('party workspace has permission-gated navigation and bilingual controls', async () => {
+  const { translations } = await import('../src/i18n/translations.ts');
+  assert.deepEqual(Object.keys(translations.fa).sort(), Object.keys(translations.en).sort());
+  const shell = await read('../src/app/App.tsx');
+  const page = await read('../src/pages/PartiesPage.tsx');
+  assert.match(shell, /partyAccess.state === "allowed" && <Link to="\/parties"/);
+  assert.match(shell, /<PartyAccessGate>/);
+  assert.match(page, /getParties\(\{ page: 1, page_size: 1 \}/);
+  assert.match(page, /mutation.current\?\.abort\(\)/);
+  assert.match(page, /if \(denied\(error\)\) onDenied\(\)/);
+  assert.doesNotMatch(page, /localStorage|sessionStorage|setInterval|\/security\/me/);
+});

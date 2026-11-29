@@ -7,6 +7,7 @@ import { translations, type Language } from "../i18n/translations";
 import { tokens } from "../theme/tokens";
 import { Button, Card } from "../components";
 import { FiscalPeriodsPage, LandedCostsPage } from "../pages/OperationalLists";
+import { PartyAccessGate, PartiesPage } from "../pages/PartiesPage";
 import { workspaceVisible } from "./workspaceVisibility";
 
 type Session = { state: "checking" } | { state: "guest" } | { state: "unavailable" } | { state: "authenticated"; user: CurrentUser };
@@ -99,7 +100,7 @@ export function App() {
           <p role="alert">{t.logoutFailed}</p>
           <Button onClick={signOut}>{t.logout}</Button> <Button variant="secondary" onClick={recheck}>{t.retry}</Button>
         </>}
-      </Card> : <>
+      </Card> : <PartyAccessGate>{partyAccess => <>
         <Card>
           <div style={{ display: "flex", gap: tokens.spacing.md, flexWrap: "wrap", alignItems: "center" }}>
             <span>{t.signedIn}: <b dir="auto">{session.user.username}</b></span>
@@ -107,7 +108,7 @@ export function App() {
             <Button onClick={signOut} disabled={busy}>{t.logout}</Button>
           </div>
           <nav style={{ display: "flex", gap: tokens.spacing.md, flexWrap: "wrap", marginTop: tokens.spacing.md }}>
-            <Link to="/">{t.home}</Link><Link to="/periods">{t.periods}</Link><Link to="/landed-costs">{t.landed}</Link><Link to="/about">{t.about}</Link>
+            <Link to="/">{t.home}</Link><Link to="/periods">{t.periods}</Link><Link to="/landed-costs">{t.landed}</Link>{partyAccess.state === "allowed" && <Link to="/parties">{t.parties}</Link>}<Link to="/about">{t.about}</Link>
           </nav>
         </Card>
         <div style={{ marginTop: tokens.spacing.md }}>
@@ -115,10 +116,15 @@ export function App() {
             <Route path="/" element={<Card><h2>{t.welcome}</h2><p>{t.limited}</p></Card>}/>
             <Route path="/periods" element={<FiscalPeriodsPage language={language}/>}/>
             <Route path="/landed-costs" element={<LandedCostsPage language={language}/>}/>
+            <Route path="/parties" element={partyAccess.state === "allowed" ?
+              <PartiesPage language={language} onDenied={partyAccess.block}/> :
+              <Card><h2>{t.parties}</h2><p role={partyAccess.state === "checking" ? "status" : "alert"}>
+                {partyAccess.state === "checking" ? t.loading : partyAccess.state === "denied" ? t.denied : t.unavailable}
+              </p><Button variant="secondary" disabled={partyAccess.state === "checking"} onClick={partyAccess.refresh}>{t.retry}</Button></Card>}/>
             <Route path="/about" element={<Card><h2>{t.about}</h2><p>{t.subtitle}</p><p>{t.limited}</p></Card>}/>
             <Route path="*" element={<Card><Link to="/">{t.home}</Link></Card>}/>
           </Routes>
         </div>
-      </>}
+      </>}</PartyAccessGate>}
   </main></BrowserRouter>;
 }
