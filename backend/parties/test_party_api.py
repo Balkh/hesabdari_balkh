@@ -124,9 +124,8 @@ class PartyCreateApiTests(TestCase):
         self.assertEqual(self.submit(client).status_code, 201)
         self.assertTrue(verify_audit_chain()["valid"])
 
-    def test_reads_and_delete_are_not_exposed_in_first_increment(self):
+    def test_collection_delete_remains_unavailable(self):
         client, _ = self.session_client("party-methods", "ACCOUNTANT")
-        self.assertNotIn(client.get(self.url).status_code, (200, 201))
         self.assertNotIn(client.delete(self.url).status_code, (200, 201, 204))
 
     def test_required_employee_mfa_cannot_be_bypassed(self):

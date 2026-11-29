@@ -136,6 +136,7 @@ BINDING_TARGET_WAREHOUSE = "WAREHOUSE"
 BINDING_TARGET_SELF_USER = "SELF_USER"
 BINDING_TARGET_USER = "USER"
 BINDING_TARGET_FISCAL_PERIOD = "FISCAL_PERIOD"
+BINDING_TARGET_PARTY = "PARTY"
 BINDING_TARGET_LANDED_COST_DOCUMENT = "LANDED_COST_DOCUMENT"
 
 # Binding status vocabulary (server-owned operation metadata).
@@ -388,6 +389,10 @@ def _binding_target_model(kind):
         from django.contrib.auth import get_user_model
 
         return get_user_model()
+    if kind == BINDING_TARGET_PARTY:
+        from parties.models import Party
+
+        return Party
     if kind == BINDING_TARGET_FISCAL_PERIOD:
         from fiscal_periods.models import FiscalPeriod
 
