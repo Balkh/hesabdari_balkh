@@ -7,7 +7,7 @@ from rest_framework import serializers
 class StrictPartyInputSerializer(serializers.Serializer):
     def to_internal_value(self, data):
         if not isinstance(data, Mapping):
-            raise serializers.ValidationError("Expected a JSON object.")
+            raise serializers.ValidationError({"non_field_errors": ["Expected a JSON object."]})
         errors = {}
         for key, value in data.items():
             field = self.fields.get(key)
@@ -55,7 +55,7 @@ class PartyListQuerySerializer(serializers.Serializer):
 
     def to_internal_value(self, data):
         if set(data) - set(self.fields) or any(len(data.getlist(key)) != 1 for key in data):
-            raise serializers.ValidationError("Unknown or repeated query parameter.")
+            raise serializers.ValidationError({"non_field_errors": ["Unknown or repeated query parameter."]})
         return super().to_internal_value(data)
 
 

@@ -103,7 +103,42 @@ class PartyManagementApiTests(TestCase):
         for query in ("page=0", "page_size=101", "page=100001", "role=invalid",
                       "active=1", "q=a&q=b", "phone=secret"):
             with self.subTest(query=query):
-                self.assertEqual(client.get(f"{self.url}?{query}").status_code, 400)
+                response = client.get(f"{self.url}?{query}")
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.data["error"]["code"], "http_400")
+                self.assertIsInstance(response.data["error"]["details"], dict)
+
+    def test_non_object_json_payloads_are_validation_errors(self):
+        client, _ = self.client_for("a2-non-object", "ACCOUNTANT")
+        before = verify_audit_chain()
+        for method, url in ((client.post, self.url), (client.patch, self.detail),
+                            (client.post, self.active)):
+            for payload in ([], ["not an object"], 42, "not an object"):
+                with self.subTest(url=url, payload=payload):
+                    response = method(url, payload, format="json")
+                    self.assertEqual(response.status_code, 400, response.data)
+                    self.assertEqual(response.data["error"]["code"], "http_400")
+                    self.assertIsInstance(response.data["error"]["details"], dict)
+        self.assertEqual(Party.objects.count(), 3)
+        self.party.refresh_from_db()
+        self.assertEqual(self.party.name, "Alpha")
+        self.assertTrue(self.party.is_active)
+        self.assertEqual(verify_audit_chain(), before)
+
+    def test_additional_permission_failure_does_not_expose_private_fields(self):
+        from security.authorization import resolve_operation
+
+        client, _ = self.client_for("a2-projection-failure", "ACCOUNTANT")
+
+        def resolve_with_failure(user, operation, **kwargs):
+            if operation.operation_id == "parties.party.object.edit":
+                raise RuntimeError("injected additional projection check failure")
+            return resolve_operation(user, operation, **kwargs)
+
+        with patch("security.authorization.resolve_operation", side_effect=resolve_with_failure):
+            response = client.get(self.detail)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(set(response.data), self.summary_fields)
 
     def test_detail_projection_respects_effective_edit_deny(self):
         client, user = self.client_for("a2-detail", "ACCOUNTANT")

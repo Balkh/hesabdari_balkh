@@ -15,7 +15,6 @@ from rest_framework.parsers import JSONParser
 from rest_framework.permissions import BasePermission
 from rest_framework.response import Response
 
-from security.authorization import AuthContext, TargetReference, resolve_operation
 from security.mfa_policy import is_active_gm_holder
 from security.models import AuditAction, UserRoleAssignment
 from security.services import record_audit_event
@@ -162,11 +161,8 @@ def party_detail(request, pk):
         party = _party(pk)
         # Contact and free-text fields require a separate effective edit
         # grant; view-only grants receive only the summary allowlist.
-        decision = resolve_operation(
-            request.user, _EDIT, auth_context=AuthContext.from_request(request),
-            target_reference=TargetReference(target_kind=BINDING_TARGET_PARTY, pk=pk),
-        )
-        serializer = PartyDetailSerializer if decision.allowed else PartySummarySerializer
+        can_edit = HasErpOperation.allows_additional_method(request, "PATCH")
+        serializer = PartyDetailSerializer if can_edit else PartySummarySerializer
         return Response(serializer(party).data)
     serializer = PartyUpdateSerializer(data=request.data, partial=True)
     serializer.is_valid(raise_exception=True)
