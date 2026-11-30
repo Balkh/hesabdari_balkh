@@ -227,3 +227,46 @@ test('shared token styles are reused across login and operational lists', async 
     assert.match(page, /style=\{cellStyle\}/);
   }
 });
+
+
+test('catalog uses one bounded transport and one workspace for both identities', async () => {
+  const { getCatalog, getCatalogIdentity, createCatalogIdentity, updateCatalogIdentity, setCatalogIdentityActive } = await import('../src/services/api.ts');
+  const previous = globalThis.fetch;
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const row = { id: 5, name: 'Alpha', name_fa: 'الف', is_active: true };
+  const calls = [];
+  let reply;
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: { cookie: 'csrftoken=' + 'A'.repeat(32) } });
+  globalThis.fetch = async (path, init) => {
+    calls.push({ path, init });
+    return new Response(JSON.stringify(path.endsWith('/csrf/') ? {} : reply), { status: 200 });
+  };
+  try {
+    for (const resource of ['categories', 'uom']) {
+      reply = { count: 1, page: 1, page_size: 25, results: [{ ...row, price: 12 }] };
+      assert.deepEqual((await getCatalog(resource, { page: 1, page_size: 25, q: 'الف &' })).results, [row]);
+      assert.equal(new URL(calls.at(-1).path, 'https://example.test').searchParams.get('q'), 'الف &');
+      reply = row;
+      assert.deepEqual(await getCatalogIdentity(resource, 5), row);
+      reply = { id: 5 };
+      assert.equal(await createCatalogIdentity(resource, { name: 'Alpha', name_fa: '' }), 5);
+      assert.equal(await updateCatalogIdentity(resource, 5, { name_fa: 'جدید' }), 5);
+      assert.equal(calls.at(-1).init.method, 'PATCH');
+      assert.equal(await setCatalogIdentityActive(resource, 5, false, ''), 5);
+      assert.equal(calls.at(-1).path, '/api/v1/' + resource + '/5/active/');
+      reply = { ...row, id: 6 };
+      await assert.rejects(getCatalogIdentity(resource, 5), { code: 'invalid_response' });
+    }
+    await assert.rejects(getCatalog('../security', { page: 1, page_size: 1 }), { code: 'invalid_catalog_resource' });
+  } finally {
+    globalThis.fetch = previous;
+    if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument);
+    else delete globalThis.document;
+  }
+  const shell = await read('../src/app/App.tsx');
+  const page = await read('../src/pages/CatalogPage.tsx');
+  assert.match(shell, /<CatalogRoute resource="categories"/);
+  assert.match(shell, /<CatalogRoute resource="uom"/);
+  assert.match(page, /from "\.\.\/theme\/sharedStyles"/);
+  assert.doesNotMatch(page, /localStorage|sessionStorage|setInterval|#[0-9a-fA-F]{3,8}\b/);
+});

@@ -28,6 +28,9 @@ export const translations = {
     partyNoChange: "تغییری برای ذخیره وجود ندارد.", partyReadOnly: "اطلاعات خصوصی یا ویرایش برای این کاربر در دسترس نیست.",
     partyPermissionHelp: "سرور مجوز ایجاد و تغییر وضعیت را در زمان ثبت بررسی می‌کند.",
     partyStatus: "وضعیت شخص", partyNoResults: "شخصی مطابق فیلترها یافت نشد.", partyBack: "بازگشت به فهرست",
+    categories: "دسته‌بندی کالاها", uom: "واحدهای اندازه‌گیری", newIdentity: "رکورد جدید",
+    identityInvalid: "نام و سایر اطلاعات را بررسی کنید.", identityNoResults: "رکوردی مطابق فیلترها یافت نشد.",
+    catalogPermissionHelp: "سرور مجوز هر عملیات را هنگام ثبت بررسی می‌کند.",
     reversed: "برگشت‌شده", open: "باز", closed: "بسته", locked: "قفل‌شده", draft: "پیش‌نویس", posted: "ثبت‌شده",
   },
   en: {
@@ -59,6 +62,9 @@ export const translations = {
     partyNoChange: "There are no changes to save.", partyReadOnly: "Private details or editing are unavailable for this user.",
     partyPermissionHelp: "The server checks create and status-change permissions when submitted.",
     partyStatus: "Party status", partyNoResults: "No parties match the filters.", partyBack: "Back to list",
+    categories: "Categories", uom: "Units of measure", newIdentity: "New record",
+    identityInvalid: "Check the name and other details.", identityNoResults: "No records match the filters.",
+    catalogPermissionHelp: "The server checks permissions for every submitted operation.",
     reversed: "Reversed", open: "Open", closed: "Closed", locked: "Locked", draft: "Draft", posted: "Posted",
   },
 } as const;

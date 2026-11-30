@@ -104,12 +104,17 @@ node tests/party-browser.mjs
 cd "$ROOT/backend"
 "$PY" manage.py shell -c '
 from parties.models import Party
+from categories.models import Category
+from uom.models import UnitOfMeasure
 from accounting.models import JournalEntry
 from inventory.models import StockMovement
 from party_ledger.models import PartyLedgerAttribution
 from security.audit_chain import verify_audit_chain
 party = Party.objects.get(name="Browser created")
 assert party.name_fa == "ویرایش مرورگر" and party.is_customer and party.is_supplier and party.is_active
+for model, name in [(Category, "Browser category"), (UnitOfMeasure, "Browser unit")]:
+    row = model.objects.get(name=name)
+    assert row.name_fa == "ویرایش دسته" and row.is_active
 assert not JournalEntry.objects.exists() and not StockMovement.objects.exists() and not PartyLedgerAttribution.objects.exists()
 assert verify_audit_chain()["valid"]
 print("Browser persistence, zero financial effects and audit integrity: PASS")

@@ -139,6 +139,7 @@ BINDING_TARGET_FISCAL_PERIOD = "FISCAL_PERIOD"
 BINDING_TARGET_PARTY = "PARTY"
 BINDING_TARGET_CATEGORY = "CATEGORY"
 BINDING_TARGET_UOM = "UOM"
+BINDING_TARGET_PRODUCT = "PRODUCT"
 BINDING_TARGET_LANDED_COST_DOCUMENT = "LANDED_COST_DOCUMENT"
 
 # Binding status vocabulary (server-owned operation metadata).
@@ -391,6 +392,10 @@ def _binding_target_model(kind):
         from django.contrib.auth import get_user_model
 
         return get_user_model()
+    if kind == BINDING_TARGET_PRODUCT:
+        from products.models import Product
+
+        return Product
     if kind == BINDING_TARGET_CATEGORY:
         from categories.models import Category
 

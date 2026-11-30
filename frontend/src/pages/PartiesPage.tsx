@@ -5,7 +5,7 @@ import type { PartyDetail, PartyInput, PartyPageResult, PartyQuery, PartySummary
 import { translations, type Language } from "../i18n/translations";
 import { Button, Card } from "../components";
 import { tokens } from "../theme/tokens";
-import { fieldStyle, gridStyle, actionsStyle, cellStyle, stackStyle, tableScrollStyle, tableStyle } from "../theme/sharedStyles";
+import { fieldStyle, gridStyle, actionsStyle, cellStyle, stackStyle, tableScrollStyle, tableStyle, toolbarStyle, fieldsetStyle, helpStyle, noticeStyle } from "../theme/sharedStyles";
 import { changedPartyInput, cleanPartyInput, editableParty, emptyParty, validPartyInput } from "./partyForm";
 
 type AccessState = "checking" | "allowed" | "denied" | "unavailable";
@@ -183,7 +183,7 @@ export function PartiesPage({ language, onDenied }: { language: Language; onDeni
   const pageCount = list.state === "ready" ? Math.min(100000, Math.max(1, Math.ceil(list.data.count / list.data.page_size))) : 1;
   return <div style={stackStyle}>
     <Card>
-      <div style={{ ...actionsStyle, justifyContent: "space-between" }}>
+      <div style={toolbarStyle}>
         <h2>{t.parties}</h2>
         <Button onClick={startCreate} disabled={busy || list.state !== "ready"}>{t.createParty}</Button>
       </div>
@@ -205,9 +205,9 @@ export function PartiesPage({ language, onDenied }: { language: Language; onDeni
           <Button type="button" variant="secondary" onClick={() => { setNotice(null); reload(); }} disabled={busy}>{t.refresh}</Button>
         </div>
       </form>
-      <p style={{ color: tokens.colors.muted, fontSize: tokens.typography.small }}>{t.partyPermissionHelp}</p>
+      <p style={helpStyle}>{t.partyPermissionHelp}</p>
       {notice && <p role={notice === "partySaved" || notice === "partyNoChange" ? "status" : "alert"}
-        style={{ color: notice === "partySaved" ? tokens.colors.success : notice === "partyNoChange" ? tokens.colors.muted : tokens.colors.danger }}>{t[notice]}</p>}
+        style={noticeStyle(notice === "partySaved" ? "success" : notice === "partyNoChange" ? "muted" : "danger")}>{t[notice]}</p>}
       {list.state === "loading" ? <p role="status">{t.loading}</p> :
         list.state === "error" ? <p role="alert">{t.unavailable}</p> : <>
           <p role="status">{t.totalRecords}: <bdi>{list.data.count}</bdi></p>
@@ -219,7 +219,7 @@ export function PartiesPage({ language, onDenied }: { language: Language; onDeni
                 <tbody>{list.data.results.map(row => <tr key={row.id}>
                   <td style={cellStyle}><bdi>{row.name}</bdi></td><td style={cellStyle}><bdi>{row.name_fa || "—"}</bdi></td>
                   <td style={cellStyle}>{roleLabel(row, t)}</td><td style={cellStyle}>
-                    <span style={{ color: row.is_active ? tokens.colors.success : tokens.colors.muted }}>{row.is_active ? t.active : t.inactive}</span>
+                    <span style={noticeStyle(row.is_active ? "success" : "muted")}>{row.is_active ? t.active : t.inactive}</span>
                   </td><td style={cellStyle}><Button variant="secondary" disabled={busy} onClick={() => void openDetail(row.id)}
                     aria-label={t.details + ": " + row.name}>{t.details}</Button></td>
                 </tr>)}</tbody>
@@ -233,7 +233,7 @@ export function PartiesPage({ language, onDenied }: { language: Language; onDeni
         </>}
     </Card>
     {panel.type !== "none" && <Card>
-      <div style={{ ...actionsStyle, justifyContent: "space-between" }}>
+      <div style={toolbarStyle}>
         <h3 ref={focusHeading} tabIndex={-1}>{form ? (form.type === "create" ? t.createParty : t.edit) :
           panel.type === "status" ? (panel.row.is_active ? t.deactivate : t.activate) : t.details}</h3>
         <Button variant="secondary" onClick={closePanel} disabled={busy}>{t.cancel}</Button>
@@ -259,7 +259,7 @@ export function PartiesPage({ language, onDenied }: { language: Language; onDeni
         </div>
       </>}
       {form && <form onSubmit={save} style={stackStyle}>
-        <fieldset disabled={busy} style={{ border: 0, padding: 0, margin: 0, minWidth: 0, ...gridStyle }}>
+        <fieldset disabled={busy} style={fieldsetStyle}>
           <label>{t.partyName}<input style={fieldStyle} required maxLength={200} dir="auto" value={form.input.name} onChange={e => changeInput("name", e.target.value)}/></label>
           <label>{t.partyNameFa}<input style={fieldStyle} maxLength={200} dir="auto" value={form.input.name_fa} onChange={e => changeInput("name_fa", e.target.value)}/></label>
           <label>{t.phone}<input style={fieldStyle} type="tel" maxLength={50} dir="auto" value={form.input.phone} onChange={e => changeInput("phone", e.target.value)}/></label>

@@ -176,3 +176,50 @@ export async function updateParty(id: number, input: Partial<PartyInput>, signal
 export async function setPartyActive(id: number, is_active: boolean, reason: string, signal?: AbortSignal): Promise<number> {
   return checkedPartyMutation(await post(partyPath(id) + "active/", { is_active, reason }, signal), id);
 }
+
+
+// The identity master workspace shares one transport; URLs are closed over
+// this explicit allowlist, never constructed from arbitrary user input.
+export type CatalogResource = "categories" | "uom";
+export type CatalogIdentity = { id: number; name: string; name_fa: string; is_active: boolean };
+export type CatalogInput = Pick<CatalogIdentity, "name" | "name_fa">;
+export type CatalogQuery = Pick<PartyQuery, "q" | "active" | "page" | "page_size">;
+export type CatalogPageResult = { count: number; page: number; page_size: number; results: CatalogIdentity[] };
+function catalogPath(resource: CatalogResource, id?: number): string {
+  if (resource !== "categories" && resource !== "uom") throw new ApiRequestError(0, "invalid_catalog_resource");
+  if (id !== undefined && !positiveId(id)) throw new ApiRequestError(0, "invalid_catalog_id");
+  return "/" + resource + "/" + (id === undefined ? "" : id + "/");
+}
+function checkedIdentity(data: unknown): CatalogIdentity {
+  const r = partyRecord(data);
+  if (!positiveId(r.id) || typeof r.name !== "string" || !r.name.trim() ||
+      typeof r.name_fa !== "string" || typeof r.is_active !== "boolean") invalidPartyResponse();
+  return { id: r.id, name: r.name, name_fa: r.name_fa, is_active: r.is_active };
+}
+export async function getCatalog(resource: CatalogResource, query: CatalogQuery, signal?: AbortSignal): Promise<CatalogPageResult> {
+  const params = new URLSearchParams({ page: String(query.page), page_size: String(query.page_size) });
+  if (query.q) params.set("q", query.q);
+  if (query.active) params.set("active", query.active);
+  const r = partyRecord(await request(catalogPath(resource) + "?" + params.toString(), { signal }));
+  if (typeof r.count !== "number" || !Number.isSafeInteger(r.count) || r.count < 0 ||
+      !positiveId(r.page) || !positiveId(r.page_size) || r.page !== query.page || r.page_size !== query.page_size ||
+      r.page_size > 100 || !Array.isArray(r.results) || r.results.length > r.page_size ||
+      r.results.length > r.count) invalidPartyResponse();
+  const results = r.results.map(checkedIdentity);
+  if (new Set(results.map(row => row.id)).size !== results.length) invalidPartyResponse();
+  return { count: r.count, page: r.page, page_size: r.page_size, results };
+}
+export async function getCatalogIdentity(resource: CatalogResource, id: number, signal?: AbortSignal): Promise<CatalogIdentity> {
+  const row = checkedIdentity(await request(catalogPath(resource, id), { signal }));
+  if (row.id !== id) invalidPartyResponse();
+  return row;
+}
+export async function createCatalogIdentity(resource: CatalogResource, input: CatalogInput, signal?: AbortSignal): Promise<number> {
+  return checkedPartyMutation(await post(catalogPath(resource), input, signal));
+}
+export async function updateCatalogIdentity(resource: CatalogResource, id: number, input: Partial<CatalogInput>, signal?: AbortSignal): Promise<number> {
+  return checkedPartyMutation(await post(catalogPath(resource, id), input, signal, "PATCH"), id);
+}
+export async function setCatalogIdentityActive(resource: CatalogResource, id: number, is_active: boolean, reason: string, signal?: AbortSignal): Promise<number> {
+  return checkedPartyMutation(await post(catalogPath(resource, id) + "active/", { is_active, reason }, signal), id);
+}

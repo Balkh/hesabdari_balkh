@@ -9,6 +9,7 @@ import { fieldStyle, loginFormStyle } from "../theme/sharedStyles";
 import { Button, Card } from "../components";
 import { FiscalPeriodsPage, LandedCostsPage } from "../pages/OperationalLists";
 import { PartyAccessGate, PartiesPage } from "../pages/PartiesPage";
+import { CatalogAccessGate, CatalogRoute } from "../pages/CatalogPage";
 import { workspaceVisible } from "./workspaceVisibility";
 
 type Session = { state: "checking" } | { state: "guest" } | { state: "unavailable" } | { state: "authenticated"; user: CurrentUser };
@@ -100,7 +101,7 @@ export function App() {
           <p role="alert">{t.logoutFailed}</p>
           <Button onClick={signOut}>{t.logout}</Button> <Button variant="secondary" onClick={recheck}>{t.retry}</Button>
         </>}
-      </Card> : <PartyAccessGate>{partyAccess => <>
+      </Card> : <PartyAccessGate>{partyAccess => <CatalogAccessGate>{catalogAccess => <>
         <Card>
           <div style={{ display: "flex", gap: tokens.spacing.md, flexWrap: "wrap", alignItems: "center" }}>
             <span>{t.signedIn}: <b dir="auto">{session.user.username}</b></span>
@@ -108,7 +109,9 @@ export function App() {
             <Button onClick={signOut} disabled={busy}>{t.logout}</Button>
           </div>
           <nav style={{ display: "flex", gap: tokens.spacing.md, flexWrap: "wrap", marginTop: tokens.spacing.md }}>
-            <Link to="/">{t.home}</Link><Link to="/periods">{t.periods}</Link><Link to="/landed-costs">{t.landed}</Link>{partyAccess.state === "allowed" && <Link to="/parties">{t.parties}</Link>}<Link to="/about">{t.about}</Link>
+            <Link to="/">{t.home}</Link><Link to="/periods">{t.periods}</Link><Link to="/landed-costs">{t.landed}</Link>{partyAccess.state === "allowed" && <Link to="/parties">{t.parties}</Link>}
+            {catalogAccess.categories.state === "allowed" && <Link to="/categories">{t.categories}</Link>}
+            {catalogAccess.uom.state === "allowed" && <Link to="/uom">{t.uom}</Link>}<Link to="/about">{t.about}</Link>
           </nav>
         </Card>
         <div style={{ marginTop: tokens.spacing.md }}>
@@ -121,10 +124,12 @@ export function App() {
               <Card><h2>{t.parties}</h2><p role={partyAccess.state === "checking" ? "status" : "alert"}>
                 {partyAccess.state === "checking" ? t.loading : partyAccess.state === "denied" ? t.denied : t.unavailable}
               </p><Button variant="secondary" disabled={partyAccess.state === "checking"} onClick={partyAccess.refresh}>{t.retry}</Button></Card>}/>
+            <Route path="/categories" element={<CatalogRoute resource="categories" language={language} access={catalogAccess.categories}/>}/>
+            <Route path="/uom" element={<CatalogRoute resource="uom" language={language} access={catalogAccess.uom}/>}/>
             <Route path="/about" element={<Card><h2>{t.about}</h2><p>{t.subtitle}</p><p>{t.limited}</p></Card>}/>
             <Route path="*" element={<Card><Link to="/">{t.home}</Link></Card>}/>
           </Routes>
         </div>
-      </>}</PartyAccessGate>}
+      </>}</CatalogAccessGate>}</PartyAccessGate>}
   </main></BrowserRouter>;
 }

@@ -152,7 +152,7 @@ try {
   await evaluate('Array.from(document.querySelectorAll("button")).find(e => e.getAttribute("aria-label") === "Details: Browser created").click()');
   await clickText('Activate');
   await clickText('Confirm');
-  await until(() => evaluate('Array.from(document.querySelectorAll("tbody tr")).some(e => e.innerText.includes("Browser created") && e.innerText.includes("Active"))'), 'reactivated row');
+  await until(() => evaluate('Array.from(document.querySelectorAll("tbody tr")).some(e => e.innerText.includes("Browser created") && Array.from(e.cells).some(c => c.innerText.trim() === "Active"))'), 'reactivated row');
   await fill('input[maxlength="200"]', 'does-not-exist');
   await clickText('Search');
   await waitText('No parties match the filters.');
@@ -165,6 +165,42 @@ try {
   assert.equal(await evaluate('document.querySelector("main").dir'), 'rtl');
   await screenshot('party-workspace-fa');
   await clickText('English');
+  for (const [label, resource, name] of [['Categories', 'categories', 'Browser category'], ['Units of measure', 'uom', 'Browser unit']]) {
+    await clickText(label);
+    await clickText('New record');
+    await fill('fieldset input[required]', name);
+    await clickText('Save');
+    await waitText(name);
+    const detailLabel = 'Details: ' + name;
+    const open = async () => {
+      await until(() => evaluate('Array.from(document.querySelectorAll("button")).some(e => e.getAttribute("aria-label") === ' + literal(detailLabel) + ' && !e.disabled)'), detailLabel);
+      await evaluate('Array.from(document.querySelectorAll("button")).find(e => e.getAttribute("aria-label") === ' + literal(detailLabel) + ').click()');
+    };
+    await open();
+    await clickText('Edit');
+    await fill('fieldset input:not([required])', 'ویرایش دسته');
+    await clickText('Save');
+    await waitText('ویرایش دسته');
+    await open();
+    await clickText('Deactivate');
+    await clickText('Confirm');
+    await until(() => evaluate('Array.from(document.querySelectorAll("tbody tr")).some(e => e.innerText.includes(' + literal(name) + ') && e.innerText.includes("Inactive"))'), 'catalog inactive');
+    await open();
+    await clickText('Activate');
+    await clickText('Confirm');
+    await until(() => evaluate('Array.from(document.querySelectorAll("tbody tr")).some(e => e.innerText.includes(' + literal(name) + ') && Array.from(e.cells).some(c => c.innerText.trim() === "Active"))'), 'catalog active');
+    await screenshot(resource + '-en');
+    await clickText('دری');
+    assert.equal(await evaluate('document.querySelector("main").dir'), 'rtl');
+    await screenshot(resource + '-fa');
+    await clickText('English');
+    await fill('input[maxlength="200"]', 'does-not-exist');
+    await clickText('Search');
+    await waitText('No records match the filters.');
+    await clickText('Clear filters');
+    await waitText(name);
+  }
+  console.log('REAL CATALOG BROWSER PASS: both identity workspaces, edit/status, search, RTL/LTR.');
   await clickText('Sign out');
   await waitText('Sign in');
   assert.equal(await evaluate('document.body.innerText.includes("Browser created")'), false);
@@ -175,6 +211,15 @@ try {
   assert.equal(await evaluate('Array.from(document.querySelectorAll("nav a")).some(a => a.getAttribute("href") === "/parties")'), false);
   assert.equal(await evaluate('document.body.innerText.includes("Browser created") || document.body.innerText.includes("private-fixture")'), false);
   await screenshot('keeper-denied');
+  for (const resource of ['categories', 'uom']) {
+    await call('Page.navigate', { url: url + '/' + resource });
+    const heading = resource === 'categories' ? 'دسته‌بندی کالاها' : 'واحدهای اندازه‌گیری';
+    await until(() => evaluate('location.pathname === ' + literal('/' + resource) +
+      ' && Array.from(document.querySelectorAll("h2")).some(e => e.textContent.trim() === ' + literal(heading) +
+      ') && Array.from(document.querySelectorAll("[role=alert]")).some(e => e.textContent.includes("دسترسی مجاز نیست یا نشست پایان یافته است."))'), 'keeper denied ' + resource);
+    assert.equal(await evaluate('Array.from(document.querySelectorAll("nav a")).some(a => a.getAttribute("href") === ' + literal('/' + resource) + ')'), false);
+    assert.equal(await evaluate('document.body.innerText.includes("Browser category") || document.body.innerText.includes("Browser unit")'), false);
+  }
   console.log('REAL BROWSER PASS: accountant create/edit/deactivate/reactivate, EN/LTR, FA/RTL, logout clearing, Keeper direct route denial.');
 } catch (error) {
   if (ws?.readyState === WebSocket.OPEN) {

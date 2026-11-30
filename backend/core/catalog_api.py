@@ -18,6 +18,7 @@ from rest_framework.parsers import JSONParser
 from rest_framework.permissions import BasePermission
 from rest_framework.response import Response
 
+from security.master_visibility import assigned_warehouse_rows, deny_scope, keeper_limited
 from security.operation_registry import OperationSpec, TARGET_URL_KWARG, erp_operations
 from security.permissions import HasErpOperation, IsAuthenticatedForERP
 
@@ -82,21 +83,28 @@ class IdentityOutput(serializers.Serializer):
     is_active = serializers.BooleanField(read_only=True)
 
 
-def identity_views(*, resource, target_kind, model, create, update, set_active, validation_error):
+def identity_views(*, resource, target_kind, model, create, update, set_active, validation_error,
+                   domain="catalog", warehouse_scoped=False):
     """Build distinct fixed registry operations over canonical identity services."""
     def spec(action, permission, *, object_bound=False):
         target = dict(target_kind=target_kind, target_source=TARGET_URL_KWARG,
                       target_kwarg="pk") if object_bound else {}
         return OperationSpec(
-            operation_id=f"catalog.{resource}.{action}",
-            permission_key=f"catalog.{resource}.{permission}",
+            operation_id=f"{domain}.{resource}.{action}",
+            permission_key=f"{domain}.{resource}.{permission}",
             binding_kind="OBJECT" if object_bound else "COLLECTION", **target,
         )
 
-    def get_row(pk, *, lock=False):
-        qs = model.objects.select_for_update() if lock else model.objects
+    def get_row(request, pk, *, lock=False):
+        qs = model.objects.select_for_update() if lock else model.objects.all()
+        if warehouse_scoped and keeper_limited(request.user):
+            if lock:
+                deny_scope(request, "KEEPER_WAREHOUSE_MUTATION_RESTRICTED")
+            qs = assigned_warehouse_rows(qs, request.user)
         row = qs.filter(pk=pk).first()
         if row is None:
+            if warehouse_scoped:
+                deny_scope(request, "WAREHOUSE_SCOPE_DENIED")
             raise PermissionDenied("You do not have permission to perform this operation.")
         return row
 
@@ -115,6 +123,8 @@ def identity_views(*, resource, target_kind, model, create, update, set_active, 
             query.is_valid(raise_exception=True)
             params = query.validated_data
             rows = model.objects.all().order_by("name", "id")
+            if warehouse_scoped and keeper_limited(request.user):
+                rows = assigned_warehouse_rows(rows, request.user)
             if params["q"]:
                 rows = rows.filter(Q(name__icontains=params["q"]) | Q(name_fa__icontains=params["q"]))
             if "active" in params:
@@ -125,6 +135,8 @@ def identity_views(*, resource, target_kind, model, create, update, set_active, 
             page = rows.values("id", "name", "name_fa", "is_active")[offset:offset + size]
             return Response({"count": count, "page": params["page"], "page_size": size,
                              "results": IdentityOutput(page, many=True).data})
+        if warehouse_scoped and keeper_limited(request.user):
+            deny_scope(request, "KEEPER_WAREHOUSE_MUTATION_RESTRICTED")
         serializer = IdentityInput(data=request.data)
         serializer.is_valid(raise_exception=True)
         try:
@@ -141,12 +153,14 @@ def identity_views(*, resource, target_kind, model, create, update, set_active, 
     @permission_classes([IsAuthenticatedForERP, RequireStrictCatalogRBAC, HasErpOperation])
     def detail(request, pk):
         if request.method in {"GET", "HEAD"}:
-            return Response(IdentityOutput(get_row(pk)).data)
+            return Response(IdentityOutput(get_row(request, pk)).data)
+        if warehouse_scoped and keeper_limited(request.user):
+            deny_scope(request, "KEEPER_WAREHOUSE_MUTATION_RESTRICTED")
         serializer = IdentityPatch(data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
         try:
             with transaction.atomic():
-                row = update(get_row(pk, lock=True), user=request.user, **serializer.validated_data)
+                row = update(get_row(request, pk, lock=True), user=request.user, **serializer.validated_data)
         except validation_error as exc:
             return domain_error(exc)
         return Response({"id": row.pk})
@@ -157,11 +171,13 @@ def identity_views(*, resource, target_kind, model, create, update, set_active, 
     @parser_classes([JSONParser])
     @permission_classes([IsAuthenticatedForERP, RequireStrictCatalogRBAC, HasErpOperation])
     def active(request, pk):
+        if warehouse_scoped and keeper_limited(request.user):
+            deny_scope(request, "KEEPER_WAREHOUSE_MUTATION_RESTRICTED")
         serializer = ActiveInput(data=request.data)
         serializer.is_valid(raise_exception=True)
         try:
             with transaction.atomic():
-                row = set_active(get_row(pk, lock=True), user=request.user, **serializer.validated_data)
+                row = set_active(get_row(request, pk, lock=True), user=request.user, **serializer.validated_data)
         except validation_error as exc:
             return domain_error(exc)
         return Response({"id": row.pk})
