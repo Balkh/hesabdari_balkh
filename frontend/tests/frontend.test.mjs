@@ -208,3 +208,22 @@ test('party workspace has permission-gated navigation and bilingual controls', a
   assert.match(page, /if \(denied\(error\)\) onDenied\(\)/);
   assert.doesNotMatch(page, /localStorage|sessionStorage|setInterval|\/security\/me/);
 });
+
+
+test('shared token styles are reused across login and operational lists', async () => {
+  const shared = await read('../src/theme/sharedStyles.ts');
+  const shell = await read('../src/app/App.tsx');
+  const party = await read('../src/pages/PartiesPage.tsx');
+  const lists = await read('../src/pages/OperationalLists.tsx');
+  assert.match(shared, /tokens\.spacing/);
+  assert.match(shared, /tokens\.colors/);
+  assert.match(shared, /tokens\.radius/);
+  for (const page of [shell, party, lists]) {
+    assert.match(page, /from "\.\.\/theme\/sharedStyles"/);
+    assert.doesNotMatch(page, /const (fieldStyle|cellStyle|cell) =/);
+  }
+  for (const page of [party, lists]) {
+    assert.match(page, /style=\{tableStyle\}/);
+    assert.match(page, /style=\{cellStyle\}/);
+  }
+});

@@ -5,13 +5,13 @@ import { ApiRequestError, getCurrentUser, login, logout } from "../services/api"
 import type { CurrentUser, LoginInput } from "../services/api";
 import { translations, type Language } from "../i18n/translations";
 import { tokens } from "../theme/tokens";
+import { fieldStyle, loginFormStyle } from "../theme/sharedStyles";
 import { Button, Card } from "../components";
 import { FiscalPeriodsPage, LandedCostsPage } from "../pages/OperationalLists";
 import { PartyAccessGate, PartiesPage } from "../pages/PartiesPage";
 import { workspaceVisible } from "./workspaceVisibility";
 
 type Session = { state: "checking" } | { state: "guest" } | { state: "unavailable" } | { state: "authenticated"; user: CurrentUser };
-const fieldStyle = { padding: tokens.spacing.sm, border: "1px solid " + tokens.colors.border, borderRadius: tokens.radius.sm, width: "100%", boxSizing: "border-box" as const };
 
 function LoginForm({ language, onSuccess, onCheck }: { language: Language; onSuccess: (user: CurrentUser) => void; onCheck: () => void }) {
   const t = translations[language];
@@ -45,7 +45,7 @@ function LoginForm({ language, onSuccess, onCheck }: { language: Language; onSuc
     } finally { locked.current = false; setBusy(false); }
   }
   return <Card><h1>{t.login}</h1><p>{t.mfaHelp}</p>
-    <form onSubmit={submit} style={{ display: "grid", gap: tokens.spacing.md, maxWidth: 420 }}>
+    <form onSubmit={submit} style={loginFormStyle}>
       <label>{t.username}<input style={fieldStyle} name="username" autoComplete="username" value={username} onChange={e => setUsername(e.target.value)} required disabled={busy}/></label>
       <label>{t.password}<input style={fieldStyle} name="password" type="password" autoComplete="current-password" required disabled={busy}/></label>
       <label><input type="checkbox" checked={recovery} onChange={e => setRecovery(e.target.checked)} disabled={busy}/> {t.useRecovery}</label>

@@ -12,4 +12,6 @@ urlpatterns = [
     path("api/v1/fiscal-periods/", include("fiscal_periods.urls")),
     path("api/v1/purchases/", include("purchases.urls")),
     path("api/v1/parties/", include("parties.urls")),
+    path("api/v1/categories/", include("categories.urls")),
+    path("api/v1/uom/", include("uom.urls")),
 ]

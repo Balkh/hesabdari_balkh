@@ -5,6 +5,7 @@ import type { PartyDetail, PartyInput, PartyPageResult, PartyQuery, PartySummary
 import { translations, type Language } from "../i18n/translations";
 import { Button, Card } from "../components";
 import { tokens } from "../theme/tokens";
+import { fieldStyle, gridStyle, actionsStyle, cellStyle, stackStyle, tableScrollStyle, tableStyle } from "../theme/sharedStyles";
 import { changedPartyInput, cleanPartyInput, editableParty, emptyParty, validPartyInput } from "./partyForm";
 
 type AccessState = "checking" | "allowed" | "denied" | "unavailable";
@@ -39,13 +40,6 @@ export function PartyAccessGate({ children }: { children: (access: PartyAccess) 
   return <>{children({ state, block, refresh })}</>;
 }
 
-const fieldStyle = { padding: tokens.spacing.sm, border: "1px solid " + tokens.colors.border,
-  borderRadius: tokens.radius.sm, width: "100%", boxSizing: "border-box" as const,
-  color: tokens.colors.text, background: tokens.colors.surface, font: "inherit" };
-const gridStyle = { display: "grid", gap: tokens.spacing.md,
-  gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 220px), 1fr))" };
-const actionsStyle = { display: "flex", flexWrap: "wrap" as const, gap: tokens.spacing.sm, alignItems: "center" };
-const cellStyle = { padding: tokens.spacing.sm, textAlign: "start" as const, borderBottom: "1px solid " + tokens.colors.border };
 const defaultQuery: PartyQuery = { page: 1, page_size: 25 };
 type ListState = { state: "loading" } | { state: "error" } | { state: "ready"; data: PartyPageResult };
 type Panel = { type: "none" } | { type: "loading" } | { type: "detail"; row: PartyDetail } |
@@ -187,13 +181,13 @@ export function PartiesPage({ language, onDenied }: { language: Language; onDeni
   const form = panel.type === "create" || panel.type === "edit" ? panel : null;
   const detail = panel.type === "detail" ? panel.row : null;
   const pageCount = list.state === "ready" ? Math.min(100000, Math.max(1, Math.ceil(list.data.count / list.data.page_size))) : 1;
-  return <div style={{ display: "grid", gap: tokens.spacing.md }}>
+  return <div style={stackStyle}>
     <Card>
       <div style={{ ...actionsStyle, justifyContent: "space-between" }}>
         <h2>{t.parties}</h2>
         <Button onClick={startCreate} disabled={busy || list.state !== "ready"}>{t.createParty}</Button>
       </div>
-      <form onSubmit={applyFilters} style={{ display: "grid", gap: tokens.spacing.md }}>
+      <form onSubmit={applyFilters} style={stackStyle}>
         <div style={gridStyle}>
           <label>{t.partySearch}<input style={fieldStyle} value={search} maxLength={200} dir="auto"
             onChange={e => setSearch(e.target.value)} disabled={busy}/></label>
@@ -218,8 +212,8 @@ export function PartiesPage({ language, onDenied }: { language: Language; onDeni
         list.state === "error" ? <p role="alert">{t.unavailable}</p> : <>
           <p role="status">{t.totalRecords}: <bdi>{list.data.count}</bdi></p>
           {list.data.results.length === 0 ? <p>{t.partyNoResults}</p> :
-            <div style={{ overflowX: "auto" }}>
-              <table style={{ width: "100%", borderCollapse: "collapse" }}>
+            <div style={tableScrollStyle}>
+              <table style={tableStyle}>
                 <thead><tr>{[t.partyName, t.partyNameFa, t.partyRole, t.partyStatus, t.details].map((label, index) =>
                   <th scope="col" style={cellStyle} key={index}>{label}</th>)}</tr></thead>
                 <tbody>{list.data.results.map(row => <tr key={row.id}>
@@ -264,7 +258,7 @@ export function PartiesPage({ language, onDenied }: { language: Language; onDeni
             {detail.is_active ? t.deactivate : t.activate}</Button>
         </div>
       </>}
-      {form && <form onSubmit={save} style={{ display: "grid", gap: tokens.spacing.md }}>
+      {form && <form onSubmit={save} style={stackStyle}>
         <fieldset disabled={busy} style={{ border: 0, padding: 0, margin: 0, minWidth: 0, ...gridStyle }}>
           <label>{t.partyName}<input style={fieldStyle} required maxLength={200} dir="auto" value={form.input.name} onChange={e => changeInput("name", e.target.value)}/></label>
           <label>{t.partyNameFa}<input style={fieldStyle} maxLength={200} dir="auto" value={form.input.name_fa} onChange={e => changeInput("name_fa", e.target.value)}/></label>
@@ -278,7 +272,7 @@ export function PartiesPage({ language, onDenied }: { language: Language; onDeni
         </fieldset>
         <Button type="submit" disabled={busy}>{busy ? t.loading : t.save}</Button>
       </form>}
-      {panel.type === "status" && <form onSubmit={save} style={{ display: "grid", gap: tokens.spacing.md }}>
+      {panel.type === "status" && <form onSubmit={save} style={stackStyle}>
         <p>{t.confirmStatus} <bdi>{panel.row.name}</bdi></p>
         <label>{t.reason}<textarea style={fieldStyle} maxLength={500} value={panel.reason} disabled={busy}
           onChange={e => { const reason = e.target.value; setPanel(current => current.type === "status" ? { ...current, reason } : current); }}/></label>

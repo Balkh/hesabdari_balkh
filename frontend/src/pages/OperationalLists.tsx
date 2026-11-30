@@ -4,7 +4,7 @@ import { ApiRequestError, getFiscalPeriods, getLandedCosts } from "../services/a
 import type { FiscalPeriod, LandedCost } from "../services/api";
 import { translations, type Language } from "../i18n/translations";
 import { Button, Card } from "../components";
-import { tokens } from "../theme/tokens";
+import { cellStyle, tableScrollStyle, tableStyle } from "../theme/sharedStyles";
 
 type LoadState<T> = { state: "loading" } | { state: "error"; denied: boolean } | { state: "ready"; rows: T[] };
 function useRows<T>(load: (signal: AbortSignal) => Promise<T[]>) {
@@ -26,14 +26,13 @@ function DataTable<T extends { id: number }>({ title, columns, load, render, lan
 }) {
   const t = translations[language];
   const { result, refresh } = useRows(load);
-  const cell = { padding: tokens.spacing.sm, textAlign: "start" as const, borderBottom: "1px solid " + tokens.colors.border };
   return <Card><h2>{title}</h2><Button variant="secondary" onClick={refresh} disabled={result.state === "loading"}>{t.retry}</Button>
     {result.state === "loading" ? <p role="status">{t.loading}</p> :
       result.state === "error" ? <p role="alert">{result.denied ? t.denied : t.unavailable}</p> :
       result.rows.length === 0 ? <p>{t.empty}</p> :
-      <div style={{ overflowX: "auto" }}><table style={{ width: "100%", borderCollapse: "collapse" }}>
-        <thead><tr>{columns.map((column, i) => <th scope="col" key={i} style={cell}>{column}</th>)}</tr></thead>
-        <tbody>{result.rows.map(row => <tr key={row.id}>{render(row).map((value, i) => <td key={i} style={cell}>{value}</td>)}</tr>)}</tbody>
+      <div style={tableScrollStyle}><table style={tableStyle}>
+        <thead><tr>{columns.map((column, i) => <th scope="col" key={i} style={cellStyle}>{column}</th>)}</tr></thead>
+        <tbody>{result.rows.map(row => <tr key={row.id}>{render(row).map((value, i) => <td key={i} style={cellStyle}>{value}</td>)}</tr>)}</tbody>
       </table></div>}
   </Card>;
 }
