@@ -24,6 +24,9 @@ DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3",
     "NAME": os.environ["ERP_BROWSER_TEST_DB"],
     "OPTIONS": {"transaction_mode": "IMMEDIATE", "timeout": 20}}}
 ALLOWED_HOSTS = ["127.0.0.1", "localhost"]
+# The disposable browser enters through Vite, while Django serves port 8000.
+# Trust only that exact loopback frontend origin; never alter production settings.
+CSRF_TRUSTED_ORIGINS = ["http://127.0.0.1:5173"]
 ERP_RBAC_ENFORCEMENT = True
 ERP_RBAC_ALLOW_AUTHENTICATED_ONLY = False
 PYSETTINGS
@@ -51,6 +54,52 @@ for url in http://127.0.0.1:8000/api/v1/health/ http://127.0.0.1:5173/; do
   done
   test "$ready" = 1
 done
+# Probe the real Vite -> Django HTTP boundary before the UI journey.
+# No valid login credentials are sent by this preflight; no cookies or tokens
+# are printed. The allowed request must reach input validation (400), while
+# both security negatives must be rejected by the real CSRF guard (403).
+"$PY" - <<'PYPROBE' | tee "$EVIDENCE/csrf-preflight.log"
+import json
+from http.cookiejar import CookieJar
+from urllib.error import HTTPError
+from urllib.request import build_opener, HTTPCookieProcessor, Request
+
+origin = "http://127.0.0.1:5173"
+jar = CookieJar()
+client = build_opener(HTTPCookieProcessor(jar))
+with client.open(origin + "/api/v1/security/csrf/", timeout=10) as response:
+    assert response.status == 200
+token = next(cookie.value for cookie in jar if cookie.name == "csrftoken")
+
+def probe(label, request_origin, include_token, expected):
+    headers = {"Content-Type": "application/json", "Origin": request_origin}
+    if include_token:
+        headers["X-CSRFToken"] = token
+    request = Request(origin + "/api/v1/security/auth/login/", data=b"{}",
+                      headers=headers, method="POST")
+    try:
+        response = client.open(request, timeout=10)
+    except HTTPError as exc:
+        response = exc
+    with response:
+        status = response.code
+        payload = json.load(response)
+    error = payload.get("error")
+    message = error.get("message", "") if isinstance(error, dict) else ""
+    code = error.get("code", "") if isinstance(error, dict) else error
+    # Diagnostic output intentionally excludes request bodies, cookies and headers.
+    print(f"{label}: HTTP {status}; code={code}; csrf_rejected={message.startswith('CSRF Failed:')}", flush=True)
+    assert status == expected, f"{label}: unexpected status {status}"
+    if expected == 400:
+        assert error == "invalid_credentials", f"{label}: did not reach login validation"
+    else:
+        assert isinstance(error, dict) and code == "http_403" and message.startswith("CSRF Failed:"), f"{label}: not a CSRF rejection"
+
+probe("trusted loopback origin and token", origin, True, 400)
+probe("untrusted origin with token", "https://untrusted.invalid", True, 403)
+probe("trusted origin without token", origin, False, 403)
+print("REAL PROXY CSRF BOUNDARY: PASS")
+PYPROBE
 node tests/party-browser.mjs
 cd "$ROOT/backend"
 "$PY" manage.py shell -c '

@@ -21,6 +21,10 @@ chrome.on('error', error => { launchError = error; });
 let ws;
 let sequence = 0;
 const commands = new Map();
+// Only method/path/status are retained; never record credential bodies or headers.
+const apiRequests = new Map();
+const apiTrace = [];
+let loginFailure;
 const url = 'http://127.0.0.1:5173';
 async function until(fn, label, timeout = 20000) {
   const end = Date.now() + timeout;
@@ -64,7 +68,13 @@ async function screenshot(name) {
 async function login(username) {
   await fill('input[name="username"]', username);
   await fill('input[name="password"]', 'Browser-fixture-only-2026!');
+  loginFailure = undefined;
   await clickText('Sign in');
+  await until(async () => {
+    if (loginFailure) return true;
+    return evaluate('document.body.innerText.includes(' + literal(username) + ')');
+  }, 'authenticated ' + username);
+  assert.equal(loginFailure, undefined, 'Browser login failed: ' + JSON.stringify(loginFailure));
   await waitText(username);
 }
 try {
@@ -85,6 +95,26 @@ try {
   });
   ws.addEventListener('message', event => {
     const message = JSON.parse(event.data);
+    if (message.method === 'Network.requestWillBeSent') {
+      const request = message.params.request;
+      const location = new URL(request.url);
+      if (location.origin === url && location.pathname.startsWith('/api/v1/')) {
+        apiRequests.set(message.params.requestId, { method: request.method, path: location.pathname });
+      }
+      return;
+    }
+    if (message.method === 'Network.responseReceived') {
+      const item = apiRequests.get(message.params.requestId);
+      if (item) {
+        const status = message.params.response.status;
+        apiTrace.push({ ...item, status });
+        if (item.path === '/api/v1/security/auth/login/' && status >= 400) {
+          loginFailure = { status, path: item.path };
+        }
+        apiRequests.delete(message.params.requestId);
+      }
+      return;
+    }
     const entry = commands.get(message.id);
     if (!entry) return;
     commands.delete(message.id); clearTimeout(entry.timer);
@@ -92,6 +122,7 @@ try {
     else entry.resolve(message.result);
   });
   await call('Page.enable');
+  await call('Network.enable');
   await call('Page.navigate', { url });
   await clickText('English');
   await login('browser-accountant');
@@ -155,5 +186,7 @@ try {
   ws?.close();
   chrome.kill();
   await Promise.race([new Promise(resolve => chrome.once('exit', resolve)), sleep(2000)]);
+  await writeFile(join(evidence, 'api-trace.json'), JSON.stringify(apiTrace, null, 2)).catch(() => {});
+  console.log('Browser API trace (method/path/status only):', JSON.stringify(apiTrace));
   await rm(profile, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
 }
