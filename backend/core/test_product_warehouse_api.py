@@ -94,6 +94,10 @@ class ProductWarehouseApiTests(TestCase):
             self.assertEqual(response.status_code, 200)
             row = response.data["results"][0] if "results" in response.data else response.data
             self.assertEqual(set(row), self.minimum)
+        empty = keeper.get(url, {"q": "not-present"}).data
+        self.assertEqual(empty["results"], [])
+        self.assertFalse(empty["can_filter_active"])
+        self.assertFalse(empty["can_create"])
         self.assertEqual(keeper.get(url, {"q": "123.4567"}).data["count"], 0)
         self.assertEqual(keeper.get(url, {"active": "true"}).status_code, 400)
         for method, path, body in ((keeper.post, url, self.payload(code="DENIED")),
@@ -107,6 +111,36 @@ class ProductWarehouseApiTests(TestCase):
         product.refresh_from_db()
         self.assertEqual(str(product.ref_purchase_price), "123.4567")
         self.assertTrue(product.is_active)
+
+    def test_product_reference_labels_and_independent_controls_follow_live_grants(self):
+        self.category.name_fa = "دسته"
+        self.category.save(update_fields=["name_fa"])
+        client, user = self.client_for("product-capabilities", "ACCOUNTANT")
+        url = "/api/v1/products/"
+        product = self.seed_product()
+        detail_url = f"{url}{product.pk}/"
+        listing = client.get(url).data
+        row = listing["results"][0]
+        self.assertTrue(listing["can_filter_active"])
+        self.assertTrue(listing["can_create"])
+        self.assertEqual(row["category_label"], {"name": "Fixture category", "name_fa": "دسته"})
+        self.assertEqual(row["primary_uom_label"]["name"], self.unit.name)
+        self.assertIsNone(row["secondary_uom_label"])
+        self.assertTrue(client.get(detail_url).data["can_set_active"])
+
+        self.grant(user, "catalog.uom.view", "DENY")
+        self.grant(user, "products.product.create", "DENY")
+        self.grant(user, "products.product.edit", "DENY")
+        listing = client.get(url).data
+        self.assertFalse(listing["can_create"])
+        self.assertIn("category_label", listing["results"][0])
+        self.assertNotIn("primary_uom_label", listing["results"][0])
+        detail = client.get(detail_url).data
+        self.assertNotIn("primary_uom_label", detail)
+        self.assertNotIn("ref_purchase_price", detail)
+        self.assertTrue(detail["can_set_active"])
+        self.grant(user, "products.product.deactivate", "DENY")
+        self.assertFalse(client.get(detail_url).data["can_set_active"])
 
     def test_product_strict_inputs_and_transaction_rollback(self):
         client, _ = self.client_for("product-invalid", "ACCOUNTANT")

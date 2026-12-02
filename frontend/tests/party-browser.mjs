@@ -215,6 +215,10 @@ try {
   }
   await clickText('Save');
   await waitText('Browser product');
+  assert.equal(await evaluate(`Array.from(document.querySelectorAll("tbody tr")).some(row => {
+    const cells = Array.from(row.cells, cell => cell.innerText.trim());
+    return cells.includes("Browser product") && cells.includes("Browser category") && cells.includes("Browser unit");
+  })`), true);
   async function openMaster(name) {
     const label = 'Details: ' + name;
     await until(() => evaluate('Array.from(document.querySelectorAll("button")).some(e => e.getAttribute("aria-label") === ' + literal(label) + ' && !e.disabled)'), label);
@@ -233,6 +237,15 @@ try {
   await clickText('Save');
   await waitText('Changes saved successfully.');
   await statusMaster('Browser product', 'Deactivate', 'Inactive');
+  await evaluate(`(() => {
+    const filter = document.querySelector('select[name="active"]');
+    filter.value = "true";
+    filter.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+  await clickText('Search');
+  await waitText('No records match the filters.');
+  await clickText('Clear filters');
+  await waitText('Browser product');
   await statusMaster('Browser product', 'Activate', 'Active');
   await screenshot('products-en');
   await clickText('دری');
@@ -283,6 +296,8 @@ try {
   await waitText('Private details or editing are unavailable for this user.');
   assert.equal(await evaluate('document.body.innerText.includes("123.4567") || document.body.innerText.includes("345.6789") || document.body.innerText.includes("Reference purchase price")'), false);
   assert.equal(await evaluate('Array.from(document.querySelectorAll("button")).some(e => ["Edit","Deactivate","New record"].includes(e.textContent.trim()))'), false);
+  assert.equal(await evaluate(`Boolean(document.querySelector('select[name="active"]'))`), false);
+  assert.equal(await evaluate('document.querySelector("main").innerText.includes("Browser category") || document.querySelector("main").innerText.includes("Browser unit")'), false);
   await screenshot('keeper-product-minimum');
   await clickText('Warehouses');
   await waitText('Keeper assigned warehouse');

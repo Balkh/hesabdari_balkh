@@ -5,7 +5,6 @@ Never derive permission keys, resource models or target kinds from input.
 """
 from collections.abc import Mapping
 
-from django.conf import settings
 from django.db import transaction
 from django.db.models import Q
 from rest_framework import serializers, status
@@ -15,17 +14,11 @@ from rest_framework.decorators import (
 )
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.parsers import JSONParser
-from rest_framework.permissions import BasePermission
 from rest_framework.response import Response
 
 from security.master_visibility import assigned_warehouse_rows, deny_scope, keeper_limited
 from security.operation_registry import OperationSpec, TARGET_URL_KWARG, erp_operations
-from security.permissions import HasErpOperation, IsAuthenticatedForERP
-
-
-class RequireStrictCatalogRBAC(BasePermission):
-    def has_permission(self, request, view):
-        return getattr(settings, "ERP_RBAC_ENFORCEMENT", None) is True
+from security.permissions import HasErpOperation, IsAuthenticatedForERP, RequireStrictRBAC
 
 
 class StrictInput(serializers.Serializer):
@@ -64,9 +57,8 @@ class ActiveInput(StrictInput):
     reason = serializers.CharField(max_length=500, required=False, allow_blank=True, default="")
 
 
-class CatalogQuery(serializers.Serializer):
+class BoundedSearchQuery(serializers.Serializer):
     q = serializers.CharField(max_length=200, required=False, allow_blank=True, default="")
-    active = serializers.ChoiceField(choices=("true", "false"), required=False)
     page = serializers.IntegerField(min_value=1, max_value=100000, default=1)
     page_size = serializers.IntegerField(min_value=1, max_value=100, default=50)
 
@@ -74,6 +66,10 @@ class CatalogQuery(serializers.Serializer):
         if set(data) - set(self.fields) or any(len(data.getlist(key)) != 1 for key in data):
             raise serializers.ValidationError({"non_field_errors": ["Unknown or repeated query parameter."]})
         return super().to_internal_value(data)
+
+
+class CatalogQuery(BoundedSearchQuery):
+    active = serializers.ChoiceField(choices=("true", "false"), required=False)
 
 
 class IdentityOutput(serializers.Serializer):
@@ -116,7 +112,7 @@ def identity_views(*, resource, target_kind, model, create, update, set_active, 
     @api_view(["GET", "HEAD", "POST"])
     @authentication_classes([SessionAuthentication])
     @parser_classes([JSONParser])
-    @permission_classes([IsAuthenticatedForERP, RequireStrictCatalogRBAC, HasErpOperation])
+    @permission_classes([IsAuthenticatedForERP, RequireStrictRBAC, HasErpOperation])
     def collection(request):
         if request.method in {"GET", "HEAD"}:
             query = CatalogQuery(data=request.query_params)
@@ -150,7 +146,7 @@ def identity_views(*, resource, target_kind, model, create, update, set_active, 
     @api_view(["GET", "HEAD", "PATCH"])
     @authentication_classes([SessionAuthentication])
     @parser_classes([JSONParser])
-    @permission_classes([IsAuthenticatedForERP, RequireStrictCatalogRBAC, HasErpOperation])
+    @permission_classes([IsAuthenticatedForERP, RequireStrictRBAC, HasErpOperation])
     def detail(request, pk):
         if request.method in {"GET", "HEAD"}:
             return Response(IdentityOutput(get_row(request, pk)).data)
@@ -169,7 +165,7 @@ def identity_views(*, resource, target_kind, model, create, update, set_active, 
     @api_view(["POST"])
     @authentication_classes([SessionAuthentication])
     @parser_classes([JSONParser])
-    @permission_classes([IsAuthenticatedForERP, RequireStrictCatalogRBAC, HasErpOperation])
+    @permission_classes([IsAuthenticatedForERP, RequireStrictRBAC, HasErpOperation])
     def active(request, pk):
         if warehouse_scoped and keeper_limited(request.user):
             deny_scope(request, "KEEPER_WAREHOUSE_MUTATION_RESTRICTED")

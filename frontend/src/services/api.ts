@@ -225,16 +225,33 @@ export async function setCatalogIdentityActive(resource: CatalogResource, id: nu
 }
 
 export type ProductMinimum = { id: number; code: string; name: string; name_fa: string; primary_uom_id: number; secondary_uom_id: number | null };
-export type ProductSummary = ProductMinimum & { category_id?: number; is_active?: boolean };
+export type ProductReferenceLabel = Pick<CatalogIdentity, "name" | "name_fa">;
+export type ProductSummary = ProductMinimum & {
+  category_id?: number;
+  is_active?: boolean;
+  category_label?: ProductReferenceLabel | null;
+  primary_uom_label?: ProductReferenceLabel | null;
+  secondary_uom_label?: ProductReferenceLabel | null;
+  can_set_active?: boolean;
+};
 export type ProductDetails = ProductSummary & { category_id: number; is_active: boolean; barcode: string; brand: string; description: string;
   conversion_factor: string; ref_purchase_price: string | null; ref_sales_price: string | null;
   min_stock: string; max_stock: string | null; reorder_point: string | null };
 export type ProductInput = { code: string; name: string; name_fa: string; category: number; primary_uom: number; secondary_uom: number | null;
   barcode: string; brand: string; description: string; conversion_factor: string; ref_purchase_price: string | null;
   ref_sales_price: string | null; min_stock: string; max_stock: string | null; reorder_point: string | null };
-export type ProductPageResult = { count: number; page: number; page_size: number; results: ProductSummary[] };
+export type ProductPageResult = {
+  count: number; page: number; page_size: number; results: ProductSummary[];
+  can_filter_active: boolean; can_create: boolean;
+};
 const decimalString = (v: unknown): v is string => typeof v === "string" && /^-?[0-9]+(?:\.[0-9]+)?$/.test(v) && v.length <= 32;
 const nullableDecimal = (v: unknown): v is string | null => v === null || decimalString(v);
+function checkedProductReferenceLabel(data: unknown): ProductReferenceLabel | null {
+  if (data === null) return null;
+  const r = partyRecord(data);
+  if (typeof r.name !== "string" || typeof r.name_fa !== "string") invalidPartyResponse();
+  return { name: r.name, name_fa: r.name_fa };
+}
 function checkedProductSummary(data: unknown): ProductSummary {
   const r = partyRecord(data);
   if (!positiveId(r.id) || typeof r.code !== "string" || !r.code.trim() || typeof r.name !== "string" ||
@@ -243,7 +260,15 @@ function checkedProductSummary(data: unknown): ProductSummary {
   const minimum = { id: r.id, code: r.code, name: r.name, name_fa: r.name_fa, primary_uom_id: r.primary_uom_id, secondary_uom_id: r.secondary_uom_id };
   if (r.category_id === undefined && r.is_active === undefined) return minimum;
   if (!positiveId(r.category_id) || typeof r.is_active !== "boolean") invalidPartyResponse();
-  return { ...minimum, category_id: r.category_id, is_active: r.is_active };
+  const summary: ProductSummary = { ...minimum, category_id: r.category_id, is_active: r.is_active };
+  for (const key of ["category_label", "primary_uom_label", "secondary_uom_label"] as const) {
+    if (r[key] !== undefined) summary[key] = checkedProductReferenceLabel(r[key]);
+  }
+  if (r.can_set_active !== undefined) {
+    if (typeof r.can_set_active !== "boolean") invalidPartyResponse();
+    summary.can_set_active = r.can_set_active;
+  }
+  return summary;
 }
 export function editableProduct(row: ProductSummary | ProductDetails): row is ProductDetails {
   return "conversion_factor" in row;
@@ -277,7 +302,12 @@ export async function getProducts(query: CatalogQuery, signal?: AbortSignal): Pr
       r.page_size > 100 || !Array.isArray(r.results) || r.results.length > r.page_size || r.results.length > r.count) invalidPartyResponse();
   const results = r.results.map(checkedProductSummary);
   if (new Set(results.map(row => row.id)).size !== results.length) invalidPartyResponse();
-  return { count: r.count, page: r.page, page_size: r.page_size, results };
+  if ((r.can_filter_active !== undefined && typeof r.can_filter_active !== "boolean") ||
+      (r.can_create !== undefined && typeof r.can_create !== "boolean")) invalidPartyResponse();
+  return {
+    count: r.count, page: r.page, page_size: r.page_size, results,
+    can_filter_active: r.can_filter_active === true, can_create: r.can_create === true,
+  };
 }
 export async function getProduct(id: number, signal?: AbortSignal): Promise<ProductSummary | ProductDetails> {
   const row = checkedProductDetail(await request(productPath(id), { signal }));

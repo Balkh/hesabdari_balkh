@@ -8,10 +8,10 @@ from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.parsers import JSONParser
 from rest_framework.response import Response
 
-from core.catalog_api import ActiveInput, RequireStrictCatalogRBAC
+from core.catalog_api import ActiveInput
 from security.master_visibility import deny_scope, keeper_limited
 from security.operation_registry import BINDING_TARGET_PRODUCT, OperationSpec, TARGET_URL_KWARG, erp_operations
-from security.permissions import HasErpOperation, IsAuthenticatedForERP
+from security.permissions import HasErpOperation, IsAuthenticatedForERP, RequireStrictRBAC
 from .models import Product
 from .serializers import ProductInput, ProductPatch, ProductQuery, ProductMinimum, ProductSummary, ProductDetail
 from .services import ProductValidationError, create_product, update_product, set_product_active
@@ -25,8 +25,10 @@ def spec(action, permission, *, object_bound=False):
                          binding_kind="OBJECT" if object_bound else "COLLECTION", **target)
 
 
-def row_for(pk, *, lock=False):
+def row_for(pk, *, lock=False, reference_labels=()):
     qs = Product.objects.select_for_update() if lock else Product.objects.all()
+    if reference_labels:
+        qs = qs.select_related(*reference_labels)
     row = qs.filter(pk=pk).first()
     if row is None:
         raise PermissionDenied("You do not have permission to perform this operation.")
@@ -41,11 +43,20 @@ def conflict():
     return Response({"error": {"code": "http_409", "message": "Product update conflicted with a stored constraint."}}, status=409)
 
 
+def permitted_reference_labels(request):
+    labels = []
+    if HasErpOperation.allows_projection_for_operation(request, "catalog.category.collection.list"):
+        labels.append("category")
+    if HasErpOperation.allows_projection_for_operation(request, "catalog.uom.collection.list"):
+        labels.extend(("primary_uom", "secondary_uom"))
+    return labels
+
+
 @erp_operations(GET=spec("collection.list", "view"), POST=spec("collection.create", "create"))
 @api_view(["GET", "HEAD", "POST"])
 @authentication_classes([SessionAuthentication])
 @parser_classes([JSONParser])
-@permission_classes([IsAuthenticatedForERP, RequireStrictCatalogRBAC, HasErpOperation])
+@permission_classes([IsAuthenticatedForERP, RequireStrictRBAC, HasErpOperation])
 def product_collection(request):
     limited = keeper_limited(request.user)
     if request.method in {"GET", "HEAD"}:
@@ -65,10 +76,24 @@ def product_collection(request):
         count = rows.count()
         fields = ("id", "code", "name", "name_fa", "primary_uom_id", "secondary_uom_id")
         serializer = ProductMinimum if limited else ProductSummary
+        labels = []
         if not limited:
             fields += ("category_id", "is_active")
-        return Response({"count": count, "page": params["page"], "page_size": size,
-                         "results": serializer(rows.values(*fields)[offset:offset + size], many=True).data})
+            labels = permitted_reference_labels(request)
+            if labels:
+                rows = rows.select_related(*labels)
+                fields += tuple(f"{label}__{name}" for label in labels for name in ("name", "name_fa"))
+        data = serializer(
+            rows.only(*fields)[offset:offset + size], many=True, context={"reference_labels": labels},
+        )
+        return Response({
+            "count": count, "page": params["page"], "page_size": size,
+            "can_filter_active": not limited,
+            "can_create": not limited and HasErpOperation.allows_projection_for_operation(
+                request, "products.product.collection.create",
+            ),
+            "results": data.data,
+        })
     if limited:
         deny_scope(request, "KEEPER_PRODUCT_MUTATION_RESTRICTED")
     serializer = ProductInput(data=request.data)
@@ -88,13 +113,18 @@ def product_collection(request):
 @api_view(["GET", "HEAD", "PATCH"])
 @authentication_classes([SessionAuthentication])
 @parser_classes([JSONParser])
-@permission_classes([IsAuthenticatedForERP, RequireStrictCatalogRBAC, HasErpOperation])
+@permission_classes([IsAuthenticatedForERP, RequireStrictRBAC, HasErpOperation])
 def product_detail(request, pk):
     limited = keeper_limited(request.user)
     if request.method in {"GET", "HEAD"}:
-        serializer = ProductMinimum if limited else (
-            ProductDetail if HasErpOperation.allows_additional_method(request, "PATCH") else ProductSummary)
-        return Response(serializer(row_for(pk)).data)
+        if limited:
+            return Response(ProductMinimum(row_for(pk)).data)
+        labels = permitted_reference_labels(request)
+        serializer = ProductDetail if HasErpOperation.allows_additional_method(request, "PATCH") else ProductSummary
+        row = row_for(pk, reference_labels=labels)
+        data = serializer(row, context={"reference_labels": labels}).data
+        data["can_set_active"] = HasErpOperation.allows_projection_for_operation(request, "products.product.object.set_active")
+        return Response(data)
     if limited:
         deny_scope(request, "KEEPER_PRODUCT_MUTATION_RESTRICTED")
     serializer = ProductPatch(data=request.data, partial=True)
@@ -113,7 +143,7 @@ def product_detail(request, pk):
 @api_view(["POST"])
 @authentication_classes([SessionAuthentication])
 @parser_classes([JSONParser])
-@permission_classes([IsAuthenticatedForERP, RequireStrictCatalogRBAC, HasErpOperation])
+@permission_classes([IsAuthenticatedForERP, RequireStrictRBAC, HasErpOperation])
 def product_active(request, pk):
     if keeper_limited(request.user):
         deny_scope(request, "KEEPER_PRODUCT_MUTATION_RESTRICTED")

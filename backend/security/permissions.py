@@ -8,6 +8,12 @@ class IsAuthenticatedForERP(BasePermission):
         return bool(request.user and request.user.is_authenticated)
 
 
+class RequireStrictRBAC(BasePermission):
+    def has_permission(self, request, view):
+        from django.conf import settings
+
+        return getattr(settings, "ERP_RBAC_ENFORCEMENT", None) is True
+
 
 class HasErpOperation(BasePermission):
     """Constructor-free RBAC permission for a server-declared view+method operation."""
@@ -152,17 +158,21 @@ class HasErpOperation(BasePermission):
 
     @staticmethod
     def allows_additional_method(request, method):
-        """Read-only projection check for another declared method on the same object.
+        """Read-only projection check for another declared method on the same object."""
+        return HasErpOperation._allows_projection(request, method=method)
 
-        Use the same operation-aware security boundary as primary dispatch.
-        This is not authorization to execute a second action. It neither
-        replaces the primary decision nor accepts caller-provided targets.
-        A missing/invalid context or failed decision yields no extra fields.
-        """
+    @staticmethod
+    def allows_projection_for_operation(request, operation_id):
+        """Check a server-selected registered operation for read-only response metadata."""
+        return HasErpOperation._allows_projection(request, operation_id=operation_id)
+
+    @staticmethod
+    def _allows_projection(request, *, method=None, operation_id=None):
         import logging
 
         from django.conf import settings
         from security.authorization import AuthContext, resolve_operation
+        from security.operation_registry import COLLECTION, OBJECT, OPERATION_SPECS
 
         try:
             if getattr(settings, "ERP_RBAC_ENFORCEMENT", None) is not True:
@@ -175,19 +185,27 @@ class HasErpOperation(BasePermission):
             operations = getattr(type(view), "erp_operation_specs", {})
             primary_method = "GET" if request.method == "HEAD" else request.method
             primary = operations.get(primary_method)
-            additional = operations.get(method)
-            if (primary_method != "GET" or primary is None or additional is None
-                    or primary.operation_id != context.get("operation_id")
-                    or primary.binding_kind != "OBJECT"
-                    or additional.binding_kind != "OBJECT"
-                    or primary.target_kind != additional.target_kind
-                    or primary.target_source != additional.target_source
-                    or primary.target_kwarg != additional.target_kwarg):
+            if (primary_method != "GET" or primary is None
+                    or primary.operation_id != context.get("operation_id")):
                 return False
-            target = additional.build_target_reference(request, view)
-            if (target is None or target.target_kind != context.get("target_kind")
-                    or str(target.pk) != context.get("target_id")):
+            additional = OPERATION_SPECS.get(operation_id) if operation_id is not None else operations.get(method)
+            if additional is None:
                 return False
+
+            target = None
+            if additional.binding_kind == OBJECT:
+                if (primary.binding_kind != OBJECT
+                        or primary.target_kind != additional.target_kind
+                        or primary.target_source != additional.target_source
+                        or primary.target_kwarg != additional.target_kwarg):
+                    return False
+                target = additional.build_target_reference(request, view)
+                if (target is None or target.target_kind != context.get("target_kind")
+                        or str(target.pk) != context.get("target_id")):
+                    return False
+            elif operation_id is None or additional.binding_kind != COLLECTION:
+                return False
+
             auth_context = AuthContext.from_request(request)
             if auth_context.session_user_id != request.user.pk:
                 return False

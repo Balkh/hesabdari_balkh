@@ -65,9 +65,20 @@ class ProductMinimum(serializers.Serializer):
     secondary_uom_id = serializers.IntegerField(allow_null=True)
 
 
+class ProductReferenceLabel(serializers.Serializer):
+    name = serializers.CharField()
+    name_fa = serializers.CharField()
+
+
 class ProductSummary(ProductMinimum):
     is_active = serializers.BooleanField()
     category_id = serializers.IntegerField()
+
+    def get_fields(self):
+        fields = super().get_fields()
+        for reference in self.context.get("reference_labels", ()):
+            fields[f"{reference}_label"] = ProductReferenceLabel(source=reference, allow_null=True)
+        return fields
 
 
 class ProductDetail(ProductSummary):

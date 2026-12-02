@@ -282,8 +282,20 @@ test('product transport preserves exact decimals, strips private list fields and
   Object.defineProperty(globalThis, 'document', { configurable: true, value: { cookie: 'csrftoken=' + 'A'.repeat(32) } });
   globalThis.fetch = async (path, init) => { calls.push({ path, init }); return new Response(JSON.stringify(path.endsWith('/csrf/') ? {} : reply), { status: 200 }); };
   try {
-    reply = { count: 1, page: 1, page_size: 25, results: [{ ...minimum, ref_purchase_price: 'private' }] };
-    assert.deepEqual((await getProducts({ page: 1, page_size: 25 })).results, [minimum]);
+    const labels = { category_label: { name: 'Category', name_fa: 'دسته' },
+      primary_uom_label: { name: 'Unit', name_fa: 'واحد' }, secondary_uom_label: null };
+    reply = { count: 1, page: 1, page_size: 25, can_filter_active: false, can_create: false,
+      results: [{ ...minimum, ...labels, ref_purchase_price: 'private', can_set_active: true }] };
+    const limited = await getProducts({ page: 1, page_size: 25 });
+    assert.deepEqual(limited.results, [minimum]);
+    assert.equal(limited.can_filter_active, false);
+    assert.equal(limited.can_create, false);
+    reply = { ...reply, can_filter_active: true, can_create: true, results: [{ ...summary, ...labels }] };
+    const normal = await getProducts({ page: 1, page_size: 25, active: 'false' });
+    assert.deepEqual(normal.results, [{ ...summary, ...labels }]);
+    assert.equal(normal.can_filter_active, true);
+    assert.equal(normal.can_create, true);
+    assert.match(calls.at(-1).path, /[?&]active=false(&|$)/);
     reply = { ...minimum, ref_purchase_price: 'private' };
     assert.deepEqual(await getProduct(7), minimum);
     assert.equal(editableProduct(await getProduct(7)), false);
