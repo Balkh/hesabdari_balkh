@@ -201,6 +201,62 @@ try {
     await waitText(name);
   }
   console.log('REAL CATALOG BROWSER PASS: both identity workspaces, edit/status, search, RTL/LTR.');
+  await clickText('Products');
+  await clickText('New record');
+  await fill('input[name="code"]', 'BROWSER-ITEM');
+  await fill('input[name="name"]', 'Browser product');
+  await fill('input[name="name_fa"]', 'کالای آزمایشی');
+  await fill('input[name="ref_purchase_price"]', '123.4567');
+  await fill('input[name="ref_sales_price"]', '234.5678');
+  for (const [label, name] of [['Category', 'Browser category'], ['Primary unit', 'Browser unit']]) {
+    const selector = 'select[aria-label="' + label + '"]';
+    await until(() => evaluate('Array.from(document.querySelector(' + literal(selector) + ')?.options || []).some(o => o.textContent.includes(' + literal(name) + '))'), 'reference ' + label);
+    await evaluate('(() => { const e = document.querySelector(' + literal(selector) + '); e.value = Array.from(e.options).find(o => o.textContent.includes(' + literal(name) + ')).value; e.dispatchEvent(new Event("change",{bubbles:true})); })()');
+  }
+  await clickText('Save');
+  await waitText('Browser product');
+  async function openMaster(name) {
+    const label = 'Details: ' + name;
+    await until(() => evaluate('Array.from(document.querySelectorAll("button")).some(e => e.getAttribute("aria-label") === ' + literal(label) + ' && !e.disabled)'), label);
+    await evaluate('Array.from(document.querySelectorAll("button")).find(e => e.getAttribute("aria-label") === ' + literal(label) + ').click()');
+  }
+  async function statusMaster(name, action, expected) {
+    await openMaster(name);
+    await clickText(action);
+    await clickText('Confirm');
+    await until(() => evaluate('Array.from(document.querySelectorAll("tbody tr")).some(e => e.innerText.includes(' + literal(name) + ') && Array.from(e.cells).some(c => c.innerText.trim() === ' + literal(expected) + '))'), name + ' ' + expected);
+  }
+  await openMaster('Browser product');
+  await waitText('123.4567');
+  await clickText('Edit');
+  await fill('input[name="ref_sales_price"]', '345.6789');
+  await clickText('Save');
+  await waitText('Changes saved successfully.');
+  await statusMaster('Browser product', 'Deactivate', 'Inactive');
+  await statusMaster('Browser product', 'Activate', 'Active');
+  await screenshot('products-en');
+  await clickText('دری');
+  assert.equal(await evaluate('document.querySelector("main").dir'), 'rtl');
+  await screenshot('products-fa');
+  await clickText('English');
+  await clickText('Warehouses');
+  await clickText('New record');
+  await fill('fieldset input[required]', 'Browser warehouse');
+  await clickText('Save');
+  await waitText('Browser warehouse');
+  await openMaster('Browser warehouse');
+  await clickText('Edit');
+  await fill('fieldset input:not([required])', 'گدام آزمایشی');
+  await clickText('Save');
+  await waitText('گدام آزمایشی');
+  await statusMaster('Browser warehouse', 'Deactivate', 'Inactive');
+  await statusMaster('Browser warehouse', 'Activate', 'Active');
+  await screenshot('warehouses-en');
+  await clickText('دری');
+  assert.equal(await evaluate('document.querySelector("main").dir'), 'rtl');
+  await screenshot('warehouses-fa');
+  await clickText('English');
+  console.log('REAL MASTER BROWSER PASS: product reference selectors and exact decimal editing, warehouse lifecycle, RTL/LTR.');
   await clickText('Sign out');
   await waitText('Sign in');
   assert.equal(await evaluate('document.body.innerText.includes("Browser created")'), false);
@@ -220,7 +276,19 @@ try {
     assert.equal(await evaluate('Array.from(document.querySelectorAll("nav a")).some(a => a.getAttribute("href") === ' + literal('/' + resource) + ')'), false);
     assert.equal(await evaluate('document.body.innerText.includes("Browser category") || document.body.innerText.includes("Browser unit")'), false);
   }
-  console.log('REAL BROWSER PASS: accountant create/edit/deactivate/reactivate, EN/LTR, FA/RTL, logout clearing, Keeper direct route denial.');
+  await clickText('English');
+  await clickText('Products');
+  await waitText('Browser product');
+  await openMaster('Browser product');
+  await waitText('Private details or editing are unavailable for this user.');
+  assert.equal(await evaluate('document.body.innerText.includes("123.4567") || document.body.innerText.includes("345.6789") || document.body.innerText.includes("Reference purchase price")'), false);
+  assert.equal(await evaluate('Array.from(document.querySelectorAll("button")).some(e => ["Edit","Deactivate","New record"].includes(e.textContent.trim()))'), false);
+  await screenshot('keeper-product-minimum');
+  await clickText('Warehouses');
+  await waitText('Keeper assigned warehouse');
+  assert.equal(await evaluate('document.body.innerText.includes("Restricted warehouse") || document.body.innerText.includes("Browser warehouse")'), false);
+  await screenshot('keeper-warehouse-scope');
+  console.log('REAL BROWSER PASS: accountant create/edit/deactivate/reactivate, EN/LTR, FA/RTL, logout clearing, Keeper direct route denial and master projections.');
 } catch (error) {
   if (ws?.readyState === WebSocket.OPEN) {
     await screenshot('failure').catch(() => {});

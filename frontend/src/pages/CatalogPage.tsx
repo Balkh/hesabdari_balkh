@@ -1,15 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
-import { ApiRequestError, getCatalog, getCatalogIdentity, createCatalogIdentity, updateCatalogIdentity, setCatalogIdentityActive } from "../services/api";
+import { ApiRequestError, getProducts, getCatalog, getCatalogIdentity, createCatalogIdentity, updateCatalogIdentity, setCatalogIdentityActive } from "../services/api";
 import type { CatalogResource, CatalogInput, CatalogIdentity, CatalogQuery, CatalogPageResult } from "../services/api";
 import { translations, type Language } from "../i18n/translations";
 import { Button, Card } from "../components";
 import { actionsStyle, cellStyle, fieldStyle, gridStyle, stackStyle, tableScrollStyle, tableStyle, toolbarStyle, fieldsetStyle, helpStyle, noticeStyle } from "../theme/sharedStyles";
 
 type AccessState = "checking" | "allowed" | "denied" | "unavailable";
-type Access = { state: AccessState; block: () => void; refresh: () => void };
+export type Access = { state: AccessState; block: () => void; refresh: () => void };
 const denied = (error: unknown) => error instanceof ApiRequestError && [401, 403].includes(error.status);
-function useCatalogAccess(resource: CatalogResource): Access {
+export function useCatalogAccess(resource: CatalogResource | "products"): Access {
   const [state, setState] = useState<AccessState>("checking");
   const [version, setVersion] = useState(0);
   const pending = useRef<AbortController | null>(null);
@@ -19,7 +19,8 @@ function useCatalogAccess(resource: CatalogResource): Access {
   }, []);
   useEffect(() => {
     const controller = new AbortController(); pending.current = controller;
-    getCatalog(resource, { page: 1, page_size: 1 }, controller.signal).then(() => {
+    const probe = resource === "products" ? getProducts({ page: 1, page_size: 1 }, controller.signal) : getCatalog(resource, { page: 1, page_size: 1 }, controller.signal);
+    probe.then(() => {
       if (!controller.signal.aborted) setState("allowed");
     }).catch(error => {
       if (!controller.signal.aborted) setState(denied(error) ? "denied" : "unavailable");
@@ -29,10 +30,12 @@ function useCatalogAccess(resource: CatalogResource): Access {
   return { state, block, refresh };
 }
 
-export function CatalogAccessGate({ children }: { children: (access: Record<CatalogResource, Access>) => ReactNode }) {
+export function CatalogAccessGate({ children }: { children: (access: Record<CatalogResource | "products", Access>) => ReactNode }) {
   const categories = useCatalogAccess("categories");
   const uom = useCatalogAccess("uom");
-  return <>{children({ categories, uom })}</>;
+  const warehouses = useCatalogAccess("warehouses");
+  const products = useCatalogAccess("products");
+  return <>{children({ categories, uom, warehouses, products })}</>;
 }
 export function CatalogRoute({ resource, language, access }: { resource: CatalogResource; language: Language; access: Access }) {
   const t = translations[language];

@@ -34,11 +34,22 @@ cd "$ROOT/backend"
 "$PY" manage.py migrate --no-input > "$EVIDENCE/migrate.log" 2>&1
 "$PY" manage.py shell -c '
 from django.contrib.auth import get_user_model
-from security.models import Role, UserRoleAssignment
+from security.models import Role, UserRoleAssignment, Permission, UserPermissionOverride, UserWarehouseScope
 from parties.services import create_party
+from warehouses.services import create_warehouse
 for username, role in [("browser-accountant", "ACCOUNTANT"), ("browser-keeper", "WAREHOUSE_KEEPER")]:
     user = get_user_model().objects.create_user(username=username, password="Browser-fixture-only-2026!")
     UserRoleAssignment.objects.create(user=user, role=Role.objects.get(code=role))
+# Explicit test-only grants allow the accountant fixture to exercise warehouse
+# mutation without bypassing the real permission resolver or GM MFA.
+accountant = get_user_model().objects.get(username="browser-accountant")
+keeper = get_user_model().objects.get(username="browser-keeper")
+for action in ("create", "edit", "deactivate"):
+    UserPermissionOverride.objects.create(user=accountant,
+        permission=Permission.objects.get(key="warehouses.warehouse." + action), effect="ALLOW")
+assigned = create_warehouse(name="Keeper assigned warehouse", name_fa="گدام مجاز")
+create_warehouse(name="Restricted warehouse", name_fa="گدام محدود")
+UserWarehouseScope.objects.create(user=keeper, warehouse=assigned)
 create_party(name="Browser seed", name_fa="آزمایش", is_supplier=True, phone="private-fixture")
 '
 "$PY" manage.py runserver 127.0.0.1:8000 --noreload > "$EVIDENCE/backend.log" 2>&1 &
@@ -106,6 +117,8 @@ cd "$ROOT/backend"
 from parties.models import Party
 from categories.models import Category
 from uom.models import UnitOfMeasure
+from products.models import Product
+from warehouses.models import Warehouse
 from accounting.models import JournalEntry
 from inventory.models import StockMovement
 from party_ledger.models import PartyLedgerAttribution
@@ -115,6 +128,12 @@ assert party.name_fa == "ویرایش مرورگر" and party.is_customer and pa
 for model, name in [(Category, "Browser category"), (UnitOfMeasure, "Browser unit")]:
     row = model.objects.get(name=name)
     assert row.name_fa == "ویرایش دسته" and row.is_active
+product = Product.objects.get(code="BROWSER-ITEM")
+assert product.name == "Browser product" and product.name_fa == "کالای آزمایشی"
+assert str(product.ref_purchase_price) == "123.4567" and str(product.ref_sales_price) == "345.6789"
+assert product.is_active and product.category.name == "Browser category" and product.primary_uom.name == "Browser unit"
+warehouse = Warehouse.objects.get(name="Browser warehouse")
+assert warehouse.name_fa == "گدام آزمایشی" and warehouse.is_active
 assert not JournalEntry.objects.exists() and not StockMovement.objects.exists() and not PartyLedgerAttribution.objects.exists()
 assert verify_audit_chain()["valid"]
 print("Browser persistence, zero financial effects and audit integrity: PASS")

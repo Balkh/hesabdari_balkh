@@ -180,13 +180,13 @@ export async function setPartyActive(id: number, is_active: boolean, reason: str
 
 // The identity master workspace shares one transport; URLs are closed over
 // this explicit allowlist, never constructed from arbitrary user input.
-export type CatalogResource = "categories" | "uom";
+export type CatalogResource = "categories" | "uom" | "warehouses";
 export type CatalogIdentity = { id: number; name: string; name_fa: string; is_active: boolean };
 export type CatalogInput = Pick<CatalogIdentity, "name" | "name_fa">;
 export type CatalogQuery = Pick<PartyQuery, "q" | "active" | "page" | "page_size">;
 export type CatalogPageResult = { count: number; page: number; page_size: number; results: CatalogIdentity[] };
 function catalogPath(resource: CatalogResource, id?: number): string {
-  if (resource !== "categories" && resource !== "uom") throw new ApiRequestError(0, "invalid_catalog_resource");
+  if (resource !== "categories" && resource !== "uom" && resource !== "warehouses") throw new ApiRequestError(0, "invalid_catalog_resource");
   if (id !== undefined && !positiveId(id)) throw new ApiRequestError(0, "invalid_catalog_id");
   return "/" + resource + "/" + (id === undefined ? "" : id + "/");
 }
@@ -222,4 +222,74 @@ export async function updateCatalogIdentity(resource: CatalogResource, id: numbe
 }
 export async function setCatalogIdentityActive(resource: CatalogResource, id: number, is_active: boolean, reason: string, signal?: AbortSignal): Promise<number> {
   return checkedPartyMutation(await post(catalogPath(resource, id) + "active/", { is_active, reason }, signal), id);
+}
+
+export type ProductMinimum = { id: number; code: string; name: string; name_fa: string; primary_uom_id: number; secondary_uom_id: number | null };
+export type ProductSummary = ProductMinimum & { category_id?: number; is_active?: boolean };
+export type ProductDetails = ProductSummary & { category_id: number; is_active: boolean; barcode: string; brand: string; description: string;
+  conversion_factor: string; ref_purchase_price: string | null; ref_sales_price: string | null;
+  min_stock: string; max_stock: string | null; reorder_point: string | null };
+export type ProductInput = { code: string; name: string; name_fa: string; category: number; primary_uom: number; secondary_uom: number | null;
+  barcode: string; brand: string; description: string; conversion_factor: string; ref_purchase_price: string | null;
+  ref_sales_price: string | null; min_stock: string; max_stock: string | null; reorder_point: string | null };
+export type ProductPageResult = { count: number; page: number; page_size: number; results: ProductSummary[] };
+const decimalString = (v: unknown): v is string => typeof v === "string" && /^-?[0-9]+(?:\.[0-9]+)?$/.test(v) && v.length <= 32;
+const nullableDecimal = (v: unknown): v is string | null => v === null || decimalString(v);
+function checkedProductSummary(data: unknown): ProductSummary {
+  const r = partyRecord(data);
+  if (!positiveId(r.id) || typeof r.code !== "string" || !r.code.trim() || typeof r.name !== "string" ||
+      !r.name.trim() || typeof r.name_fa !== "string" || !positiveId(r.primary_uom_id) ||
+      !(r.secondary_uom_id === null || positiveId(r.secondary_uom_id))) invalidPartyResponse();
+  const minimum = { id: r.id, code: r.code, name: r.name, name_fa: r.name_fa, primary_uom_id: r.primary_uom_id, secondary_uom_id: r.secondary_uom_id };
+  if (r.category_id === undefined && r.is_active === undefined) return minimum;
+  if (!positiveId(r.category_id) || typeof r.is_active !== "boolean") invalidPartyResponse();
+  return { ...minimum, category_id: r.category_id, is_active: r.is_active };
+}
+export function editableProduct(row: ProductSummary | ProductDetails): row is ProductDetails {
+  return "conversion_factor" in row;
+}
+function checkedProductDetail(data: unknown): ProductSummary | ProductDetails {
+  const r = partyRecord(data);
+  const summary = checkedProductSummary(r);
+  const fields = ["barcode", "brand", "description", "conversion_factor", "ref_purchase_price", "ref_sales_price", "min_stock", "max_stock", "reorder_point"];
+  // A minimum projection must never retain a private field even if present.
+  if (summary.category_id === undefined || fields.every(key => r[key] === undefined)) return summary;
+  if (typeof summary.is_active !== "boolean") invalidPartyResponse();
+  if (typeof r.barcode !== "string" || typeof r.brand !== "string" || typeof r.description !== "string" ||
+      !decimalString(r.conversion_factor) || !decimalString(r.min_stock) ||
+      !nullableDecimal(r.ref_purchase_price) || !nullableDecimal(r.ref_sales_price) ||
+      !nullableDecimal(r.max_stock) || !nullableDecimal(r.reorder_point)) invalidPartyResponse();
+  return { ...summary, category_id: summary.category_id, is_active: summary.is_active, barcode: r.barcode, brand: r.brand, description: r.description, conversion_factor: r.conversion_factor,
+    min_stock: r.min_stock, ref_purchase_price: r.ref_purchase_price, ref_sales_price: r.ref_sales_price,
+    max_stock: r.max_stock, reorder_point: r.reorder_point };
+}
+function productPath(id?: number) {
+  if (id !== undefined && !positiveId(id)) throw new ApiRequestError(0, "invalid_product_id");
+  return "/products/" + (id === undefined ? "" : id + "/");
+}
+export async function getProducts(query: CatalogQuery, signal?: AbortSignal): Promise<ProductPageResult> {
+  const params = new URLSearchParams({ page: String(query.page), page_size: String(query.page_size) });
+  if (query.q) params.set("q", query.q);
+  if (query.active) params.set("active", query.active);
+  const r = partyRecord(await request(productPath() + "?" + params.toString(), { signal }));
+  if (typeof r.count !== "number" || !Number.isSafeInteger(r.count) || r.count < 0 ||
+      r.page !== query.page || r.page_size !== query.page_size || !positiveId(r.page) || !positiveId(r.page_size) ||
+      r.page_size > 100 || !Array.isArray(r.results) || r.results.length > r.page_size || r.results.length > r.count) invalidPartyResponse();
+  const results = r.results.map(checkedProductSummary);
+  if (new Set(results.map(row => row.id)).size !== results.length) invalidPartyResponse();
+  return { count: r.count, page: r.page, page_size: r.page_size, results };
+}
+export async function getProduct(id: number, signal?: AbortSignal): Promise<ProductSummary | ProductDetails> {
+  const row = checkedProductDetail(await request(productPath(id), { signal }));
+  if (row.id !== id) invalidPartyResponse();
+  return row;
+}
+export async function createProduct(input: ProductInput, signal?: AbortSignal): Promise<number> {
+  return checkedPartyMutation(await post(productPath(), input, signal));
+}
+export async function updateProduct(id: number, input: Partial<ProductInput>, signal?: AbortSignal): Promise<number> {
+  return checkedPartyMutation(await post(productPath(id), input, signal, "PATCH"), id);
+}
+export async function setProductActive(id: number, is_active: boolean, reason: string, signal?: AbortSignal): Promise<number> {
+  return checkedPartyMutation(await post(productPath(id) + "active/", { is_active, reason }, signal), id);
 }

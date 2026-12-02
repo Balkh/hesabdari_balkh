@@ -270,3 +270,51 @@ test('catalog uses one bounded transport and one workspace for both identities',
   assert.match(page, /from "\.\.\/theme\/sharedStyles"/);
   assert.doesNotMatch(page, /localStorage|sessionStorage|setInterval|#[0-9a-fA-F]{3,8}\b/);
 });
+
+test('product transport preserves exact decimals, strips private list fields and rejects incomplete detail', async () => {
+  const { getProducts, getProduct, createProduct, updateProduct, setProductActive, editableProduct } = await import('../src/services/api.ts');
+  const { emptyProductForm, productInput, productChanges } = await import('../src/pages/productForm.ts');
+  const previous = globalThis.fetch, descriptor = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const minimum = { id: 7, code: 'ITEM', name: 'Product', name_fa: 'کالا', primary_uom_id: 2, secondary_uom_id: null };
+  const summary = { ...minimum, category_id: 1, is_active: true };
+  const full = { ...summary, barcode: '', brand: '', description: '', conversion_factor: '1.2500', min_stock: '0.000', ref_purchase_price: '1234567890123456.1234', ref_sales_price: null, max_stock: null, reorder_point: null };
+  let reply; const calls = [];
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: { cookie: 'csrftoken=' + 'A'.repeat(32) } });
+  globalThis.fetch = async (path, init) => { calls.push({ path, init }); return new Response(JSON.stringify(path.endsWith('/csrf/') ? {} : reply), { status: 200 }); };
+  try {
+    reply = { count: 1, page: 1, page_size: 25, results: [{ ...minimum, ref_purchase_price: 'private' }] };
+    assert.deepEqual((await getProducts({ page: 1, page_size: 25 })).results, [minimum]);
+    reply = { ...minimum, ref_purchase_price: 'private' };
+    assert.deepEqual(await getProduct(7), minimum);
+    assert.equal(editableProduct(await getProduct(7)), false);
+    reply = { ...summary, ref_purchase_price: '1.0000' };
+    await assert.rejects(getProduct(7), { code: 'invalid_response' });
+    reply = full;
+    assert.deepEqual(await getProduct(7), full);
+    const form = { ...emptyProductForm(), code: 'ITEM', name: 'Product', name_fa: 'کالا', category: '1', primary_uom: '2', ref_purchase_price: full.ref_purchase_price };
+    const input = productInput(form);
+    assert.equal(input.ref_purchase_price, full.ref_purchase_price);
+    assert.equal(input.secondary_uom, null);
+    assert.equal(productInput({ ...form, ref_purchase_price: '1.23456' }), null);
+    assert.equal(productInput({ ...form, primary_uom: '9007199254740993' }), null);
+    assert.equal(productInput({ ...form, min_stock: '1e3' }), null);
+    assert.deepEqual(productChanges(input, { ...input, name: 'Edited' }), { name: 'Edited' });
+    reply = { id: 7 };
+    assert.equal(await createProduct(input), 7);
+    assert.equal(JSON.parse(calls.at(-1).init.body).ref_purchase_price, full.ref_purchase_price);
+    await updateProduct(7, { ref_sales_price: null });
+    assert.equal(calls.at(-1).init.method, 'PATCH');
+    await setProductActive(7, false, '');
+    assert.equal(calls.at(-1).path, '/api/v1/products/7/active/');
+  } finally {
+    globalThis.fetch = previous;
+    if (descriptor) Object.defineProperty(globalThis, 'document', descriptor);
+    else delete globalThis.document;
+  }
+  const shell = await read('../src/app/App.tsx'), product = await read('../src/pages/ProductPage.tsx');
+  assert.match(shell, /<CatalogRoute resource="warehouses"/);
+  assert.match(shell, /<ProductRoute/);
+  assert.match(product, /from "\.\.\/theme\/sharedStyles"/);
+  assert.match(product, /editableProduct\(row\)/);
+  assert.doesNotMatch(product, /localStorage|sessionStorage|setInterval|#[0-9a-fA-F]{3,8}\b/);
+});

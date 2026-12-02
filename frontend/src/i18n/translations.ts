@@ -31,6 +31,7 @@ export const translations = {
     categories: "دسته‌بندی کالاها", uom: "واحدهای اندازه‌گیری", newIdentity: "رکورد جدید",
     identityInvalid: "نام و سایر اطلاعات را بررسی کنید.", identityNoResults: "رکوردی مطابق فیلترها یافت نشد.",
     catalogPermissionHelp: "سرور مجوز هر عملیات را هنگام ثبت بررسی می‌کند.",
+    products: "محصولات", warehouses: "گدام‌ها", productCode: "کد کالا", productCategory: "دسته‌بندی", primaryUnit: "واحد اصلی", secondaryUnit: "واحد فرعی", conversionFactor: "ضریب تبدیل", barcode: "بارکد", brand: "برند", description: "توضیحات", purchaseReference: "قیمت مرجع خرید", salesReference: "قیمت مرجع فروش", minStock: "حداقل موجودی", maxStock: "حداکثر موجودی", reorderPoint: "نقطه سفارش", chooseReference: "انتخاب رکورد", noReference: "بدون واحد فرعی", referenceUnavailable: "دسترسی به دسته‌بندی یا واحدها لازم است.", productInvalid: "فیلدهای الزامی و مقادیر اعشاری را بررسی کنید.", productConflict: "کد یا اطلاعات با رکورد موجود تداخل دارد؛ فهرست را بررسی کنید.", referenceId: "شناسه مرجع",
     reversed: "برگشت‌شده", open: "باز", closed: "بسته", locked: "قفل‌شده", draft: "پیش‌نویس", posted: "ثبت‌شده",
   },
   en: {
@@ -65,6 +66,7 @@ export const translations = {
     categories: "Categories", uom: "Units of measure", newIdentity: "New record",
     identityInvalid: "Check the name and other details.", identityNoResults: "No records match the filters.",
     catalogPermissionHelp: "The server checks permissions for every submitted operation.",
+    products: "Products", warehouses: "Warehouses", productCode: "Product code", productCategory: "Category", primaryUnit: "Primary unit", secondaryUnit: "Secondary unit", conversionFactor: "Conversion factor", barcode: "Barcode", brand: "Brand", description: "Description", purchaseReference: "Reference purchase price", salesReference: "Reference sales price", minStock: "Minimum stock", maxStock: "Maximum stock", reorderPoint: "Reorder point", chooseReference: "Select record", noReference: "No secondary unit", referenceUnavailable: "Category and unit access is required.", productInvalid: "Check required fields and exact decimal values.", productConflict: "The code or data conflicts with a stored record; review the list.", referenceId: "Reference ID",
     reversed: "Reversed", open: "Open", closed: "Closed", locked: "Locked", draft: "Draft", posted: "Posted",
   },
 } as const;

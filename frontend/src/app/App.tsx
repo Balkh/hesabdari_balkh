@@ -8,6 +8,7 @@ import { tokens } from "../theme/tokens";
 import { fieldStyle, loginFormStyle } from "../theme/sharedStyles";
 import { Button, Card } from "../components";
 import { FiscalPeriodsPage, LandedCostsPage } from "../pages/OperationalLists";
+import { ProductRoute } from "../pages/ProductPage";
 import { PartyAccessGate, PartiesPage } from "../pages/PartiesPage";
 import { CatalogAccessGate, CatalogRoute } from "../pages/CatalogPage";
 import { workspaceVisible } from "./workspaceVisibility";
@@ -111,7 +112,9 @@ export function App() {
           <nav style={{ display: "flex", gap: tokens.spacing.md, flexWrap: "wrap", marginTop: tokens.spacing.md }}>
             <Link to="/">{t.home}</Link><Link to="/periods">{t.periods}</Link><Link to="/landed-costs">{t.landed}</Link>{partyAccess.state === "allowed" && <Link to="/parties">{t.parties}</Link>}
             {catalogAccess.categories.state === "allowed" && <Link to="/categories">{t.categories}</Link>}
-            {catalogAccess.uom.state === "allowed" && <Link to="/uom">{t.uom}</Link>}<Link to="/about">{t.about}</Link>
+            {catalogAccess.uom.state === "allowed" && <Link to="/uom">{t.uom}</Link>}
+            {catalogAccess.products.state === "allowed" && <Link to="/products">{t.products}</Link>}
+            {catalogAccess.warehouses.state === "allowed" && <Link to="/warehouses">{t.warehouses}</Link>}<Link to="/about">{t.about}</Link>
           </nav>
         </Card>
         <div style={{ marginTop: tokens.spacing.md }}>
@@ -126,6 +129,8 @@ export function App() {
               </p><Button variant="secondary" disabled={partyAccess.state === "checking"} onClick={partyAccess.refresh}>{t.retry}</Button></Card>}/>
             <Route path="/categories" element={<CatalogRoute resource="categories" language={language} access={catalogAccess.categories}/>}/>
             <Route path="/uom" element={<CatalogRoute resource="uom" language={language} access={catalogAccess.uom}/>}/>
+            <Route path="/products" element={<ProductRoute language={language} access={catalogAccess.products} referencesAllowed={catalogAccess.categories.state === "allowed" && catalogAccess.uom.state === "allowed"}/>}/>
+            <Route path="/warehouses" element={<CatalogRoute resource="warehouses" language={language} access={catalogAccess.warehouses}/>}/>
             <Route path="/about" element={<Card><h2>{t.about}</h2><p>{t.subtitle}</p><p>{t.limited}</p></Card>}/>
             <Route path="*" element={<Card><Link to="/">{t.home}</Link></Card>}/>
           </Routes>
