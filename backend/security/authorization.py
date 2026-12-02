@@ -141,6 +141,8 @@ BINDING_TARGET_CATEGORY = "CATEGORY"
 BINDING_TARGET_UOM = "UOM"
 BINDING_TARGET_PRODUCT = "PRODUCT"
 BINDING_TARGET_LANDED_COST_DOCUMENT = "LANDED_COST_DOCUMENT"
+BINDING_TARGET_PURCHASE = "PURCHASE"
+BINDING_TARGET_SALE = "SALE"
 
 # Binding status vocabulary (server-owned operation metadata).
 BINDING_STATUS_DECLARED = "DECLARED"
@@ -416,6 +418,14 @@ def _binding_target_model(kind):
         from purchases.models import LandedCostDocument
 
         return LandedCostDocument
+    if kind == BINDING_TARGET_PURCHASE:
+        from purchases.models import Purchase
+
+        return Purchase
+    if kind == BINDING_TARGET_SALE:
+        from sales.models import Sale
+
+        return Sale
     model = _BINDING_TARGET_MODELS.get(kind)
     if model is None:
         raise LookupError(kind)
