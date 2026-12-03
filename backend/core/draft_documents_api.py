@@ -15,6 +15,7 @@ from rest_framework.parsers import JSONParser
 from rest_framework.response import Response
 
 from core.catalog_api import BoundedSearchQuery
+from core.draft_reference_labels import draft_reference_labels
 from core.idempotency import DuplicateOperationError, idempotent_operation
 from core.models import IdempotencyRecord
 from security.master_visibility import deny_scope, keeper_limited
@@ -155,6 +156,7 @@ def draft_document_views(*, domain, model, draft_status, target_kind, date_field
             editable = edit_fields(draft) if draft is not None else None
             if editable is not None:
                 row["edit_fields"] = editable
+                row["reference_labels"] = draft_reference_labels(request, editable)
         return Response(row)
 
     return collection, detail

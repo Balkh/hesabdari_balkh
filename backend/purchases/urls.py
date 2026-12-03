@@ -6,7 +6,7 @@ from documents.models import DraftFormKind
 from security.operation_registry import BINDING_TARGET_PURCHASE
 
 from . import landed_cost_views
-from .draft_inputs import PurchaseDraftInput, PurchaseDraftPatch, edit_purchase_draft
+from .draft_inputs import PurchaseDraftInput, PurchaseDraftPatch, edit_purchase_draft, purchase_draft_edit_fields
 from .models import Purchase, PurchaseStatus
 from .services import create_purchase
 
@@ -14,7 +14,7 @@ draft_collection, draft_detail = draft_document_views(
     domain="purchases", model=Purchase, draft_status=PurchaseStatus.DRAFT,
     target_kind=BINDING_TARGET_PURCHASE, date_field="purchase_date",
     detail_fields=("delivery_mode",), create=create_purchase, create_input=PurchaseDraftInput,
-    update=edit_purchase_draft, update_input=PurchaseDraftPatch,
+    update=edit_purchase_draft, update_input=PurchaseDraftPatch, edit_fields=purchase_draft_edit_fields,
 )
 
 form_collection, form_detail, form_complete, form_currencies = draft_form_views(

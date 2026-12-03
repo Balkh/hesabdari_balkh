@@ -3,6 +3,8 @@ import re
 
 from rest_framework import serializers
 
+MAX_DRAFT_LINES = 100
+
 
 class DraftInput(serializers.Serializer):
     def to_internal_value(self, data):

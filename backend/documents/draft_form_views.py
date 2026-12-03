@@ -12,6 +12,7 @@ from rest_framework.response import Response
 from core.catalog_api import BoundedPageQuery, BoundedSearchQuery
 from core.draft_documents_api import save_draft_once
 from core.draft_inputs import DraftInput
+from core.draft_reference_labels import draft_reference_labels
 from currencies.models import Currency
 from security.master_visibility import deny_scope, keeper_limited
 from security.mfa_policy import is_active_gm_holder
@@ -105,6 +106,9 @@ def draft_form_views(*, domain, kind, document_input, create_document):
         selected = eligible.order_by("-updated_at", "-pk").defer("form")[offset:offset + size]
         return Response({
             "count": eligible.count(), "page": page, "page_size": size,
+            "can_create": HasErpOperation.allows_projection_for_operation(
+                request, f"{domain}.document.draft_forms.create",
+            ),
             "results": [_form_summary(form) for form in selected],
         })
 
@@ -122,7 +126,16 @@ def draft_form_views(*, domain, kind, document_input, create_document):
                 pk=pk, operation=f"{domain}.document.draft_forms.replace", success_status=status.HTTP_200_OK,
                 response_fields=_revision_result,
             )
-        return Response({**_form_summary(draft_form), "form": draft_form.form})
+        open_form = draft_form.completed_at is None
+        return Response({
+            **_form_summary(draft_form),
+            "form": draft_form.form,
+            "reference_labels": draft_reference_labels(request, draft_form.form),
+            "can_edit": open_form and HasErpOperation.allows_additional_method(request, "PUT"),
+            "can_complete": open_form and HasErpOperation.allows_projection_for_operation(
+                request, f"{domain}.document.draft_forms.complete",
+            ),
+        })
 
     @erp_operations(POST=operation("complete", "create", object_bound=True))
     @api_view(["POST"])

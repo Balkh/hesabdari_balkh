@@ -95,8 +95,8 @@ class DraftDocumentApiTests(TestCase):
         financial_models = (JournalEntry, StockMovement, PartyLedgerAttribution)
         before = tuple(model.objects.count() for model in financial_models)
         for domain, draft, terminal, detail_fields in (
-            ("purchases", self.purchase, self.posted, {"delivery_mode"}),
-            ("sales", self.sale, self.finalized, {"sale_type", "channel", "payment_mode", "edit_fields"}),
+            ("purchases", self.purchase, self.posted, {"delivery_mode", "edit_fields", "reference_labels"}),
+            ("sales", self.sale, self.finalized, {"sale_type", "channel", "payment_mode", "edit_fields", "reference_labels"}),
         ):
             with self.subTest(domain=domain):
                 url = f"/api/v1/{domain}/drafts/"
@@ -246,6 +246,7 @@ class DraftDocumentApiTests(TestCase):
         )
         self.assertEqual(client.patch(detail, {"description": "denied"}, **options).status_code, 403)
         self.assertEqual(client.get(detail).status_code, 200)
+        self.assertNotIn("edit_fields", client.get(detail).data)
         keeper, user = self.session("draft-keeper-write", "WAREHOUSE_KEEPER")
         UserRoleAssignment.objects.create(user=user, role=Role.objects.get(code="ACCOUNTANT"))
         self.assertEqual(keeper.post(url, self.purchase_input(), **options).status_code, 403)

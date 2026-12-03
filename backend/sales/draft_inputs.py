@@ -1,11 +1,8 @@
 from rest_framework import serializers
 
-from core.draft_inputs import DraftDocumentInput, DraftInput, DraftLineInput
+from core.draft_inputs import MAX_DRAFT_LINES, DraftDocumentInput, DraftInput, DraftLineInput
 from .models import PaymentMode, SalesChannel
 from .services import can_edit_ordinary_sale_draft
-
-MAX_DRAFT_LINES = 100
-
 
 class SaleDraftLine(DraftLineInput):
     unit = serializers.IntegerField(min_value=1, max_value=2**63 - 1)

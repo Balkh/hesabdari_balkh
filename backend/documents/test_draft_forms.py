@@ -80,6 +80,9 @@ class DraftFormApiTests(TestCase):
         self.assertEqual(client.get(detail).json()["form"], initial["form"])
         listing = client.get(self.sales, {"page_size": 1}).data
         self.assertEqual(listing["count"], 1)
+        self.assertTrue(listing["can_create"])
+        self.assertTrue(client.get(detail).data["can_edit"])
+        self.assertTrue(client.get(detail).data["can_complete"])
         self.assertNotIn("form", listing["results"][0])
         self.assertEqual(client.get(self.sales, {"page_size": 101}).status_code, 400)
         incomplete = self.write(client, "post", detail + "complete/", {"revision": 1}, "complete-partial")
@@ -128,6 +131,8 @@ class DraftFormApiTests(TestCase):
                 self.assertEqual(saved["draft_id"], draft.pk)
                 self.assertEqual(saved["revision"], 3)
                 self.assertIsNotNone(saved["completed_at"])
+                self.assertFalse(saved["can_edit"])
+                self.assertFalse(saved["can_complete"])
                 self.assertEqual(self.write(
                     client, "put", detail, {"form": {}, "revision": 3}, "finished-form-edit",
                 ).status_code, 409)
@@ -151,6 +156,7 @@ class DraftFormApiTests(TestCase):
         )
         self.assertEqual(self.write(owner, "put", detail, {"form": {}, "revision": 1}, "edit-denied").status_code, 403)
         self.assertEqual(owner.get(detail).status_code, 200)
+        self.assertFalse(owner.get(detail).data["can_edit"])
         csrf_client = APIClient(enforce_csrf_checks=True)
         csrf_client.cookies = owner.cookies
         self.assertEqual(self.write(csrf_client, "post", self.sales, {"form": {}}, "csrf-required").status_code, 403)
@@ -158,6 +164,21 @@ class DraftFormApiTests(TestCase):
         UserRoleAssignment.objects.create(user=keeper_user, role=Role.objects.get(code="ACCOUNTANT"))
         self.assertEqual(keeper.get(self.sales).status_code, 403)
         self.assertEqual(self.write(keeper, "post", self.sales, {"form": {}}, "keeper-form").status_code, 403)
+
+    def test_resumed_references_respect_the_individual_master_permissions(self):
+        client, user = self.session("form-reference-label-reader")
+        response = self.write(client, "post", self.sales, {"form": self.sale_form()}, "labels-form")
+        self.assertEqual(response.status_code, 201, response.data)
+        detail = f"{self.sales}{response.data['id']}/"
+        labels = client.get(detail).data["reference_labels"]
+        self.assertEqual(labels[f"customer:{self.customer.pk}"]["name"], self.customer.name)
+        self.assertEqual(labels[f"product:{self.product.pk}"]["code"], self.product.code)
+        UserPermissionOverride.objects.create(
+            user=user, permission=Permission.objects.get(key="parties.party.view"), effect="DENY",
+        )
+        labels = client.get(detail).data["reference_labels"]
+        self.assertNotIn(f"customer:{self.customer.pk}", labels)
+        self.assertIn(f"product:{self.product.pk}", labels)
 
     def test_invalid_payload_and_completion_audit_failure_leave_form_resumable(self):
         client, _ = self.session("form-retry")
