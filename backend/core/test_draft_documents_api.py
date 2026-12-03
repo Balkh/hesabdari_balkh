@@ -1,5 +1,7 @@
 """Authorization and projection regressions for the purchase and sale draft reads."""
 from datetime import date
+from decimal import Decimal
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
@@ -7,7 +9,9 @@ from rest_framework.test import APIClient
 
 from accounting.models import JournalEntry
 from categories.services import create_category
+from core.models import IdempotencyRecord
 from currencies.models import Currency
+from documents.models import NumberSequence
 from inventory.models import StockMovement
 from parties.services import create_party
 from party_ledger.models import PartyLedgerAttribution
@@ -17,7 +21,7 @@ from purchases.services import create_purchase
 from sales.models import PaymentMode, Sale, SaleStatus, SalesChannel
 from sales.services import create_sale
 from security.audit_chain import verify_audit_chain
-from security.models import AuditEvent, Permission, Role, UserPermissionOverride, UserRoleAssignment
+from security.models import AuditChainHead, AuditEvent, Permission, Role, UserPermissionOverride, UserRoleAssignment
 from security.session_service import register_login_session
 from uom.services import create_uom
 from warehouses.services import create_warehouse
@@ -32,33 +36,33 @@ class DraftDocumentApiTests(TestCase):
     def setUpTestData(cls):
         day = date(2026, 1, 15)
         currency = Currency.objects.create(code="AFN", name="Afghani", is_base=True)
-        warehouse = create_warehouse(name="Draft fixture warehouse")
-        supplier = create_party(name="Fixture supplier", is_supplier=True)
-        customer = create_party(name="Fixture customer", is_customer=True)
-        unit = create_uom(name="Draft fixture unit")
-        product = create_product(code="DRAFT-SKU", name="Draft fixture product", name_fa="کالا",
-                                 category=create_category(name="Draft fixture category"), primary_uom=unit)
-        line = {"product": product, "quantity": 2, "unit_price": "12.3456"}
+        cls.warehouse = create_warehouse(name="Draft fixture warehouse")
+        cls.supplier = create_party(name="Fixture supplier", is_supplier=True)
+        cls.customer = create_party(name="Fixture customer", is_customer=True)
+        cls.unit = create_uom(name="Draft fixture unit")
+        cls.product = create_product(code="DRAFT-SKU", name="Draft fixture product", name_fa="کالا",
+                                     category=create_category(name="Draft fixture category"), primary_uom=cls.unit)
+        line = {"product": cls.product, "quantity": 2, "unit_price": "12.3456"}
         cls.purchase = create_purchase(
-            supplier=supplier, purchase_date=day, currency=currency, warehouse=warehouse,
+            supplier=cls.supplier, purchase_date=day, currency=currency, warehouse=cls.warehouse,
             lines=[line], document_number="PI-READ-DRAFT",
         )
         cls.sale = create_sale(
-            customer=customer, sale_date=day, currency=currency, channel=SalesChannel.WHOLESALE,
-            payment_mode=PaymentMode.CREDIT, lines=[{**line, "unit": unit}], document_number="SI-READ-DRAFT",
+            customer=cls.customer, sale_date=day, currency=currency, channel=SalesChannel.WHOLESALE,
+            payment_mode=PaymentMode.CREDIT, lines=[{**line, "unit": cls.unit}], document_number="SI-READ-DRAFT",
         )
         cls.next_purchase = create_purchase(
-            supplier=supplier, purchase_date=day, currency=currency, warehouse=warehouse,
+            supplier=cls.supplier, purchase_date=day, currency=currency, warehouse=cls.warehouse,
             lines=[line], document_number="PI-OTHER-DRAFT",
         )
         # Terminal-state fixtures exercise read isolation independently of posting.
         cls.posted = Purchase.objects.create(
-            document_number="PI-READ-POSTED", supplier=supplier, purchase_date=day,
-            warehouse=warehouse, currency=currency, exchange_rate="1.0000", rate_date=day,
+            document_number="PI-READ-POSTED", supplier=cls.supplier, purchase_date=day,
+            warehouse=cls.warehouse, currency=currency, exchange_rate="1.0000", rate_date=day,
             status=PurchaseStatus.POSTED,
         )
         cls.finalized = Sale.objects.create(
-            document_number="SI-READ-FINAL", customer=customer, sale_date=day,
+            document_number="SI-READ-FINAL", customer=cls.customer, sale_date=day,
             currency=currency, channel=SalesChannel.WHOLESALE, payment_mode=PaymentMode.CREDIT,
             status=SaleStatus.FINALIZED,
         )
@@ -71,6 +75,20 @@ class DraftDocumentApiTests(TestCase):
         if register:
             register_login_session(user, client.session.session_key)
         return client, user
+
+    def purchase_input(self):
+        return {
+            "supplier": self.supplier.pk, "warehouse": self.warehouse.pk, "currency": "AFN",
+            "purchase_date": "2026-01-15",
+            "lines": [{"product": self.product.pk, "quantity": 2, "unit_price": "12.3456"}],
+        }
+
+    def sale_input(self):
+        return {
+            "customer": self.customer.pk, "currency": "AFN", "sale_date": "2026-01-15",
+            "channel": "WHOLESALE", "payment_mode": "CREDIT",
+            "lines": [{"product": self.product.pk, "unit": self.unit.pk, "quantity": 2, "unit_price": "12.3456"}],
+        }
 
     def test_draft_only_reads_have_bounded_identity_projection_and_no_financial_effect(self):
         client, _ = self.session("draft-reader", "ACCOUNTANT")
@@ -101,8 +119,10 @@ class DraftDocumentApiTests(TestCase):
                 self.assertEqual(absent.status_code, 403)
                 self.assertEqual(terminal_response.status_code, absent.status_code)
                 self.assertEqual(terminal_response.data, absent.data)
-                self.assertEqual(client.post(url, {"status": "POSTED"}, format="json").status_code, 403)
-                self.assertEqual(client.patch(f"{url}{draft.pk}/", {"status": "POSTED"}, format="json").status_code, 403)
+                options = {"format": "json", "HTTP_IDEMPOTENCY_KEY": "read-must-not-post"}
+                self.assertEqual(client.post(url, {"status": "POSTED"}, **options).status_code, 400)
+                expected = 400 if domain == "purchases" else 403
+                self.assertEqual(client.patch(f"{url}{draft.pk}/", {"status": "POSTED"}, **options).status_code, expected)
                 draft.refresh_from_db()
                 self.assertEqual(draft.status, "DRAFT")
         self.assertEqual(tuple(model.objects.count() for model in financial_models), before)
@@ -145,3 +165,121 @@ class DraftDocumentApiTests(TestCase):
         self.assertTrue(AuditEvent.objects.filter(
             user=user, reason="KEEPER_DRAFT_DOCUMENT_VIEW_RESTRICTED",
         ).exists())
+
+    def test_create_both_drafts_and_edit_purchase_with_idempotent_retries(self):
+        client, user = self.session("draft-writer", "ACCOUNTANT")
+        financial_models = (JournalEntry, StockMovement, PartyLedgerAttribution)
+        before = tuple(model.objects.count() for model in financial_models)
+        for domain, model, payload in (
+            ("purchases", Purchase, self.purchase_input()),
+            ("sales", Sale, self.sale_input()),
+        ):
+            with self.subTest(domain=domain):
+                url = f"/api/v1/{domain}/drafts/"
+                options = {"format": "json", "HTTP_IDEMPOTENCY_KEY": "initial-draft"}
+                response = client.post(url, payload, **options)
+                self.assertEqual(response.status_code, 201, response.data)
+                self.assertEqual(client.post(url, payload, **options).data, response.data)
+                conflict = client.post(url, {**payload, "lines": [dict(payload["lines"][0], quantity=3)]}, **options)
+                self.assertEqual(conflict.status_code, 409)
+                draft = model.objects.get(pk=response.data["id"])
+                self.assertEqual(draft.created_by, user)
+                self.assertEqual(draft.status, "DRAFT")
+                self.assertEqual(draft.lines.get().unit_price, Decimal("12.3456"))
+                self.assertEqual(model.objects.filter(created_by=user).count(), 1)
+                self.assertEqual(AuditEvent.objects.filter(
+                    user=user, action="CREATE", entity=model.__name__, entity_id=str(draft.pk),
+                ).count(), 1)
+
+        purchase = Purchase.objects.get(created_by=user)
+        route = f"/api/v1/purchases/drafts/{purchase.pk}/"
+        edit = {"lines": [{"product": self.product.pk, "quantity": 3, "unit_price": "17.1234"}]}
+        options = {"format": "json", "HTTP_IDEMPOTENCY_KEY": "edit-lines"}
+        response = client.patch(route, edit, **options)
+        self.assertEqual(response.status_code, 200, response.data)
+        first_line = purchase.lines.get()
+        self.assertEqual(first_line.quantity, 3)
+        self.assertEqual(first_line.unit_price, Decimal("17.1234"))
+        self.assertEqual(client.patch(route, edit, **options).data, response.data)
+        self.assertEqual(purchase.lines.get().pk, first_line.pk)
+        self.assertEqual(AuditEvent.objects.filter(
+            user=user, action="UPDATE", entity="Purchase", entity_id=str(purchase.pk),
+        ).count(), 1)
+        self.assertEqual(tuple(model.objects.count() for model in financial_models), before)
+        self.assertTrue(verify_audit_chain()["valid"])
+
+    def test_write_validation_and_rollback_preserve_number_and_retry_key(self):
+        client, _ = self.session("draft-validation", "ACCOUNTANT")
+        url = "/api/v1/purchases/drafts/"
+        payload = self.purchase_input()
+        options = {"format": "json", "HTTP_IDEMPOTENCY_KEY": "recoverable-draft"}
+        self.assertEqual(client.post(url, payload, format="json").status_code, 400)
+        for data in (
+            {"lines": []}, {"purchase_date": "2026-1-15"}, {"supplier": True},
+            {"description": 5}, {"document_number": "CLIENT-NUMBER"}, {"total": "0.00"},
+            {"lines": [dict(payload["lines"][0], unit_price=12.34)]},
+            {"lines": [dict(payload["lines"][0], unit_price="12.34567")]},
+            {"lines": [dict(payload["lines"][0], price_ignored="12.0000")]},
+        ):
+            with self.subTest(data=data):
+                self.assertEqual(client.post(url, {**payload, **data}, **options).status_code, 400)
+        previous_count = Purchase.objects.count()
+        previous_keys = IdempotencyRecord.objects.count()
+        previous_numbers = NumberSequence.objects.count()
+        with patch.object(AuditChainHead, "save", side_effect=RuntimeError("fixture audit rollback")):
+            self.assertEqual(client.post(url, payload, **options).status_code, 500)
+        self.assertEqual(Purchase.objects.count(), previous_count)
+        self.assertEqual(IdempotencyRecord.objects.count(), previous_keys)
+        self.assertEqual(NumberSequence.objects.count(), previous_numbers)
+        self.assertEqual(client.post(url, payload, **options).status_code, 201)
+
+    def test_draft_write_permissions_csrf_and_posted_boundary(self):
+        client, user = self.session("draft-protection", "ACCOUNTANT")
+        url = "/api/v1/purchases/drafts/"
+        detail = f"{url}{self.purchase.pk}/"
+        options = {"format": "json", "HTTP_IDEMPOTENCY_KEY": "protected-draft"}
+        self.assertEqual(client.patch(f"{url}{self.posted.pk}/", {"description": "fixture"}, **options).status_code, 403)
+        csrf_client = APIClient(enforce_csrf_checks=True)
+        csrf_client.cookies = client.cookies
+        self.assertEqual(csrf_client.post(url, self.purchase_input(), **options).status_code, 403)
+        UserPermissionOverride.objects.create(
+            user=user, permission=Permission.objects.get(key="purchases.document.edit_draft"), effect="DENY",
+        )
+        self.assertEqual(client.patch(detail, {"description": "denied"}, **options).status_code, 403)
+        self.assertEqual(client.get(detail).status_code, 200)
+        keeper, user = self.session("draft-keeper-write", "WAREHOUSE_KEEPER")
+        UserRoleAssignment.objects.create(user=user, role=Role.objects.get(code="ACCOUNTANT"))
+        self.assertEqual(keeper.post(url, self.purchase_input(), **options).status_code, 403)
+        self.assertEqual(keeper.post("/api/v1/sales/drafts/", self.sale_input(), **options).status_code, 403)
+        self.assertEqual(keeper.patch(detail, {"description": "denied"}, **options).status_code, 403)
+
+    def test_changing_purchase_currency_requires_a_fresh_rate_snapshot(self):
+        client, _ = self.session("draft-rate", "ACCOUNTANT")
+        Currency.objects.create(code="USD", name="US Dollar")
+        route = f"/api/v1/purchases/drafts/{self.purchase.pk}/"
+        options = {"format": "json", "HTTP_IDEMPOTENCY_KEY": "new-currency"}
+        self.assertEqual(client.patch(route, {"currency": "USD"}, **options).status_code, 400)
+        self.purchase.refresh_from_db()
+        self.assertEqual(self.purchase.currency.code, "AFN")
+        valid = {"currency": "USD", "rate": "70.0123", "rate_date": "2026-01-14"}
+        self.assertEqual(client.patch(route, valid, **options).status_code, 200)
+        self.purchase.refresh_from_db()
+        self.assertEqual(self.purchase.currency.code, "USD")
+        self.assertEqual(self.purchase.exchange_rate, Decimal("70.0123"))
+        self.assertEqual(self.purchase.rate_date, date(2026, 1, 14))
+
+    def test_purchase_and_sale_drafts_continue_numbering_when_year_changes_back(self):
+        client, _ = self.session("draft-year-change", "ACCOUNTANT")
+        for domain, model, date_field, payload, prefix in (
+            ("purchases", Purchase, "purchase_date", self.purchase_input(), "PI"),
+            ("sales", Sale, "sale_date", self.sale_input(), "SI"),
+        ):
+            results = []
+            for attempt, day in enumerate(("2026-01-15", "2026-04-15", "2026-02-15")):
+                response = client.post(
+                    f"/api/v1/{domain}/drafts/", {**payload, date_field: day},
+                    format="json", HTTP_IDEMPOTENCY_KEY=f"year-change-{attempt}",
+                )
+                self.assertEqual(response.status_code, 201, response.data)
+                results.append(model.objects.get(pk=response.data["id"]).document_number)
+            self.assertEqual(results, [f"{prefix}-1404-00001", f"{prefix}-1405-00001", f"{prefix}-1404-00002"])

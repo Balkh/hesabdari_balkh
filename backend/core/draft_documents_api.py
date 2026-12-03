@@ -1,37 +1,103 @@
-"""Read only the identity and routing fields of persisted domain drafts."""
+"""Session-protected transport over the canonical commercial draft services."""
+import hashlib
+import json
+import re
+from decimal import DecimalException
+
+from django.core.serializers.json import DjangoJSONEncoder
+from django.db import DataError
 from django.db.models import F
+from rest_framework import status
 from rest_framework.authentication import SessionAuthentication
-from rest_framework.decorators import api_view, authentication_classes, permission_classes
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.decorators import api_view, authentication_classes, parser_classes, permission_classes
+from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.parsers import JSONParser
 from rest_framework.response import Response
 
 from core.catalog_api import BoundedSearchQuery
+from core.idempotency import DuplicateOperationError, idempotent_operation
+from core.models import IdempotencyRecord
 from security.master_visibility import deny_scope, keeper_limited
 from security.operation_registry import OperationSpec, TARGET_URL_KWARG, erp_operations
 from security.permissions import HasErpOperation, IsAuthenticatedForERP, RequireStrictRBAC
 
 
-def draft_document_views(*, domain, model, draft_status, target_kind, date_field, detail_fields):
+def save_draft_once(request, input_class, service, *, operation, success_status, pk=None):
+    token = request.headers.get("Idempotency-Key", "")
+    if not re.fullmatch(r"[A-Za-z0-9._:-]{1,96}", token):
+        raise ValidationError({"idempotency_key": ["A valid Idempotency-Key header is required."]})
+    serializer = input_class(data=request.data, partial=pk is not None)
+    serializer.is_valid(raise_exception=True)
+    values = serializer.validated_data
+    payload = json.dumps(values, cls=DjangoJSONEncoder, sort_keys=True, separators=(",", ":"))
+    fingerprint = hashlib.sha256(payload.encode()).hexdigest()
+    key = "draft:" + hashlib.sha256(f"{operation}:{request.user.pk}:{pk}:{token}".encode()).hexdigest()
+    try:
+        with idempotent_operation(key=key, operation=operation) as record:
+            draft = service(values)
+            record.response_status = success_status
+            record.response_body = {"id": draft.pk, "fingerprint": fingerprint}
+            record.save(update_fields=["response_status", "response_body"])
+    except DuplicateOperationError:
+        saved = IdempotencyRecord.objects.filter(key=key, operation=operation).first()
+        if saved and saved.response_body and saved.response_body.get("fingerprint") == fingerprint:
+            return Response({"id": saved.response_body["id"]}, status=saved.response_status)
+        return Response(
+            {"error": {"code": "draft_conflict", "message": "The draft request conflicts with a stored record."}},
+            status=status.HTTP_409_CONFLICT,
+        )
+    except (DataError, DecimalException):
+        raise ValidationError({"non_field_errors": ["A draft amount or value exceeds its supported range."]})
+    except ValueError as exc:
+        raise ValidationError({"non_field_errors": [str(exc)]})
+    return Response({"id": draft.pk}, status=success_status)
+
+
+def draft_document_views(*, domain, model, draft_status, target_kind, date_field, detail_fields,
+                         create, create_input, update=None, update_input=None):
     permission_key = f"{domain}.document.view"
     identity_fields = ("id", "document_number", "document_date", "status", "currency_code")
 
-    def drafts(request):
+    def require_non_keeper(request, reason):
         if keeper_limited(request.user):
-            deny_scope(request, "KEEPER_DRAFT_DOCUMENT_VIEW_RESTRICTED")
-        return model.objects.filter(status=draft_status).annotate(
+            deny_scope(request, reason)
+
+    def drafts():
+        return model.objects.filter(status=draft_status)
+
+    def draft_projection():
+        return drafts().annotate(
             document_date=F(date_field), currency_code=F("currency__code"),
         )
 
-    @erp_operations(GET=OperationSpec(
-        operation_id=f"{domain}.document.drafts.list",
-        permission_key=permission_key,
-        binding_kind="COLLECTION",
-    ))
-    @api_view(["GET", "HEAD"])
+    create_operation = f"{domain}.document.drafts.create"
+    edit_operation = f"{domain}.document.drafts.edit"
+
+    @erp_operations(
+        GET=OperationSpec(
+            operation_id=f"{domain}.document.drafts.list",
+            permission_key=permission_key,
+            binding_kind="COLLECTION",
+        ),
+        POST=OperationSpec(
+            operation_id=create_operation,
+            permission_key=f"{domain}.document.create",
+            binding_kind="COLLECTION",
+        ),
+    )
+    @api_view(["GET", "HEAD", "POST"])
     @authentication_classes([SessionAuthentication])
+    @parser_classes([JSONParser])
     @permission_classes([IsAuthenticatedForERP, RequireStrictRBAC, HasErpOperation])
     def collection(request):
-        rows = drafts(request).order_by("-document_date", "-pk")
+        if request.method == "POST":
+            require_non_keeper(request, "KEEPER_DRAFT_DOCUMENT_MUTATION_RESTRICTED")
+            return save_draft_once(
+                request, create_input, lambda values: create(user=request.user, **values),
+                operation=create_operation, success_status=status.HTTP_201_CREATED,
+            )
+        require_non_keeper(request, "KEEPER_DRAFT_DOCUMENT_VIEW_RESTRICTED")
+        rows = draft_projection().order_by("-document_date", "-pk")
         query = BoundedSearchQuery(data=request.query_params)
         query.is_valid(raise_exception=True)
         params = query.validated_data
@@ -46,19 +112,36 @@ def draft_document_views(*, domain, model, draft_status, target_kind, date_field
             "results": list(rows.values(*identity_fields)[offset:offset + size]),
         })
 
-    @erp_operations(GET=OperationSpec(
-        operation_id=f"{domain}.document.drafts.retrieve",
-        permission_key=permission_key,
-        binding_kind="OBJECT",
-        target_kind=target_kind,
-        target_source=TARGET_URL_KWARG,
-        target_kwarg="pk",
-    ))
-    @api_view(["GET", "HEAD"])
+    target = {"binding_kind": "OBJECT", "target_kind": target_kind,
+              "target_source": TARGET_URL_KWARG, "target_kwarg": "pk"}
+    detail_operations = {"GET": OperationSpec(
+        operation_id=f"{domain}.document.drafts.retrieve", permission_key=permission_key, **target,
+    )}
+    if update is not None:
+        detail_operations["PATCH"] = OperationSpec(
+            operation_id=edit_operation, permission_key=f"{domain}.document.edit_draft", **target,
+        )
+
+    @erp_operations(**detail_operations)
+    @api_view(["HEAD", *detail_operations])
     @authentication_classes([SessionAuthentication])
+    @parser_classes([JSONParser])
     @permission_classes([IsAuthenticatedForERP, RequireStrictRBAC, HasErpOperation])
     def detail(request, pk):
-        row = drafts(request).filter(pk=pk).values(*identity_fields, *detail_fields).first()
+        if request.method == "PATCH":
+            require_non_keeper(request, "KEEPER_DRAFT_DOCUMENT_MUTATION_RESTRICTED")
+
+            def edit(values):
+                draft = drafts().select_for_update().filter(pk=pk).first()
+                if draft is None:
+                    raise PermissionDenied("You do not have permission to perform this operation.")
+                return update(draft, user=request.user, **values)
+
+            return save_draft_once(
+                request, update_input, edit, pk=pk, operation=edit_operation, success_status=status.HTTP_200_OK,
+            )
+        require_non_keeper(request, "KEEPER_DRAFT_DOCUMENT_VIEW_RESTRICTED")
+        row = draft_projection().filter(pk=pk).values(*identity_fields, *detail_fields).first()
         if row is None:
             raise PermissionDenied("You do not have permission to perform this operation.")
         return Response(row)
