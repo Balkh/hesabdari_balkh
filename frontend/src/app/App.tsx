@@ -4,11 +4,13 @@ import { BrowserRouter, Link, Route, Routes } from "react-router-dom";
 import { ApiRequestError, getCurrentUser, login, logout } from "../services/api";
 import type { CurrentUser, LoginInput } from "../services/api";
 import { translations, type Language } from "../i18n/translations";
+import { draftLabels } from "../i18n/drafts";
 import { tokens } from "../theme/tokens";
 import { fieldStyle, loginFormStyle } from "../theme/sharedStyles";
 import { Button, Card } from "../components";
 import { FiscalPeriodsPage, LandedCostsPage } from "../pages/OperationalLists";
 import { ProductRoute } from "../pages/ProductPage";
+import { DraftRoute } from "../pages/DraftWorkspace";
 import { PartyAccessGate, PartiesPage } from "../pages/PartiesPage";
 import { CatalogAccessGate, CatalogRoute } from "../pages/CatalogPage";
 import { workspaceVisible } from "./workspaceVisibility";
@@ -111,6 +113,8 @@ export function App() {
           </div>
           <nav style={{ display: "flex", gap: tokens.spacing.md, flexWrap: "wrap", marginTop: tokens.spacing.md }}>
             <Link to="/">{t.home}</Link><Link to="/periods">{t.periods}</Link><Link to="/landed-costs">{t.landed}</Link>{partyAccess.state === "allowed" && <Link to="/parties">{t.parties}</Link>}
+            {catalogAccess.purchases.state === "allowed" && <Link to="/purchases">{draftLabels[language].purchases}</Link>}
+            {catalogAccess.sales.state === "allowed" && <Link to="/sales">{draftLabels[language].sales}</Link>}
             {catalogAccess.categories.state === "allowed" && <Link to="/categories">{t.categories}</Link>}
             {catalogAccess.uom.state === "allowed" && <Link to="/uom">{t.uom}</Link>}
             {catalogAccess.products.state === "allowed" && <Link to="/products">{t.products}</Link>}
@@ -131,6 +135,8 @@ export function App() {
             <Route path="/uom" element={<CatalogRoute resource="uom" language={language} access={catalogAccess.uom}/>}/>
             <Route path="/products" element={<ProductRoute language={language} access={catalogAccess.products} referencesAllowed={catalogAccess.categories.state === "allowed" && catalogAccess.uom.state === "allowed"}/>}/>
             <Route path="/warehouses" element={<CatalogRoute resource="warehouses" language={language} access={catalogAccess.warehouses}/>}/>
+            <Route path="/purchases" element={<DraftRoute key="purchases" domain="purchases" language={language} access={catalogAccess.purchases}/>}/>
+            <Route path="/sales" element={<DraftRoute key="sales" domain="sales" language={language} access={catalogAccess.sales}/>}/>
             <Route path="/about" element={<Card><h2>{t.about}</h2><p>{t.subtitle}</p><p>{t.limited}</p></Card>}/>
             <Route path="*" element={<Card><Link to="/">{t.home}</Link></Card>}/>
           </Routes>

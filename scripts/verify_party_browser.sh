@@ -34,6 +34,7 @@ cd "$ROOT/backend"
 "$PY" manage.py migrate --no-input > "$EVIDENCE/migrate.log" 2>&1
 "$PY" manage.py shell -c '
 from django.contrib.auth import get_user_model
+from currencies.models import Currency
 from security.models import Role, UserRoleAssignment, Permission, UserPermissionOverride, UserWarehouseScope
 from parties.services import create_party
 from warehouses.services import create_warehouse
@@ -51,6 +52,7 @@ assigned = create_warehouse(name="Keeper assigned warehouse", name_fa="گدام 
 create_warehouse(name="Restricted warehouse", name_fa="گدام محدود")
 UserWarehouseScope.objects.create(user=keeper, warehouse=assigned)
 create_party(name="Browser seed", name_fa="آزمایش", is_supplier=True, phone="private-fixture")
+Currency.objects.create(code="AFN", name="Afghani", is_base=True)
 '
 "$PY" manage.py runserver 127.0.0.1:8000 --noreload > "$EVIDENCE/backend.log" 2>&1 &
 DJANGO_PID=$!
@@ -122,6 +124,9 @@ from warehouses.models import Warehouse
 from accounting.models import JournalEntry
 from inventory.models import StockMovement
 from party_ledger.models import PartyLedgerAttribution
+from documents.models import DraftForm
+from purchases.models import Purchase, PurchaseStatus
+from sales.models import Sale, SaleStatus
 from security.audit_chain import verify_audit_chain
 party = Party.objects.get(name="Browser created")
 assert party.name_fa == "ویرایش مرورگر" and party.is_customer and party.is_supplier and party.is_active
@@ -134,6 +139,16 @@ assert str(product.ref_purchase_price) == "123.4567" and str(product.ref_sales_p
 assert product.is_active and product.category.name == "Browser category" and product.primary_uom.name == "Browser unit"
 warehouse = Warehouse.objects.get(name="Browser warehouse")
 assert warehouse.name_fa == "گدام آزمایشی" and warehouse.is_active
+purchase = Purchase.objects.get()
+assert purchase.status == PurchaseStatus.DRAFT and purchase.supplier.name == "Browser seed"
+assert purchase.warehouse == warehouse and purchase.description == "Reviewed purchase draft"
+assert str(purchase.lines.get().unit_price) == "12.3456"
+sale = Sale.objects.get()
+assert sale.status == SaleStatus.DRAFT and sale.customer == party
+assert sale.lines.get().unit == product.primary_uom and str(sale.lines.get().unit_price) == "24.5678"
+assert DraftForm.objects.count() == 2
+assert DraftForm.objects.filter(purchase=purchase, completed_at__isnull=False).exists()
+assert DraftForm.objects.filter(sale=sale, completed_at__isnull=False).exists()
 assert not JournalEntry.objects.exists() and not StockMovement.objects.exists() and not PartyLedgerAttribution.objects.exists()
 assert verify_audit_chain()["valid"]
 print("Browser persistence, zero financial effects and audit integrity: PASS")

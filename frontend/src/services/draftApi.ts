@@ -1,0 +1,142 @@
+import { getCatalog, getParties, getProducts, invalidResponse, positiveId, post, request, responseRecord } from "./api";
+
+export type DraftDomain = "purchases" | "sales";
+type Page<T> = { count: number; results: T[] };
+type Query = { page: number; page_size: number; q?: string };
+export type FormSummary = {
+  id: number; revision: number; updated_at: string; completed_at: string | null; draft_id: number | null;
+};
+export type SavedForm = FormSummary & {
+  form: Record<string, unknown>; can_edit: boolean; can_complete: boolean; references: Record<string, ReferenceOption>;
+};
+export type DocumentSummary = { id: number; document_number: string; document_date: string; currency_code: string };
+export type DraftDocument = DocumentSummary & { edit_fields?: Record<string, unknown>; references: Record<string, ReferenceOption> };
+
+const paths = { purchases: "/purchases/", sales: "/sales/" };
+
+function objectPath(path: string, id: number): string {
+  if (!positiveId(id)) invalidResponse();
+  return path + id + "/";
+}
+
+function queryString(query: Query) {
+  const params = new URLSearchParams({ page: String(query.page), page_size: String(query.page_size) });
+  if (query.q) params.set("q", query.q);
+  return "?" + params.toString();
+}
+
+function checkedPage<T>(row: Record<string, unknown>, query: Query, parse: (value: unknown) => T): Page<T> {
+  if (typeof row.count !== "number" || !Number.isSafeInteger(row.count) || row.count < 0 ||
+      row.page !== query.page || row.page_size !== query.page_size || !Array.isArray(row.results) ||
+      row.results.length > query.page_size || row.results.length > row.count) invalidResponse();
+  return { count: row.count, results: row.results.map(parse) };
+}
+
+function checkedForm(data: unknown): FormSummary {
+  const row = responseRecord(data);
+  if (!positiveId(row.id) || !positiveId(row.revision) || typeof row.updated_at !== "string" ||
+      !(row.completed_at === null || typeof row.completed_at === "string") ||
+      !(row.draft_id === null || positiveId(row.draft_id))) invalidResponse();
+  return {
+    id: row.id, revision: row.revision, updated_at: row.updated_at, completed_at: row.completed_at, draft_id: row.draft_id,
+  };
+}
+
+function checkedDocument(data: unknown): DocumentSummary {
+  const row = responseRecord(data);
+  if (!positiveId(row.id) || row.status !== "DRAFT" || typeof row.document_number !== "string" ||
+      typeof row.document_date !== "string" || typeof row.currency_code !== "string") invalidResponse();
+  return { id: row.id, document_number: row.document_number, document_date: row.document_date, currency_code: row.currency_code };
+}
+
+function checkedReferences(data: unknown): Record<string, ReferenceOption> {
+  if (data === undefined) return {};
+  const labels: Record<string, ReferenceOption> = {};
+  for (const [key, value] of Object.entries(responseRecord(data))) {
+    if (!/^(supplier|customer|warehouse|product|unit):[1-9][0-9]*$/.test(key)) invalidResponse();
+    const option = responseRecord(value);
+    if (typeof option.value !== "string" || typeof option.name !== "string" || typeof option.name_fa !== "string" ||
+        (option.code !== undefined && typeof option.code !== "string")) invalidResponse();
+    labels[key] = { value: option.value, name: option.name, name_fa: option.name_fa, code: option.code };
+  }
+  return labels;
+}
+
+export async function getDraftForms(domain: DraftDomain, query: Query, signal?: AbortSignal) {
+  const row = responseRecord(await request(paths[domain] + "draft-forms/" + queryString(query), { signal }));
+  return { ...checkedPage(row, query, checkedForm), can_create: row.can_create === true };
+}
+
+export async function getDraftForm(domain: DraftDomain, id: number, signal?: AbortSignal): Promise<SavedForm> {
+  const row = responseRecord(await request(objectPath(paths[domain] + "draft-forms/", id), { signal }));
+  const summary = checkedForm(row);
+  if (summary.id !== id) invalidResponse();
+  return { ...summary, form: responseRecord(row.form), can_edit: row.can_edit === true, can_complete: row.can_complete === true,
+    references: checkedReferences(row.reference_labels) };
+}
+
+export async function getDraftDocuments(domain: DraftDomain, query: Query, signal?: AbortSignal) {
+  const row = responseRecord(await request(paths[domain] + "drafts/" + queryString(query), { signal }));
+  return checkedPage(row, query, checkedDocument);
+}
+
+export async function getDraftDocument(domain: DraftDomain, id: number, signal?: AbortSignal): Promise<DraftDocument> {
+  const row = responseRecord(await request(objectPath(paths[domain] + "drafts/", id), { signal }));
+  const summary = checkedDocument(row);
+  if (summary.id !== id) invalidResponse();
+  return { ...summary, edit_fields: row.edit_fields === undefined ? undefined : responseRecord(row.edit_fields),
+    references: checkedReferences(row.reference_labels) };
+}
+
+export async function saveDraftForm(domain: DraftDomain, form: object, existing: { id: number; revision: number } | undefined,
+  key: string, signal: AbortSignal) {
+  const root = paths[domain] + "draft-forms/";
+  const path = existing ? objectPath(root, existing.id) : root;
+  const row = responseRecord(await post(path, existing ? { form, revision: existing.revision } : { form },
+    signal, existing ? "PUT" : "POST", key));
+  if (!positiveId(row.id) || !positiveId(row.revision) || (existing && row.id !== existing.id)) invalidResponse();
+  return { id: row.id, revision: row.revision };
+}
+
+export async function completeDraftForm(domain: DraftDomain, id: number, revision: number, key: string, signal: AbortSignal) {
+  const row = responseRecord(await post(objectPath(paths[domain] + "draft-forms/", id) + "complete/",
+    { revision }, signal, "POST", key));
+  if (!positiveId(row.id)) invalidResponse();
+  return row.id;
+}
+
+export async function editDraftDocument(domain: DraftDomain, id: number, changes: object, key: string, signal: AbortSignal) {
+  const row = responseRecord(await post(objectPath(paths[domain] + "drafts/", id), changes, signal, "PATCH", key));
+  if (row.id !== id) invalidResponse();
+}
+
+export type ReferenceKind = "supplier" | "customer" | "warehouse" | "product" | "unit" | "currency";
+export type ReferenceOption = { value: string; name: string; name_fa: string; code?: string; primaryUnit?: string };
+export async function getDraftReferences(domain: DraftDomain, kind: ReferenceKind, query: Query, signal: AbortSignal): Promise<Page<ReferenceOption>> {
+  const activeQuery = { ...query, active: "true" as const };
+  if (kind === "supplier" || kind === "customer") {
+    const page = await getParties({ ...activeQuery, role: kind }, signal);
+    return { count: page.count, results: page.results.map(row => ({
+      value: String(row.id), name: row.name, name_fa: row.name_fa,
+    })) };
+  }
+  if (kind === "product") {
+    const page = await getProducts(activeQuery, signal);
+    return { count: page.count, results: page.results.map(row => ({
+      value: String(row.id), name: row.name, name_fa: row.name_fa, code: row.code,
+      primaryUnit: String(row.primary_uom_id),
+    })) };
+  }
+  if (kind === "warehouse" || kind === "unit") {
+    const page = await getCatalog(kind === "warehouse" ? "warehouses" : "uom", activeQuery, signal);
+    return { count: page.count, results: page.results.map(row => ({
+      value: String(row.id), name: row.name, name_fa: row.name_fa,
+    })) };
+  }
+  const row = responseRecord(await request(paths[domain] + "draft-forms/currencies/" + queryString(query), { signal }));
+  return checkedPage(row, query, value => {
+    const option = responseRecord(value);
+    if (typeof option.code !== "string" || typeof option.name !== "string") invalidResponse();
+    return { value: option.code, code: option.code, name: option.name, name_fa: "" };
+  });
+}

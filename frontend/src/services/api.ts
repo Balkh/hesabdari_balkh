@@ -26,7 +26,7 @@ function csrfToken(): string {
   }
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+export async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   let response: Response;
   try {
     response = await fetch("/api/v1" + path, {
@@ -47,12 +47,16 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return data as T;
 }
 
-async function post<T>(path: string, input: object, signal?: AbortSignal, method: "POST" | "PATCH" = "POST"): Promise<T> {
+export async function post<T>(path: string, input: object, signal?: AbortSignal,
+  method: "POST" | "PATCH" | "PUT" = "POST", idempotencyKey?: string): Promise<T> {
   await request("/security/csrf/", { signal });
   signal?.throwIfAborted();
   return request<T>(path, {
     method, signal,
-    headers: { "Content-Type": "application/json", "X-CSRFToken": csrfToken() },
+    headers: {
+      "Content-Type": "application/json", "X-CSRFToken": csrfToken(),
+      ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}),
+    },
     body: JSON.stringify(input),
   });
 }
@@ -122,6 +126,7 @@ function partyRecord(data: unknown): Record<string, unknown> {
 function positiveId(id: unknown): id is number {
   return typeof id === "number" && Number.isSafeInteger(id) && id > 0;
 }
+export { partyRecord as responseRecord, invalidPartyResponse as invalidResponse, positiveId };
 function checkedPartySummary(data: unknown): PartySummary {
   const r = partyRecord(data);
   if (!positiveId(r.id) || typeof r.name !== "string" || !r.name.trim() || typeof r.name_fa !== "string" ||

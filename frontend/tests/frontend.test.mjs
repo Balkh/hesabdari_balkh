@@ -4,6 +4,27 @@ import { readFile } from 'node:fs/promises';
 
 const read = (path) => readFile(new URL(path, import.meta.url), 'utf8');
 
+test('draft form input preserves partial lines and decimal precision, and sends explicit sale removals', async () => {
+  const { draftChanges, draftIsComplete, draftPayload, normalizeDraftDigits, readDraftValues } =
+    await import('../src/pages/draftForm.ts');
+  const incomplete = readDraftValues('sales', { sale_date: '2026-01-15', lines: [{ quantity: 2 }] });
+  assert.deepEqual(draftPayload('sales', incomplete), { sale_date: '2026-01-15', lines: [{ quantity: 2 }] });
+  assert.equal(draftIsComplete('sales', draftPayload('sales', incomplete)), false);
+  const normalized = normalizeDraftDigits('۱۲٫٣۴۵۶');
+  assert.equal(normalized, '12.3456');
+  const sale = readDraftValues('sales', {
+    customer: 4, currency: 'AFN', sale_date: '2026-01-15', channel: 'RETAIL', payment_mode: 'CREDIT',
+    lines: [{ id: 2, product: 4, unit: 1, quantity: 2, unit_price: normalized },
+      { id: 3, product: 5, unit: 1, quantity: 1, unit_price: '1.0000' }],
+  });
+  const before = draftPayload('sales', sale, true);
+  const after = draftPayload('sales', { ...sale, lines: [sale.lines[0]] }, true);
+  assert.equal(draftIsComplete('sales', after), true);
+  assert.deepEqual(draftChanges('sales', before, after), { lines: after.lines, removed_lines: [{ id: 3 }] });
+  const invalid = { ...sale, lines: [{ key: 1, fields: { unit_price: '12.34567' } }] };
+  assert.equal(draftPayload('sales', invalid), null);
+});
+
 test('frontend foundation has bilingual and directional architecture', async () => {
   const source = await read('../src/i18n/translations.ts');
   assert.match(source, /fa:/);

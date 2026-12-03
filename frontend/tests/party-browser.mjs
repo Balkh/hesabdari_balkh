@@ -58,6 +58,20 @@ async function fill(selector, value) {
   await until(() => evaluate('Boolean(document.querySelector(' + literal(selector) + '))'), selector);
   await evaluate('(() => { const e = document.querySelector(' + literal(selector) + '); const p = e instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; Object.getOwnPropertyDescriptor(p, "value").set.call(e, ' + literal(value) + '); e.dispatchEvent(new Event("input", {bubbles:true})); e.dispatchEvent(new Event("change", {bubbles:true})); })()');
 }
+async function selectValue(selector, value) {
+  await until(() => evaluate('Boolean(document.querySelector(' + literal(selector) + '))'), selector);
+  await evaluate('(() => { const field = document.querySelector(' + literal(selector) + '); field.value = ' +
+    literal(value) + '; field.dispatchEvent(new Event("change", {bubbles:true})); })()');
+}
+async function chooseDraftReference(label, option) {
+  await until(() => evaluate('Array.from(document.querySelectorAll("button")).some(button => button.getAttribute("aria-label") === ' +
+    literal(label) + ' && !button.disabled)'), label);
+  await evaluate('Array.from(document.querySelectorAll("button")).find(button => button.getAttribute("aria-label") === ' +
+    literal(label) + ').click()');
+  await until(() => evaluate('Boolean(document.querySelector("dialog[open]")?.contains(document.activeElement))'),
+    'reference picker keyboard focus');
+  await clickText(option);
+}
 async function waitText(text) {
   await until(() => evaluate('document.body.innerText.includes(' + literal(text) + ')'), text);
 }
@@ -270,6 +284,70 @@ try {
   await screenshot('warehouses-fa');
   await clickText('English');
   console.log('REAL MASTER BROWSER PASS: product reference selectors and exact decimal editing, warehouse lifecycle, RTL/LTR.');
+  await clickText('Purchases');
+  await clickText('New form');
+  await fill('input[name="purchase_date"]', '2026-01-15');
+  await fill('textarea[name="description"]', 'Incomplete browser purchase');
+  await clickText('Add line');
+  await fill('input[data-line-field="quantity"]', '2');
+  await clickText('Save form');
+  await waitText('Form saved.');
+  await clickText('Cancel');
+  await clickText('Open form');
+  await until(() => evaluate('document.querySelector(\'textarea[name="description"]\')?.value === "Incomplete browser purchase"'),
+    'purchase form resumed');
+  assert.equal(await evaluate('document.querySelector(\'input[data-line-field="quantity"]\').value'), '2');
+  await chooseDraftReference('Supplier', 'Browser seed');
+  await chooseDraftReference('Currency', 'AFN · Afghani');
+  await chooseDraftReference('Warehouse', 'Browser warehouse');
+  await chooseDraftReference('Product · Line 1', 'BROWSER-ITEM · Browser product');
+  await fill('input[data-line-field="unit_price"]', '12.3456');
+  await clickText('Save form');
+  await clickText('Create draft document');
+  await waitText('Draft document created.');
+  await fill('textarea[name="description"]', 'Reviewed purchase draft');
+  await clickText('Save document changes');
+  await waitText('Document changes saved.');
+  await until(() => evaluate('document.querySelector(\'textarea[name="description"]\')?.value === "Reviewed purchase draft"'),
+    'saved purchase reloaded');
+  await waitText('Browser seed');
+  await waitText('Browser warehouse');
+  await evaluate('document.querySelector("h3").scrollIntoView()');
+  await screenshot('purchase-draft-en');
+
+  await clickText('Sales');
+  await clickText('New form');
+  await fill('input[name="sale_date"]', '2026-01-15');
+  await selectValue('select[name="channel"]', 'RETAIL');
+  await selectValue('select[name="payment_mode"]', 'CREDIT');
+  await chooseDraftReference('Customer', 'Browser created');
+  await chooseDraftReference('Currency', 'AFN · Afghani');
+  await clickText('Add line');
+  await chooseDraftReference('Product · Line 1', 'BROWSER-ITEM · Browser product');
+  await chooseDraftReference('Unit · Line 1', 'Browser unit');
+  await fill('input[data-line-field="quantity"]', '۳');
+  await fill('input[data-line-field="unit_price"]', '۲۳٫۴۵۶۷');
+  await clickText('Save form');
+  await clickText('Create draft document');
+  await waitText('Draft document created.');
+  await fill('input[data-line-field="unit_price"]', '24.5678');
+  await clickText('Save document changes');
+  await waitText('Document changes saved.');
+  await until(() => evaluate('document.querySelector(\'input[data-line-field="unit_price"]\')?.value === "24.5678"'),
+    'saved sale reloaded');
+  await waitText('Browser created');
+  await clickText('دری');
+  assert.equal(await evaluate('document.querySelector("main").dir'), 'rtl');
+  await waitText('ویرایش مرورگر');
+  await evaluate('document.querySelector("h3").scrollIntoView()');
+  await screenshot('sale-draft-fa');
+  await call('Emulation.setDeviceMetricsOverride', { width: 412, height: 900, deviceScaleFactor: 1, mobile: false });
+  await until(() => evaluate('document.documentElement.scrollWidth <= innerWidth'), 'draft form fits the mobile viewport');
+  await evaluate('document.querySelector("h3").scrollIntoView()');
+  await screenshot('sale-draft-fa-mobile');
+  await call('Emulation.clearDeviceMetricsOverride');
+  await clickText('English');
+  console.log('REAL DRAFT BROWSER PASS: partial resume, scoped references, purchase and sale draft creation and edits.');
   await clickText('Sign out');
   await waitText('Sign in');
   assert.equal(await evaluate('document.body.innerText.includes("Browser created")'), false);
@@ -288,6 +366,12 @@ try {
       ') && Array.from(document.querySelectorAll("[role=alert]")).some(e => e.textContent.includes("دسترسی مجاز نیست یا نشست پایان یافته است."))'), 'keeper denied ' + resource);
     assert.equal(await evaluate('Array.from(document.querySelectorAll("nav a")).some(a => a.getAttribute("href") === ' + literal('/' + resource) + ')'), false);
     assert.equal(await evaluate('document.body.innerText.includes("Browser category") || document.body.innerText.includes("Browser unit")'), false);
+  }
+  for (const resource of ['purchases', 'sales']) {
+    await call('Page.navigate', { url: url + '/' + resource });
+    await waitText('دسترسی مجاز نیست یا نشست پایان یافته است.');
+    assert.equal(await evaluate('Array.from(document.querySelectorAll("nav a")).some(a => a.getAttribute("href") === ' +
+      literal('/' + resource) + ')'), false);
   }
   await clickText('English');
   await clickText('Products');
