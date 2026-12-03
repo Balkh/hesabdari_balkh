@@ -184,7 +184,10 @@ export type CatalogResource = "categories" | "uom" | "warehouses";
 export type CatalogIdentity = { id: number; name: string; name_fa: string; is_active: boolean };
 export type CatalogInput = Pick<CatalogIdentity, "name" | "name_fa">;
 export type CatalogQuery = Pick<PartyQuery, "q" | "active" | "page" | "page_size">;
-export type CatalogPageResult = { count: number; page: number; page_size: number; results: CatalogIdentity[] };
+export type CatalogDetails = CatalogIdentity & { can_edit?: boolean; can_set_active?: boolean };
+export type CatalogPageResult = {
+  count: number; page: number; page_size: number; results: CatalogIdentity[]; can_create: boolean;
+};
 function catalogPath(resource: CatalogResource, id?: number): string {
   if (resource !== "categories" && resource !== "uom" && resource !== "warehouses") throw new ApiRequestError(0, "invalid_catalog_resource");
   if (id !== undefined && !positiveId(id)) throw new ApiRequestError(0, "invalid_catalog_id");
@@ -207,11 +210,18 @@ export async function getCatalog(resource: CatalogResource, query: CatalogQuery,
       r.results.length > r.count) invalidPartyResponse();
   const results = r.results.map(checkedIdentity);
   if (new Set(results.map(row => row.id)).size !== results.length) invalidPartyResponse();
-  return { count: r.count, page: r.page, page_size: r.page_size, results };
+  if (r.can_create !== undefined && typeof r.can_create !== "boolean") invalidPartyResponse();
+  return { count: r.count, page: r.page, page_size: r.page_size, results, can_create: r.can_create === true };
 }
-export async function getCatalogIdentity(resource: CatalogResource, id: number, signal?: AbortSignal): Promise<CatalogIdentity> {
-  const row = checkedIdentity(await request(catalogPath(resource, id), { signal }));
+export async function getCatalogIdentity(resource: CatalogResource, id: number, signal?: AbortSignal): Promise<CatalogDetails> {
+  const data = partyRecord(await request(catalogPath(resource, id), { signal }));
+  const row: CatalogDetails = checkedIdentity(data);
   if (row.id !== id) invalidPartyResponse();
+  for (const key of ["can_edit", "can_set_active"] as const) {
+    if (data[key] === undefined) continue;
+    if (typeof data[key] !== "boolean") invalidPartyResponse();
+    row[key] = data[key];
+  }
   return row;
 }
 export async function createCatalogIdentity(resource: CatalogResource, input: CatalogInput, signal?: AbortSignal): Promise<number> {

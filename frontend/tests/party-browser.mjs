@@ -302,6 +302,9 @@ try {
   await clickText('Warehouses');
   await waitText('Keeper assigned warehouse');
   assert.equal(await evaluate('document.body.innerText.includes("Restricted warehouse") || document.body.innerText.includes("Browser warehouse")'), false);
+  await openMaster('Keeper assigned warehouse');
+  await until(() => evaluate('Boolean(document.querySelector("main dl"))'), 'Keeper warehouse details');
+  assert.equal(await evaluate('Array.from(document.querySelectorAll("main button")).some(button => ["New record", "Edit", "Deactivate", "Activate"].includes(button.textContent.trim()))'), false);
   await screenshot('keeper-warehouse-scope');
   console.log('REAL BROWSER PASS: accountant create/edit/deactivate/reactivate, EN/LTR, FA/RTL, logout clearing, Keeper direct route denial and master projections.');
 } catch (error) {

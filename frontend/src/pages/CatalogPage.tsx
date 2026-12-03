@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { ApiRequestError, getProducts, getCatalog, getCatalogIdentity, createCatalogIdentity, updateCatalogIdentity, setCatalogIdentityActive } from "../services/api";
-import type { CatalogResource, CatalogInput, CatalogIdentity, CatalogQuery, CatalogPageResult } from "../services/api";
+import type { CatalogResource, CatalogInput, CatalogDetails, CatalogQuery, CatalogPageResult } from "../services/api";
 import { translations, type Language } from "../i18n/translations";
 import { Button, Card } from "../components";
 import { actionsStyle, cellStyle, fieldStyle, gridStyle, stackStyle, tableScrollStyle, tableStyle, toolbarStyle, fieldsetStyle, helpStyle, noticeStyle } from "../theme/sharedStyles";
@@ -45,9 +45,9 @@ export function CatalogRoute({ resource, language, access }: { resource: Catalog
   </p><Button variant="secondary" disabled={access.state === "checking"} onClick={access.refresh}>{t.retry}</Button></Card>;
 }
 const initialQuery: CatalogQuery = { page: 1, page_size: 25 };
-type Panel = { type: "none" } | { type: "loading" } | { type: "detail"; row: CatalogIdentity } |
-  { type: "create"; input: CatalogInput } | { type: "edit"; row: CatalogIdentity; input: CatalogInput } |
-  { type: "status"; row: CatalogIdentity; reason: string };
+type Panel = { type: "none" } | { type: "loading" } | { type: "detail"; row: CatalogDetails } |
+  { type: "create"; input: CatalogInput } | { type: "edit"; row: CatalogDetails; input: CatalogInput } |
+  { type: "status"; row: CatalogDetails; reason: string };
 type Load = { state: "loading" } | { state: "error" } | { state: "ready"; data: CatalogPageResult };
 type Notice = "partySaved" | "partyUncertain" | "partyNoChange" | "identityInvalid" | "unavailable";
 export function CatalogPage({ resource, language, onDenied }: { resource: CatalogResource; language: Language; onDenied: () => void }) {
@@ -130,9 +130,9 @@ export function CatalogPage({ resource, language, onDenied }: { resource: Catalo
   const pages = list.state === "ready" ? Math.min(100000, Math.max(1, Math.ceil(list.data.count / list.data.page_size))) : 1;
   return <div style={stackStyle}>
     <Card>
-      <div style={toolbarStyle}><h2>{t[resource]}</h2><Button disabled={busy || list.state !== "ready"} onClick={() => {
+      <div style={toolbarStyle}><h2>{t[resource]}</h2>{list.state === "ready" && list.data.can_create && <Button disabled={busy} onClick={() => {
         close(); setNotice(null); setPanel({ type: "create", input: { name: "", name_fa: "" } });
-      }}>{t.newIdentity}</Button></div>
+      }}>{t.newIdentity}</Button>}</div>
       <form style={stackStyle} onSubmit={e => { e.preventDefault(); setNotice(null); reload({ ...initialQuery, q: search.trim(), active: active || undefined }); }}>
         <div style={gridStyle}>
           <label>{t.partySearch}<input style={fieldStyle} maxLength={200} dir="auto" value={search} onChange={e => setSearch(e.target.value)} disabled={busy}/></label>
@@ -169,8 +169,10 @@ export function CatalogPage({ resource, language, onDenied }: { resource: Catalo
       {panel.type === "loading" && <p role="status">{t.loading}</p>}
       {row && <><dl style={gridStyle}><div><dt>{t.partyName}</dt><dd><bdi>{row.name}</bdi></dd></div><div><dt>{t.partyNameFa}</dt><dd><bdi>{row.name_fa || "—"}</bdi></dd></div>
         <div><dt>{t.status}</dt><dd>{row.is_active ? t.active : t.inactive}</dd></div></dl>
-        <div style={actionsStyle}><Button onClick={() => { setNotice(null); setPanel({ type: "edit", row, input: { name: row.name, name_fa: row.name_fa } }); }}>{t.edit}</Button>
-          <Button variant={row.is_active ? "danger" : "secondary"} onClick={() => { setNotice(null); setPanel({ type: "status", row, reason: "" }); }}>{row.is_active ? t.deactivate : t.activate}</Button></div></>}
+        {(row.can_edit || row.can_set_active) && <div style={actionsStyle}>
+          {row.can_edit && <Button onClick={() => { setNotice(null); setPanel({ type: "edit", row, input: { name: row.name, name_fa: row.name_fa } }); }}>{t.edit}</Button>}
+          {row.can_set_active && <Button variant={row.is_active ? "danger" : "secondary"} onClick={() => { setNotice(null); setPanel({ type: "status", row, reason: "" }); }}>{row.is_active ? t.deactivate : t.activate}</Button>}
+        </div>}</>}
       {form && <form style={stackStyle} onSubmit={save}><fieldset style={fieldsetStyle} disabled={busy}>
         <label>{t.partyName}<input style={fieldStyle} required maxLength={200} dir="auto" value={form.input.name} onChange={e => change("name", e.target.value)}/></label>
         <label>{t.partyNameFa}<input style={fieldStyle} maxLength={200} dir="auto" value={form.input.name_fa} onChange={e => change("name_fa", e.target.value)}/></label>

@@ -192,6 +192,10 @@ class ProductWarehouseApiTests(TestCase):
         self.grant(user, "warehouses.warehouse.edit")
         self.grant(user, "warehouses.warehouse.create")
         self.grant(user, "warehouses.warehouse.deactivate")
+        self.assertFalse(keeper.get(url).data["can_create"])
+        keeper_detail = keeper.get(f"{url}{first.pk}/").data
+        self.assertFalse(keeper_detail["can_edit"])
+        self.assertFalse(keeper_detail["can_set_active"])
         self.assertEqual(keeper.patch(f"{url}{first.pk}/", {"name": "Denied"}, format="json").status_code, 403)
         self.assertEqual(keeper.post(url, {"name": "Denied"}, format="json").status_code, 403)
         self.assertEqual(keeper.post(f"{url}{first.pk}/active/", {"is_active": False}, format="json").status_code, 403)
@@ -214,8 +218,12 @@ class ProductWarehouseApiTests(TestCase):
         self.assertEqual(gm.post(detail+"active/", {"is_active": False}, format="json").status_code, 200)
         self.assertEqual(gm.post(detail+"active/", {"is_active": True}, format="json").status_code, 200)
         accountant, _ = self.client_for("warehouse-accountant", "ACCOUNTANT")
-        self.assertEqual(accountant.get(url).data["count"], 1)
-        self.assertEqual(accountant.get(detail).status_code, 200)
+        accountant_page = accountant.get(url).data
+        self.assertEqual(accountant_page["count"], 1)
+        self.assertFalse(accountant_page["can_create"])
+        accountant_detail = accountant.get(detail).data
+        self.assertFalse(accountant_detail["can_edit"])
+        self.assertFalse(accountant_detail["can_set_active"])
         self.assertEqual(accountant.patch(detail, {"name": "Denied"}, format="json").status_code, 403)
         self.assertEqual(accountant.post(url, {"name": "Denied"}, format="json").status_code, 403)
         self.assertEqual(accountant.post(detail+"active/", {"is_active": False}, format="json").status_code, 403)

@@ -63,13 +63,17 @@ class CatalogApiTests(TestCase):
                 page = client.get(url, {"q": "Alpha", "page_size": 1})
                 self.assertEqual(page.status_code, 200)
                 self.assertEqual(page.data["count"], 2)
+                self.assertTrue(page.data["can_create"])
                 self.assertEqual(page.data["results"][0]["id"], pk)
                 self.assertEqual(set(page.data["results"][0]), self.fields)
                 self.assertNotEqual(client.get(url, {"q": "Alpha", "page_size": 1, "page": 2}).data["results"][0]["id"], pk)
                 self.assertEqual(client.get(url, {"q": "الف"}).data["count"], 1)
                 detail = f"{url}{pk}/"
                 active = detail + "active/"
-                self.assertEqual(set(client.get(detail).data), self.fields)
+                details = client.get(detail).data
+                self.assertEqual(set(details), self.fields | {"can_edit", "can_set_active"})
+                self.assertTrue(details["can_edit"])
+                self.assertTrue(details["can_set_active"])
                 self.assertEqual(client.patch(detail, {"name_fa": "جدید"}, format="json").status_code, 200)
                 self.assertEqual(client.post(active, {"is_active": False, "reason": "fixture"}, format="json").status_code, 200)
                 self.assertEqual(client.get(url, {"active": "false"}).data["count"], 1)

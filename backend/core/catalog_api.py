@@ -119,7 +119,8 @@ def identity_views(*, resource, target_kind, model, create, update, set_active, 
             query.is_valid(raise_exception=True)
             params = query.validated_data
             rows = model.objects.all().order_by("name", "id")
-            if warehouse_scoped and keeper_limited(request.user):
+            limited = warehouse_scoped and keeper_limited(request.user)
+            if limited:
                 rows = assigned_warehouse_rows(rows, request.user)
             if params["q"]:
                 rows = rows.filter(Q(name__icontains=params["q"]) | Q(name_fa__icontains=params["q"]))
@@ -129,8 +130,13 @@ def identity_views(*, resource, target_kind, model, create, update, set_active, 
             offset = (params["page"] - 1) * size
             count = rows.count()
             page = rows.values("id", "name", "name_fa", "is_active")[offset:offset + size]
-            return Response({"count": count, "page": params["page"], "page_size": size,
-                             "results": IdentityOutput(page, many=True).data})
+            return Response({
+                "count": count, "page": params["page"], "page_size": size,
+                "can_create": not limited and HasErpOperation.allows_projection_for_operation(
+                    request, f"{domain}.{resource}.collection.create",
+                ),
+                "results": IdentityOutput(page, many=True).data,
+            })
         if warehouse_scoped and keeper_limited(request.user):
             deny_scope(request, "KEEPER_WAREHOUSE_MUTATION_RESTRICTED")
         serializer = IdentityInput(data=request.data)
@@ -149,7 +155,14 @@ def identity_views(*, resource, target_kind, model, create, update, set_active, 
     @permission_classes([IsAuthenticatedForERP, RequireStrictRBAC, HasErpOperation])
     def detail(request, pk):
         if request.method in {"GET", "HEAD"}:
-            return Response(IdentityOutput(get_row(request, pk)).data)
+            row = get_row(request, pk)
+            limited = warehouse_scoped and keeper_limited(request.user)
+            data = IdentityOutput(row).data
+            data["can_edit"] = not limited and HasErpOperation.allows_additional_method(request, "PATCH")
+            data["can_set_active"] = not limited and HasErpOperation.allows_projection_for_operation(
+                request, f"{domain}.{resource}.object.set_active",
+            )
+            return Response(data)
         if warehouse_scoped and keeper_limited(request.user):
             deny_scope(request, "KEEPER_WAREHOUSE_MUTATION_RESTRICTED")
         serializer = IdentityPatch(data=request.data, partial=True)
