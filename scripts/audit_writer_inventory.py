@@ -19,6 +19,7 @@ BACKEND = ROOT / "backend"
 EXPECTED_BUSINESS = {
     "accounting/services.py", "allocations/services.py",
     "cash_accounts/services.py", "categories/services.py",
+    "documents/draft_forms.py",
     "customer_custody/services.py", "exchange_houses/services.py",
     "fiscal_periods/services.py", "goods_in_transit/services.py",
     "inventory/services.py", "parties/services.py",

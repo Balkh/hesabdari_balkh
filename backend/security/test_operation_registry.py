@@ -95,7 +95,7 @@ class OperationSpecValidationTests(SimpleTestCase):
         self.assertEqual(operation.target_source, TARGET_URL_KWARG)
         self.assertEqual(operation.target_kwarg, "user_id")
 
-    def test_mounted_route_inventory_has_fifty_six_unique_operations(self):
+    def test_mounted_route_inventory_has_sixty_eight_unique_operations(self):
         expected = {
             "security.me.retrieve",
             "security.auth.logout_own",
@@ -121,10 +121,22 @@ class OperationSpecValidationTests(SimpleTestCase):
             "purchases.document.drafts.retrieve",
             "purchases.document.drafts.create",
             "purchases.document.drafts.edit",
+            "purchases.document.draft_forms.list",
+            "purchases.document.draft_forms.create",
+            "purchases.document.draft_forms.retrieve",
+            "purchases.document.draft_forms.replace",
+            "purchases.document.draft_forms.complete",
+            "purchases.document.draft_forms.currencies",
             "sales.document.drafts.list",
             "sales.document.drafts.retrieve",
             "sales.document.drafts.create",
             "sales.document.drafts.edit",
+            "sales.document.draft_forms.list",
+            "sales.document.draft_forms.create",
+            "sales.document.draft_forms.retrieve",
+            "sales.document.draft_forms.replace",
+            "sales.document.draft_forms.complete",
+            "sales.document.draft_forms.currencies",
             "security.audit.events.list",
             "security.audit.integrity.view",
             "security.audit.events.export",
@@ -155,7 +167,7 @@ class OperationSpecValidationTests(SimpleTestCase):
             "products.product.object.set_active",
         }
         self.assertEqual(set(OPERATION_SPECS), expected)
-        self.assertEqual(len(OPERATION_SPECS), 56)
+        self.assertEqual(len(OPERATION_SPECS), 68)
 
     def test_shared_permission_key_can_have_distinct_collection_and_object_operations(self):
         collection = OPERATION_SPECS["purchases.landedcost.collection.list"]

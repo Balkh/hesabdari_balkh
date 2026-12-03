@@ -22,11 +22,12 @@ from security.operation_registry import OperationSpec, TARGET_URL_KWARG, erp_ope
 from security.permissions import HasErpOperation, IsAuthenticatedForERP, RequireStrictRBAC
 
 
-def save_draft_once(request, input_class, service, *, operation, success_status, pk=None):
+def save_draft_once(request, input_class, service, *, operation, success_status, pk=None,
+                    partial=False, response_fields=None):
     token = request.headers.get("Idempotency-Key", "")
     if not re.fullmatch(r"[A-Za-z0-9._:-]{1,96}", token):
         raise ValidationError({"idempotency_key": ["A valid Idempotency-Key header is required."]})
-    serializer = input_class(data=request.data, partial=pk is not None)
+    serializer = input_class(data=request.data, partial=partial)
     serializer.is_valid(raise_exception=True)
     values = serializer.validated_data
     payload = json.dumps(values, cls=DjangoJSONEncoder, sort_keys=True, separators=(",", ":"))
@@ -35,13 +36,17 @@ def save_draft_once(request, input_class, service, *, operation, success_status,
     try:
         with idempotent_operation(key=key, operation=operation) as record:
             draft = service(values)
+            body = {"id": draft.pk}
+            if response_fields is not None:
+                body.update(response_fields(draft))
             record.response_status = success_status
-            record.response_body = {"id": draft.pk, "fingerprint": fingerprint}
+            record.response_body = {**body, "fingerprint": fingerprint}
             record.save(update_fields=["response_status", "response_body"])
     except DuplicateOperationError:
         saved = IdempotencyRecord.objects.filter(key=key, operation=operation).first()
         if saved and saved.response_body and saved.response_body.get("fingerprint") == fingerprint:
-            return Response({"id": saved.response_body["id"]}, status=saved.response_status)
+            body = {field: value for field, value in saved.response_body.items() if field != "fingerprint"}
+            return Response(body, status=saved.response_status)
         return Response(
             {"error": {"code": "draft_conflict", "message": "The draft request conflicts with a stored record."}},
             status=status.HTTP_409_CONFLICT,
@@ -50,7 +55,7 @@ def save_draft_once(request, input_class, service, *, operation, success_status,
         raise ValidationError({"non_field_errors": ["A draft amount or value exceeds its supported range."]})
     except ValueError as exc:
         raise ValidationError({"non_field_errors": [str(exc)]})
-    return Response({"id": draft.pk}, status=success_status)
+    return Response(body, status=success_status)
 
 
 def draft_document_views(*, domain, model, draft_status, target_kind, date_field, detail_fields,
@@ -138,7 +143,8 @@ def draft_document_views(*, domain, model, draft_status, target_kind, date_field
                 return update(draft, user=request.user, **values)
 
             return save_draft_once(
-                request, update_input, edit, pk=pk, operation=edit_operation, success_status=status.HTTP_200_OK,
+                request, update_input, edit, pk=pk, partial=True,
+                operation=edit_operation, success_status=status.HTTP_200_OK,
             )
         require_non_keeper(request, "KEEPER_DRAFT_DOCUMENT_VIEW_RESTRICTED")
         row = draft_projection().filter(pk=pk).values(*identity_fields, *detail_fields).first()

@@ -21,6 +21,9 @@ class DraftInput(serializers.Serializer):
             elif isinstance(field, serializers.ListSerializer):
                 if not isinstance(value, list):
                     errors[key] = ["Expected a JSON array."]
+            elif isinstance(field, serializers.DictField):
+                if not isinstance(value, dict):
+                    errors[key] = ["Expected a JSON object."]
             elif not isinstance(value, str):
                 errors[key] = ["Expected a JSON string."]
             elif isinstance(field, serializers.DecimalField) and (

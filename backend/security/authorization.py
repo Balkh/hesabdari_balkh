@@ -143,6 +143,7 @@ BINDING_TARGET_PRODUCT = "PRODUCT"
 BINDING_TARGET_LANDED_COST_DOCUMENT = "LANDED_COST_DOCUMENT"
 BINDING_TARGET_PURCHASE = "PURCHASE"
 BINDING_TARGET_SALE = "SALE"
+BINDING_TARGET_DRAFT_FORM = "DRAFT_FORM"
 
 # Binding status vocabulary (server-owned operation metadata).
 BINDING_STATUS_DECLARED = "DECLARED"
@@ -426,6 +427,10 @@ def _binding_target_model(kind):
         from sales.models import Sale
 
         return Sale
+    if kind == BINDING_TARGET_DRAFT_FORM:
+        from documents.models import DraftForm
+
+        return DraftForm
     model = _BINDING_TARGET_MODELS.get(kind)
     if model is None:
         raise LookupError(kind)

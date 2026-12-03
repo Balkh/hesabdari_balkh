@@ -1,6 +1,8 @@
 from django.urls import path
 
 from core.draft_documents_api import draft_document_views
+from documents.draft_form_views import draft_form_views
+from documents.models import DraftFormKind
 from security.operation_registry import BINDING_TARGET_SALE
 
 from .draft_inputs import SaleDraftInput, SaleDraftPatch, sale_draft_edit_fields
@@ -15,7 +17,15 @@ draft_collection, draft_detail = draft_document_views(
     update=update_sale_draft, update_input=SaleDraftPatch, edit_fields=sale_draft_edit_fields,
 )
 
+form_collection, form_detail, form_complete, form_currencies = draft_form_views(
+    domain="sales", kind=DraftFormKind.SALE, document_input=SaleDraftInput, create_document=create_sale,
+)
+
 urlpatterns = [
+    path("draft-forms/", form_collection, name="sale-draft-form-collection"),
+    path("draft-forms/currencies/", form_currencies, name="sale-draft-form-currencies"),
+    path("draft-forms/<int:pk>/", form_detail, name="sale-draft-form-detail"),
+    path("draft-forms/<int:pk>/complete/", form_complete, name="sale-draft-form-complete"),
     path("drafts/", draft_collection, name="sale-draft-collection"),
     path("drafts/<int:pk>/", draft_detail, name="sale-draft-detail"),
 ]

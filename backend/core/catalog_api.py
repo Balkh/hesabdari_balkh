@@ -57,8 +57,7 @@ class ActiveInput(StrictInput):
     reason = serializers.CharField(max_length=500, required=False, allow_blank=True, default="")
 
 
-class BoundedSearchQuery(serializers.Serializer):
-    q = serializers.CharField(max_length=200, required=False, allow_blank=True, default="")
+class BoundedPageQuery(serializers.Serializer):
     page = serializers.IntegerField(min_value=1, max_value=100000, default=1)
     page_size = serializers.IntegerField(min_value=1, max_value=100, default=50)
 
@@ -66,6 +65,10 @@ class BoundedSearchQuery(serializers.Serializer):
         if set(data) - set(self.fields) or any(len(data.getlist(key)) != 1 for key in data):
             raise serializers.ValidationError({"non_field_errors": ["Unknown or repeated query parameter."]})
         return super().to_internal_value(data)
+
+
+class BoundedSearchQuery(BoundedPageQuery):
+    q = serializers.CharField(max_length=200, required=False, allow_blank=True, default="")
 
 
 class CatalogQuery(BoundedSearchQuery):

@@ -1,6 +1,8 @@
 from django.urls import path
 
 from core.draft_documents_api import draft_document_views
+from documents.draft_form_views import draft_form_views
+from documents.models import DraftFormKind
 from security.operation_registry import BINDING_TARGET_PURCHASE
 
 from . import landed_cost_views
@@ -15,7 +17,15 @@ draft_collection, draft_detail = draft_document_views(
     update=edit_purchase_draft, update_input=PurchaseDraftPatch,
 )
 
+form_collection, form_detail, form_complete, form_currencies = draft_form_views(
+    domain="purchases", kind=DraftFormKind.PURCHASE, document_input=PurchaseDraftInput, create_document=create_purchase,
+)
+
 urlpatterns = [
+    path("draft-forms/", form_collection, name="purchase-draft-form-collection"),
+    path("draft-forms/currencies/", form_currencies, name="purchase-draft-form-currencies"),
+    path("draft-forms/<int:pk>/", form_detail, name="purchase-draft-form-detail"),
+    path("draft-forms/<int:pk>/complete/", form_complete, name="purchase-draft-form-complete"),
     path("drafts/", draft_collection, name="purchase-draft-collection"),
     path("drafts/<int:pk>/", draft_detail, name="purchase-draft-detail"),
     path("landed-costs/", landed_cost_views.landed_cost_collection, name="landed-cost-collection"),
