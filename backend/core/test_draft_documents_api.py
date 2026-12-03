@@ -96,7 +96,7 @@ class DraftDocumentApiTests(TestCase):
         before = tuple(model.objects.count() for model in financial_models)
         for domain, draft, terminal, detail_fields in (
             ("purchases", self.purchase, self.posted, {"delivery_mode"}),
-            ("sales", self.sale, self.finalized, {"sale_type", "channel", "payment_mode"}),
+            ("sales", self.sale, self.finalized, {"sale_type", "channel", "payment_mode", "edit_fields"}),
         ):
             with self.subTest(domain=domain):
                 url = f"/api/v1/{domain}/drafts/"
@@ -121,8 +121,7 @@ class DraftDocumentApiTests(TestCase):
                 self.assertEqual(terminal_response.data, absent.data)
                 options = {"format": "json", "HTTP_IDEMPOTENCY_KEY": "read-must-not-post"}
                 self.assertEqual(client.post(url, {"status": "POSTED"}, **options).status_code, 400)
-                expected = 400 if domain == "purchases" else 403
-                self.assertEqual(client.patch(f"{url}{draft.pk}/", {"status": "POSTED"}, **options).status_code, expected)
+                self.assertEqual(client.patch(f"{url}{draft.pk}/", {"status": "POSTED"}, **options).status_code, 400)
                 draft.refresh_from_db()
                 self.assertEqual(draft.status, "DRAFT")
         self.assertEqual(tuple(model.objects.count() for model in financial_models), before)
@@ -283,3 +282,79 @@ class DraftDocumentApiTests(TestCase):
                 self.assertEqual(response.status_code, 201, response.data)
                 results.append(model.objects.get(pk=response.data["id"]).document_number)
             self.assertEqual(results, [f"{prefix}-1404-00001", f"{prefix}-1405-00001", f"{prefix}-1404-00002"])
+
+    def test_sale_editor_reads_exact_line_inputs_and_keeps_retained_ids_on_retry(self):
+        client, user = self.session("sale-draft-editor", "ACCOUNTANT")
+        url = f"/api/v1/sales/drafts/{self.sale.pk}/"
+        financial_before = tuple(model.objects.count() for model in (JournalEntry, StockMovement, PartyLedgerAttribution))
+        editable = client.get(url).data["edit_fields"]
+        original = editable["lines"][0]
+        self.assertEqual(original["unit_price"], "12.3456")
+        self.assertEqual(editable["customer"], self.customer.pk)
+        data = {"lines": [
+            dict(original, quantity=3, unit_price="17.1234", discount="0.37"),
+            {"product": self.product.pk, "unit": self.unit.pk, "quantity": 1, "unit_price": "2.0000"},
+        ]}
+        options = {"format": "json", "HTTP_IDEMPOTENCY_KEY": "edit-sale-lines"}
+        response = client.patch(url, data, **options)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(client.patch(url, data, **options).data, response.data)
+        self.sale.refresh_from_db()
+        self.assertEqual(self.sale.status, SaleStatus.DRAFT)
+        self.assertEqual(self.sale.document_number, "SI-READ-DRAFT")
+        self.assertEqual(self.sale.subtotal, Decimal("53.37"))
+        self.assertEqual(self.sale.total, Decimal("53.00"))
+        self.assertEqual(self.sale.lines.count(), 2)
+        self.assertEqual(self.sale.lines.get(pk=original["id"]).unit_price, Decimal("17.1234"))
+        self.assertEqual(AuditEvent.objects.filter(
+            user=user, entity="Sale", entity_id=str(self.sale.pk), action="UPDATE",
+        ).count(), 1)
+        self.assertEqual(tuple(model.objects.count() for model in (JournalEntry, StockMovement, PartyLedgerAttribution)),
+                         financial_before)
+        self.assertTrue(verify_audit_chain()["valid"])
+
+        current_lines = client.get(url).data["edit_fields"]["lines"]
+        remove_options = {"format": "json", "HTTP_IDEMPOTENCY_KEY": "remove-sale-line"}
+        self.assertEqual(client.patch(url, {"lines": current_lines[:1]}, **remove_options).status_code, 400)
+        removal = {"lines": current_lines[:1], "removed_lines": [{"id": current_lines[1]["id"]}]}
+        self.assertEqual(client.patch(url, removal, **remove_options).status_code, 200)
+        self.assertEqual(self.sale.lines.get().pk, original["id"])
+
+    def test_sale_draft_edits_reject_linked_lines_invalid_ids_and_missing_permissions(self):
+        client, user = self.session("sale-draft-protection", "ACCOUNTANT")
+        url = f"/api/v1/sales/drafts/{self.sale.pk}/"
+        options = {"format": "json", "HTTP_IDEMPOTENCY_KEY": "ordinary-only"}
+        original = client.get(url).data["edit_fields"]["lines"][0]
+        for lines in ([dict(original, id=999999999)], [original, original], [{"id": original["id"]}]):
+            result = client.patch(url, {"lines": lines}, **options)
+            self.assertEqual(result.status_code, 400, result.data)
+        allocated = create_sale(
+            customer=self.customer, sale_date=date(2026, 1, 15), currency="AFN", channel="WHOLESALE",
+            payment_mode="CREDIT", document_number="SI-ALLOCATED-DRAFT",
+            lines=[{"product": self.product, "unit": self.unit, "warehouse": self.warehouse,
+                    "quantity": 1, "unit_price": "10.0000"}],
+        )
+        linked_url = f"/api/v1/sales/drafts/{allocated.pk}/"
+        self.assertNotIn("edit_fields", client.get(linked_url).data)
+        self.assertEqual(client.patch(linked_url, {"channel": "RETAIL"}, **options).status_code, 400)
+        self.assertEqual(client.patch(f"/api/v1/sales/drafts/{self.finalized.pk}/",
+                                      {"channel": "RETAIL"}, **options).status_code, 403)
+        UserPermissionOverride.objects.create(
+            user=user, permission=Permission.objects.get(key="sales.document.edit_draft"), effect="DENY",
+        )
+        restricted = client.get(url)
+        self.assertEqual(restricted.status_code, 200)
+        self.assertNotIn("edit_fields", restricted.data)
+        self.assertEqual(client.patch(url, {"channel": "RETAIL"}, **options).status_code, 403)
+
+    def test_sale_edit_rolls_back_line_mutation_and_allows_retry_if_audit_fails(self):
+        client, _ = self.session("sale-draft-rollback", "ACCOUNTANT")
+        url = f"/api/v1/sales/drafts/{self.sale.pk}/"
+        original = client.get(url).data["edit_fields"]["lines"][0]
+        payload = {"lines": [dict(original, unit_price="17.1234")]}
+        options = {"format": "json", "HTTP_IDEMPOTENCY_KEY": "recover-sale-edit"}
+        with patch.object(AuditChainHead, "save", side_effect=RuntimeError("fixture audit rollback")):
+            self.assertEqual(client.patch(url, payload, **options).status_code, 500)
+        self.assertEqual(self.sale.lines.get().unit_price, Decimal("12.3456"))
+        self.assertEqual(client.patch(url, payload, **options).status_code, 200)
+        self.assertEqual(self.sale.lines.get().unit_price, Decimal("17.1234"))

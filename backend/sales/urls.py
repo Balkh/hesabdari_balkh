@@ -3,15 +3,16 @@ from django.urls import path
 from core.draft_documents_api import draft_document_views
 from security.operation_registry import BINDING_TARGET_SALE
 
-from .draft_inputs import SaleDraftInput
+from .draft_inputs import SaleDraftInput, SaleDraftPatch, sale_draft_edit_fields
 from .models import Sale, SaleStatus
-from .services import create_sale
+from .services import create_sale, update_sale_draft
 
 draft_collection, draft_detail = draft_document_views(
     domain="sales", model=Sale, draft_status=SaleStatus.DRAFT,
     target_kind=BINDING_TARGET_SALE, date_field="sale_date",
     detail_fields=("sale_type", "channel", "payment_mode"),
     create=create_sale, create_input=SaleDraftInput,
+    update=update_sale_draft, update_input=SaleDraftPatch, edit_fields=sale_draft_edit_fields,
 )
 
 urlpatterns = [

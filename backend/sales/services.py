@@ -158,6 +158,22 @@ def _sale_audit_snapshot(sale):
     }
 
 
+def _sale_totals(rows):
+    return {
+        "subtotal": sum((row["gross"] for row in rows), Decimal("0.00")),
+        "total_discount": sum((row["discount"] for row in rows), Decimal("0.00")),
+        "total": sum((row["net"] for row in rows), Decimal("0.00")),
+    }
+
+
+def _sale_line_values(row):
+    return {
+        "product": row["product"], "unit": row["unit"], "quantity": row["quantity"],
+        "unit_price": row["unit_price"], "discount": row["discount"],
+        "line_total": row["gross"], "net_total": row["net"], "transit_lot": row["transit_lot"],
+    }
+
+
 def _check_audit_snapshot(check):
     return {
         "status": check.status, "sale_id": check.sale_id, "sale_line_id": check.sale_line_id,
@@ -199,15 +215,10 @@ def create_sale(*, customer, sale_date, currency, channel, payment_mode,
             document_number=document_number, customer=customer, sale_date=sale_day,
             currency=currency, exchange_rate=rate_value, rate_date=rate_day,
             sale_type=sale_type, channel=channel, payment_mode=payment_mode,
-            subtotal=sum((r["gross"] for r in rows), Decimal("0.00")),
-            total_discount=sum((r["discount"] for r in rows), Decimal("0.00")),
-            total=sum((r["net"] for r in rows), Decimal("0.00")), created_by=actor,
+            created_by=actor, **_sale_totals(rows),
         )
         for row in rows:
-            line = SaleLine.objects.create(sale=sale, product=row["product"], unit=row["unit"],
-                                    quantity=row["quantity"], unit_price=row["unit_price"],
-                                    discount=row["discount"], line_total=row["gross"], net_total=row["net"],
-                                    transit_lot=row["transit_lot"])
+            line = SaleLine.objects.create(sale=sale, **_sale_line_values(row))
             for alloc in row["allocations"]:
                 SaleLineWarehouseAllocation.objects.create(
                     sale_line=line, warehouse=alloc["warehouse"],
@@ -218,6 +229,90 @@ def create_sale(*, customer, sale_date, currency, channel, payment_mode,
                            entity_id=sale.pk, reference=sale.document_number,
                            new_state=_sale_audit_snapshot(sale))
     return sale
+
+
+def can_edit_ordinary_sale_draft(sale):
+    return (
+        sale.status == SaleStatus.DRAFT
+        and sale.sale_type == SaleType.AVAILABLE
+        and sale.journal_entry_id is None
+        and sale.finalized_at is None
+        and not sale.lines.filter(
+            models.Q(transit_lot__isnull=False)
+            | models.Q(warehouse_allocations__isnull=False)
+            | models.Q(warehouse_checks__isnull=False)
+            | models.Q(transit_allocation__isnull=False)
+        ).exists()
+    )
+
+
+_UNCHANGED_RATE = object()
+
+
+@transaction.atomic
+def update_sale_draft(sale, *, customer=None, sale_date=None, currency=None, channel=None,
+                      payment_mode=None, rate=_UNCHANGED_RATE, rate_date=_UNCHANGED_RATE,
+                      lines=None, removed_lines=(), user=None):
+    """Recalculate an ordinary draft while preserving identities of retained lines."""
+    actor = _actor(user)
+    current = Sale.objects.select_for_update().get(pk=getattr(sale, "pk", sale))
+    if not can_edit_ordinary_sale_draft(current):
+        raise SalesValidationError("Only ordinary drafts without linked stock operations can be edited here.")
+
+    before = _sale_audit_snapshot(current)
+    customer = current.customer if customer is None else _customer(customer)
+    sale_day = current.sale_date if sale_date is None else _date(sale_date)
+    currency = _currency(current.currency.code if currency is None else currency)
+    same_currency = currency.pk == current.currency_id
+    try:
+        channel = SalesChannel(current.channel if channel is None else channel)
+        payment_mode = PaymentMode(current.payment_mode if payment_mode is None else payment_mode)
+    except ValueError as exc:
+        raise SalesValidationError("Invalid channel or payment mode") from exc
+    if rate is _UNCHANGED_RATE:
+        rate = current.exchange_rate if same_currency else None
+    if rate_date is _UNCHANGED_RATE:
+        rate_date = current.rate_date if same_currency else None
+    rate, rate_date = _rate(currency, rate, rate_date, sale_day)
+    changes = {
+        "customer": customer, "sale_date": sale_day, "currency": currency,
+        "channel": channel, "payment_mode": payment_mode, "exchange_rate": rate, "rate_date": rate_date,
+    }
+
+    if removed_lines and lines is None:
+        raise SalesValidationError("Include the retained lines when removing draft lines.")
+    if lines is not None:
+        rows = _line_rows(lines)
+        if any(row["allocations"] or row["transit_lot"] is not None for row in rows):
+            raise SalesValidationError("Draft line edits accept ordinary stock lines only.")
+        existing = current.lines.in_bulk()
+        kept = [line["id"] for line in lines if "id" in line]
+        if len(kept) != len(set(kept)) or any(line_id not in existing for line_id in kept):
+            raise SalesValidationError("A retained line must belong to this draft and appear once.")
+        removed = [line["id"] for line in removed_lines]
+        if len(removed) != len(set(removed)) or set(removed) != existing.keys() - set(kept):
+            raise SalesValidationError("Identify each omitted draft line explicitly for removal.")
+        if removed:
+            current.lines.filter(pk__in=removed).delete()
+        for item, row in zip(lines, rows, strict=True):
+            values = _sale_line_values(row)
+            line_id = item.get("id")
+            if line_id is None:
+                SaleLine.objects.create(sale=current, **values)
+            else:
+                line = existing[line_id]
+                for field, value in values.items():
+                    setattr(line, field, value)
+                line.save(update_fields=list(values))
+        changes.update(_sale_totals(rows))
+
+    for field, value in changes.items():
+        setattr(current, field, value)
+    current.save(update_fields=list(changes))
+    record_audit_event(user=actor, action=AuditAction.UPDATE, entity="Sale",
+                       entity_id=current.pk, reference=current.document_number,
+                       previous_state=before, new_state=_sale_audit_snapshot(current))
+    return current
 
 
 def finalize_sale(*, sale, user=None, idempotency_key=None, allocations=None,

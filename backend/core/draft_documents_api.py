@@ -54,7 +54,7 @@ def save_draft_once(request, input_class, service, *, operation, success_status,
 
 
 def draft_document_views(*, domain, model, draft_status, target_kind, date_field, detail_fields,
-                         create, create_input, update=None, update_input=None):
+                         create, create_input, update=None, update_input=None, edit_fields=None):
     permission_key = f"{domain}.document.view"
     identity_fields = ("id", "document_number", "document_date", "status", "currency_code")
 
@@ -144,6 +144,11 @@ def draft_document_views(*, domain, model, draft_status, target_kind, date_field
         row = draft_projection().filter(pk=pk).values(*identity_fields, *detail_fields).first()
         if row is None:
             raise PermissionDenied("You do not have permission to perform this operation.")
+        if edit_fields is not None and HasErpOperation.allows_additional_method(request, "PATCH"):
+            draft = drafts().select_related("currency").filter(pk=pk).first()
+            editable = edit_fields(draft) if draft is not None else None
+            if editable is not None:
+                row["edit_fields"] = editable
         return Response(row)
 
     return collection, detail
