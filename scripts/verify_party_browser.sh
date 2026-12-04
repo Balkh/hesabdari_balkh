@@ -17,6 +17,8 @@ export ERP_BROWSER_TEST_DB="$WORK/browser.sqlite3"
 export DJANGO_SETTINGS_MODULE=erp_browser_test_settings
 export PYTHONPATH="$WORK:$ROOT/backend${PYTHONPATH:+:$PYTHONPATH}"
 export ERP_BROWSER_EVIDENCE="$EVIDENCE"
+export ERP_BROWSER_TEST_PY="$PY"
+export ERP_BROWSER_GM_TOTP_FILE="$WORK/browser-gm-totp"
 cat > "$WORK/erp_browser_test_settings.py" <<'PYSETTINGS'
 import os
 from config.settings.test import *
@@ -29,18 +31,40 @@ ALLOWED_HOSTS = ["127.0.0.1", "localhost"]
 CSRF_TRUSTED_ORIGINS = ["http://127.0.0.1:5173"]
 ERP_RBAC_ENFORCEMENT = True
 ERP_RBAC_ALLOW_AUTHENTICATED_ONLY = False
+ERP_MFA_KEY_PROVIDER = "security.test_auth_views.StaticMFAKeyProvider"
 PYSETTINGS
 cd "$ROOT/backend"
 "$PY" manage.py migrate --no-input > "$EVIDENCE/migrate.log" 2>&1
 "$PY" manage.py shell -c '
+from datetime import timedelta
+import os
+from pathlib import Path
 from django.contrib.auth import get_user_model
+from django.utils import timezone
 from currencies.models import Currency
-from security.models import Role, UserRoleAssignment, Permission, UserPermissionOverride, UserWarehouseScope
+from security.mfa import totp_code
+from security.mfa_service import begin_mfa_enrollment, confirm_mfa_enrollment
+from security.models import GMRoleSlot, Role, UserRoleAssignment, Permission, UserPermissionOverride, UserWarehouseScope
+from security.test_auth_views import StaticMFAKeyProvider
 from parties.services import create_party
 from warehouses.services import create_warehouse
 for username, role in [("browser-accountant", "ACCOUNTANT"), ("browser-keeper", "WAREHOUSE_KEEPER")]:
     user = get_user_model().objects.create_user(username=username, password="Browser-fixture-only-2026!")
     UserRoleAssignment.objects.create(user=user, role=Role.objects.get(code=role))
+gm = get_user_model().objects.create_user(username="browser-gm", password="Browser-fixture-only-2026!")
+slot = GMRoleSlot.objects.get(code="GM")
+slot.assignment = UserRoleAssignment.objects.create(user=gm, role=Role.objects.get(code="GM"))
+slot.save(update_fields=["assignment", "updated_at"])
+provider = StaticMFAKeyProvider()
+secret = begin_mfa_enrollment(gm, provider=provider)["secret"]
+enrollment_time = timezone.now() - timedelta(seconds=60)
+confirm_mfa_enrollment(gm, totp_code(secret, timestamp=enrollment_time.timestamp()), provider=provider, at=enrollment_time)
+secret_file = Path(os.environ["ERP_BROWSER_GM_TOTP_FILE"])
+secret_file.touch(mode=0o600, exist_ok=False)
+secret_file.write_text(secret)
+reviewer = get_user_model().objects.create_user(username="browser-reviewer", password="Browser-fixture-only-2026!")
+for key in ("security.account.view_own", "sales.document.review"):
+    UserPermissionOverride.objects.create(user=reviewer, permission=Permission.objects.get(key=key), effect="ALLOW")
 # Explicit test-only grants allow the accountant fixture to exercise warehouse
 # mutation without bypassing the real permission resolver or GM MFA.
 accountant = get_user_model().objects.get(username="browser-accountant")
@@ -126,7 +150,7 @@ from inventory.models import StockMovement
 from party_ledger.models import PartyLedgerAttribution
 from documents.models import DraftForm
 from purchases.models import Purchase, PurchaseStatus
-from sales.models import Sale, SaleStatus
+from sales.models import Sale, SaleReviewAssignment, SaleStatus
 from security.audit_chain import verify_audit_chain
 party = Party.objects.get(name="Browser created")
 assert party.name_fa == "ویرایش مرورگر" and party.is_customer and party.is_supplier and party.is_active
@@ -146,6 +170,9 @@ assert str(purchase.lines.get().unit_price) == "12.3456"
 sale = Sale.objects.get()
 assert sale.status == SaleStatus.SUBMITTED and sale.customer == party
 assert sale.submitted_by.username == "browser-accountant" and sale.submitted_at and len(sale.submitted_version) == 64
+assignment = SaleReviewAssignment.objects.get(sale=sale)
+assert assignment.version == sale.submitted_version and assignment.assigned_by.username == "browser-gm"
+assert assignment.reviewer.username == "browser-reviewer"
 assert sale.lines.get().unit == product.primary_uom and str(sale.lines.get().unit_price) == "24.5678"
 assert DraftForm.objects.count() == 2
 assert DraftForm.objects.filter(purchase=purchase, completed_at__isnull=False).exists()

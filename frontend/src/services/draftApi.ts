@@ -3,6 +3,8 @@ import { getCatalog, getParties, getProducts, invalidResponse, positiveId, post,
 export type DraftDomain = "purchases" | "sales";
 type Page<T> = { count: number; results: T[] };
 type Query = { page: number; page_size: number; q?: string };
+export type DocumentFilters = { q?: string; jalali_from?: string; jalali_to?: string; counterparty?: string };
+type DocumentQuery = Query & DocumentFilters;
 export type FormSummary = {
   id: number; revision: number; updated_at: string; completed_at: string | null; draft_id: number | null;
 };
@@ -13,10 +15,13 @@ export type DocumentSummary = {
   id: number; document_number: string; document_date: string; currency_code: string; status: "DRAFT" | "SUBMITTED";
   submitted_at?: string;
 };
+export type ReviewAssignment = { id: number; reviewer: string; assigned_at: string; reason: string };
 export type SaleSubmission = {
   submitted_at: string; submitted_by: string; version: string;
   subtotal: string; total_discount: string; total: string;
   source_form: { id: number; revision: number } | null;
+  assignment?: ReviewAssignment;
+  assign_review?: { current: ReviewAssignment | null };
 };
 export type DraftDocument = DocumentSummary & {
   edit_fields?: Record<string, unknown>; review_fields?: Record<string, unknown>; review_version?: string;
@@ -30,9 +35,12 @@ function objectPath(path: string, id: number): string {
   return path + id + "/";
 }
 
-function queryString(query: Query) {
+function queryString(query: DocumentQuery) {
   const params = new URLSearchParams({ page: String(query.page), page_size: String(query.page_size) });
   if (query.q) params.set("q", query.q);
+  if (query.jalali_from) params.set("jalali_from", query.jalali_from);
+  if (query.jalali_to) params.set("jalali_to", query.jalali_to);
+  if (query.counterparty) params.set("counterparty", query.counterparty);
   return "?" + params.toString();
 }
 
@@ -90,8 +98,19 @@ function checkedSubmission(data: unknown): SaleSubmission {
     if (!positiveId(form.id) || !positiveId(form.revision)) invalidResponse();
     origin = { id: form.id, revision: form.revision };
   }
+  const assignment = row.assignment === undefined ? undefined : checkedAssignment(row.assignment);
+  const manage = row.assign_review === undefined ? undefined : responseRecord(row.assign_review);
   return { submitted_at: row.submitted_at, submitted_by: row.submitted_by, version: row.version,
-    subtotal: row.subtotal, total_discount: row.total_discount, total: row.total, source_form: origin };
+    subtotal: row.subtotal, total_discount: row.total_discount, total: row.total, source_form: origin,
+    assignment, assign_review: manage && { current: manage.current === null ? null : checkedAssignment(manage.current) } };
+}
+
+function checkedAssignment(data: unknown): ReviewAssignment {
+  const row = responseRecord(data);
+  if (!positiveId(row.id) || typeof row.reviewer !== "string" || !row.reviewer || row.reviewer.length > 150 ||
+      typeof row.reason !== "string" || !row.reason || row.reason.length > 500 ||
+      typeof row.assigned_at !== "string" || !Number.isFinite(Date.parse(row.assigned_at))) invalidResponse();
+  return { id: row.id, reviewer: row.reviewer, assigned_at: row.assigned_at, reason: row.reason };
 }
 
 export async function getDraftForms(domain: DraftDomain, query: Query, signal?: AbortSignal) {
@@ -107,19 +126,29 @@ export async function getDraftForm(domain: DraftDomain, id: number, signal?: Abo
     references: checkedReferences(row.reference_labels) };
 }
 
-export async function getDraftDocuments(domain: DraftDomain, query: Query, signal?: AbortSignal) {
+function documentPage(row: Record<string, unknown>, query: Query, status: DocumentSummary["status"]) {
+  if (row.can_search_counterparty !== undefined && typeof row.can_search_counterparty !== "boolean") invalidResponse();
+  return { ...checkedPage(row, query, item => checkedDocument(item, status)),
+    canSearchCounterparty: row.can_search_counterparty === true };
+}
+
+export async function getDraftDocuments(domain: DraftDomain, query: DocumentQuery, signal?: AbortSignal) {
   const row = responseRecord(await request(paths[domain] + "drafts/" + queryString(query), { signal }));
-  return checkedPage(row, query, item => checkedDocument(item, "DRAFT"));
+  return documentPage(row, query, "DRAFT");
 }
 
-export async function getSubmittedSales(query: Query, signal?: AbortSignal) {
+export async function getSubmittedSales(query: DocumentQuery, signal?: AbortSignal) {
   const row = responseRecord(await request(paths.sales + "submitted/" + queryString(query), { signal }));
-  return checkedPage(row, query, item => checkedDocument(item, "SUBMITTED"));
+  return documentPage(row, query, "SUBMITTED");
 }
 
-export async function getDraftDocument(domain: DraftDomain, id: number, signal?: AbortSignal): Promise<DraftDocument> {
-  const row = responseRecord(await request(objectPath(paths[domain] + "drafts/", id), { signal }));
-  const summary = checkedDocument(row, domain === "purchases" ? "DRAFT" : undefined);
+export async function getAssignedSales(query: DocumentQuery, signal?: AbortSignal) {
+  const row = responseRecord(await request(paths.sales + "reviews/" + queryString(query), { signal }));
+  return documentPage(row, query, "SUBMITTED");
+}
+
+function checkedDraftDetail(row: Record<string, unknown>, id: number, expected?: DocumentSummary["status"]): DraftDocument {
+  const summary = checkedDocument(row, expected);
   const version = row.review_version;
   if (summary.id !== id || (version !== undefined &&
       (summary.status !== "DRAFT" || typeof version !== "string" || !/^[0-9a-f]{64}$/.test(version)))) invalidResponse();
@@ -130,6 +159,26 @@ export async function getDraftDocument(domain: DraftDomain, id: number, signal?:
     review_fields: row.review_fields === undefined ? undefined : responseRecord(row.review_fields),
     submission: row.submission === undefined ? undefined : checkedSubmission(row.submission),
     references: checkedReferences(row.reference_labels) };
+}
+
+export async function getDraftDocument(domain: DraftDomain, id: number, signal?: AbortSignal): Promise<DraftDocument> {
+  const row = responseRecord(await request(objectPath(paths[domain] + "drafts/", id), { signal }));
+  return checkedDraftDetail(row, id, domain === "purchases" ? "DRAFT" : undefined);
+}
+
+export async function getAssignedSale(id: number, signal?: AbortSignal): Promise<DraftDocument> {
+  const row = responseRecord(await request(objectPath(paths.sales + "reviews/", id), { signal }));
+  const document = checkedDraftDetail(row, id, "SUBMITTED");
+  if (!document.submission?.assignment || document.submission.assign_review || document.submission.source_form) invalidResponse();
+  return document;
+}
+
+export async function assignSaleReview(id: number, payload: {
+  version: string; previous_assignment_id: number | null; reviewer_username: string; reason: string;
+}, key: string, signal: AbortSignal) {
+  const row = responseRecord(await post(objectPath(paths.sales + "submitted/", id) + "assign-review/",
+    payload, signal, "POST", key));
+  if (!positiveId(row.id)) invalidResponse();
 }
 
 export async function saveDraftForm(domain: DraftDomain, form: object, existing: { id: number; revision: number } | undefined,

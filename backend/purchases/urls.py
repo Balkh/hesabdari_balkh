@@ -12,7 +12,7 @@ from .services import create_purchase
 
 draft_collection, draft_detail = draft_document_views(
     domain="purchases", model=Purchase, draft_status=PurchaseStatus.DRAFT,
-    target_kind=BINDING_TARGET_PURCHASE, date_field="purchase_date",
+    target_kind=BINDING_TARGET_PURCHASE, date_field="purchase_date", party_field="supplier",
     detail_fields=("delivery_mode",), create=create_purchase, create_input=PurchaseDraftInput,
     update=edit_purchase_draft, update_input=PurchaseDraftPatch, edit_fields=purchase_draft_edit_fields,
 )

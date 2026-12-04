@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from accounting.models import JournalEntry, PostedImmutabilityError
@@ -18,10 +19,10 @@ from party_ledger.models import PartyLedgerAttribution
 from products.services import create_product
 from purchases.models import Purchase, PurchaseStatus
 from purchases.services import create_purchase
-from sales.models import PaymentMode, Sale, SaleLine, SaleStatus, SalesChannel
+from sales.models import PaymentMode, Sale, SaleLine, SaleReviewAssignment, SaleStatus, SalesChannel
 from sales.services import SalesValidationError, create_sale, finalize_sale
 from security.audit_chain import verify_audit_chain
-from security.models import AuditChainHead, AuditEvent, Permission, Role, UserPermissionOverride, UserRoleAssignment
+from security.models import AuditChainHead, AuditEvent, GMRoleSlot, Permission, Role, RolePermission, UserPermissionOverride, UserRoleAssignment
 from security.session_service import register_login_session
 from uom.services import create_uom
 from warehouses.services import create_warehouse
@@ -105,6 +106,7 @@ class DraftDocumentApiTests(TestCase):
                 self.assertEqual(page.status_code, 200, page.data)
                 self.assertEqual(page.data, {
                     "count": 1, "page": 1, "page_size": 1,
+                    "can_search_counterparty": True,
                     "results": [{
                         "id": draft.pk, "document_number": draft.document_number,
                         "document_date": date(2026, 1, 15), "status": "DRAFT", "currency_code": "AFN",
@@ -225,6 +227,83 @@ class DraftDocumentApiTests(TestCase):
         self.assertEqual(other.get("/api/v1/sales/submitted/").data["count"], 1)
         self.assertTrue(verify_audit_chain()["valid"])
 
+    def test_only_verified_gm_can_assign_pre_authorized_reviewers_to_the_current_sale_version(self):
+        writer, writer_user = self.session("assignment-sales-writer", "ACCOUNTANT")
+        route = f"/api/v1/sales/drafts/{self.sale.pk}/"
+        assign_url = f"/api/v1/sales/submitted/{self.sale.pk}/assign-review/"
+        assigned = "/api/v1/sales/reviews/"
+        version = writer.get(route).data["review_version"]
+        self.assertEqual(writer.post(route + "submit/", {"version": version}, format="json",
+                                     HTTP_IDEMPOTENCY_KEY="assignment-submit").status_code, 200)
+        gm_user = get_user_model().objects.create_user(username="assignment-gm")
+        gm_role = UserRoleAssignment.objects.create(user=gm_user, role=Role.objects.get(code="GM"))
+        slot = GMRoleSlot.objects.get(code="GM")
+        slot.assignment = gm_role
+        slot.save(update_fields=["assignment", "updated_at"])
+        gm = APIClient()
+        gm.force_login(gm_user)
+        gm_session = register_login_session(gm_user, gm.session.session_key)
+
+        permission = Permission.objects.get(key="sales.document.review")
+        self.assertFalse(RolePermission.objects.filter(permission=permission, role__code="ACCOUNTANT").exists())
+        reviewers = []
+        for name in ("first-sales-reviewer", "second-sales-reviewer"):
+            reviewer = get_user_model().objects.create_user(username=name)
+            client = APIClient()
+            client.force_login(reviewer)
+            register_login_session(reviewer, client.session.session_key)
+            grant = UserPermissionOverride.objects.create(user=reviewer, permission=permission, effect="ALLOW")
+            reviewers.append((client, reviewer, grant))
+        first, first_user, _ = reviewers[0]
+        second, second_user, second_grant = reviewers[1]
+        data = {"version": version, "previous_assignment_id": None, "reviewer_username": first_user.username,
+                "reason": "Review the submitted terms"}
+        options = {"format": "json", "HTTP_IDEMPOTENCY_KEY": "assign-first"}
+        UserPermissionOverride.objects.create(user=writer_user, effect="ALLOW",
+                                              permission=Permission.objects.get(key="sales.document.assign_review"))
+        self.assertEqual(writer.post(assign_url, data, **options).status_code, 403)
+        self.assertEqual(gm.post(assign_url, data, **options).status_code, 403)
+        gm_session.mfa_verified_at = timezone.now()
+        gm_session.save(update_fields=["mfa_verified_at"])
+        self.assertEqual(gm.get(route).data["submission"]["assign_review"], {"current": None})
+        self.assertEqual(gm.post(assign_url, {**data, "reviewer_username": writer_user.username}, **options).status_code, 400)
+        self.assertEqual(gm.post(assign_url, {**data, "version": "0" * 64}, **options).status_code, 409)
+        self.assertEqual(first.get(assigned).data["results"], [])
+
+        first_assignment = gm.post(assign_url, data, **options)
+        self.assertEqual(first_assignment.status_code, 200, first_assignment.data)
+        self.assertEqual(gm.post(assign_url, data, **options).data, first_assignment.data)
+        assignment_id = first_assignment.data["id"]
+        self.assertEqual(gm.get(route).data["submission"]["assign_review"]["current"]["id"], assignment_id)
+        self.assertNotIn("assign_review", writer.get(route).data["submission"])
+        review_url = f"{assigned}{self.sale.pk}/"
+        self.assertEqual([row["id"] for row in first.get(assigned).data["results"]], [self.sale.pk])
+        self.assertEqual(first.get(route).status_code, 403)
+        own_review = first.get(review_url)
+        self.assertEqual(own_review.status_code, 200, own_review.data)
+        self.assertEqual(own_review.data["submission"]["assignment"]["id"], assignment_id)
+        self.assertEqual(own_review.data["submission"]["version"], version)
+        self.assertEqual(own_review.data["submitted_at"], own_review.data["submission"]["submitted_at"])
+        self.assertIsNone(own_review.data["submission"]["source_form"])
+        self.assertNotIn("edit_fields", own_review.data)
+        self.assertEqual(second.get(review_url).status_code, 403)
+        self.assertEqual(gm.post(assign_url, data, format="json", HTTP_IDEMPOTENCY_KEY="old-assignment").status_code, 409)
+        reassigned = gm.post(assign_url, {**data, "previous_assignment_id": assignment_id,
+                                          "reviewer_username": second_user.username},
+                             format="json", HTTP_IDEMPOTENCY_KEY="assign-second")
+        self.assertEqual(reassigned.status_code, 200, reassigned.data)
+        self.assertEqual((first.get(review_url).status_code, second.get(review_url).status_code), (403, 200))
+        second_grant.effect = "DENY"
+        second_grant.save(update_fields=["effect"])
+        self.assertEqual(second.get(review_url).status_code, 403)
+        self.assertEqual(SaleReviewAssignment.objects.filter(sale=self.sale).count(), 2)
+        self.assertEqual(AuditEvent.objects.filter(entity="SaleReviewAssignment", user=gm_user).count(), 2)
+        self.assertTrue(AuditEvent.objects.filter(reason="SALE_REVIEW_ASSIGNMENT_REQUIRED", user=first_user).exists())
+        self.sale.refresh_from_db()
+        self.assertEqual((self.sale.status, self.sale.submitted_version), (SaleStatus.SUBMITTED, version))
+        self.assertFalse(JournalEntry.objects.exists() or StockMovement.objects.exists() or PartyLedgerAttribution.objects.exists())
+        self.assertTrue(verify_audit_chain()["valid"])
+
     def test_sale_submission_rejects_stale_versions_and_rolls_back_failed_audit(self):
         client, _ = self.session("sale-submit-stale", "ACCOUNTANT")
         draft = f"/api/v1/sales/drafts/{self.sale.pk}/"
@@ -290,6 +369,33 @@ class DraftDocumentApiTests(TestCase):
             self.assertEqual([item["id"] for item in result["results"]], [expected.pk])
         for query in ("page_size=101", "page=0", "q=read&q=other", "active=true", "status=POSTED"):
             self.assertEqual(client.get(url + "?" + query).status_code, 400)
+
+    def test_document_register_filters_by_inclusive_jalali_date_and_authorized_counterparty(self):
+        client, user = self.session("draft-register-filters", "ACCOUNTANT")
+        from core.dates import gregorian_to_jalali
+        day = gregorian_to_jalali(self.sale.sale_date)
+        localized_day = day.translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+        for domain, document, counterparty in (
+            ("purchases", self.purchase, self.supplier), ("sales", self.sale, self.customer),
+        ):
+            url = f"/api/v1/{domain}/drafts/"
+            params = {"q": "READ", "jalali_from": localized_day, "jalali_to": day.replace("/", "-"),
+                      "counterparty": counterparty.name.lower()}
+            result = client.get(url, params)
+            self.assertEqual(result.status_code, 200, result.data)
+            self.assertEqual([row["id"] for row in result.data["results"]], [document.pk])
+            self.assertEqual(client.get(url, {**params, "counterparty": "unrelated"}).data["results"], [])
+            self.assertEqual(client.get(url, {"jalali_from": "1406/01/01"}).data["results"], [])
+            for invalid in ("jalali_to=1404/12/30", "jalali_to=1404-12/01", "jalali_from=1405/01/01&jalali_to=1404/01/01",
+                            "counterparty=foo&counterparty=bar"):
+                self.assertEqual(client.get(url + "?" + invalid).status_code, 400)
+
+        UserPermissionOverride.objects.create(user=user, permission=Permission.objects.get(key="parties.party.view"), effect="DENY")
+        self.assertEqual(client.get(url, {"counterparty": self.customer.name}).status_code, 403)
+        allowed = client.get(url, {"jalali_from": day})
+        self.assertEqual(allowed.status_code, 200)
+        self.assertFalse(allowed.data["can_search_counterparty"])
+        self.assertTrue(AuditEvent.objects.filter(user=user, reason="DOCUMENT_COUNTERPARTY_SEARCH_DENIED").exists())
 
     def test_live_permissions_for_both_domains_and_restrictive_keeper_scope(self):
         url = "/api/v1/purchases/drafts/"

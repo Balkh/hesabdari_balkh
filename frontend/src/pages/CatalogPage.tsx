@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { ApiRequestError, getProducts, getCatalog, getCatalogIdentity, createCatalogIdentity, updateCatalogIdentity, setCatalogIdentityActive } from "../services/api";
 import type { CatalogResource, CatalogInput, CatalogDetails, CatalogQuery, CatalogPageResult } from "../services/api";
-import { getDraftForms, type DraftDomain } from "../services/draftApi";
+import { getAssignedSales, getDraftForms, type DraftDomain } from "../services/draftApi";
 import { translations, type Language } from "../i18n/translations";
 import { Button, Card } from "../components";
 import { actionsStyle, cellStyle, fieldStyle, gridStyle, stackStyle, tableScrollStyle, tableStyle, toolbarStyle, fieldsetStyle, helpStyle, noticeStyle } from "../theme/sharedStyles";
@@ -10,7 +10,7 @@ import { actionsStyle, cellStyle, fieldStyle, gridStyle, stackStyle, tableScroll
 type AccessState = "checking" | "allowed" | "denied" | "unavailable";
 export type Access = { state: AccessState; block: () => void; refresh: () => void };
 const denied = (error: unknown) => error instanceof ApiRequestError && [401, 403].includes(error.status);
-type WorkspaceResource = CatalogResource | "products" | DraftDomain;
+type WorkspaceResource = CatalogResource | "products" | "saleReviews" | DraftDomain;
 
 export function useCatalogAccess(resource: WorkspaceResource): Access {
   const [state, setState] = useState<AccessState>("checking");
@@ -23,7 +23,8 @@ export function useCatalogAccess(resource: WorkspaceResource): Access {
   useEffect(() => {
     const controller = new AbortController(); pending.current = controller;
     const query = { page: 1, page_size: 1 };
-    const probe = resource === "products" ? getProducts(query, controller.signal) :
+    const probe = resource === "products" ? getProducts(query, controller.signal) : resource === "saleReviews"
+      ? getAssignedSales(query, controller.signal) :
       resource === "purchases" || resource === "sales" ? getDraftForms(resource, query, controller.signal) :
         getCatalog(resource, query, controller.signal);
     probe.then(() => {
@@ -43,7 +44,8 @@ export function CatalogAccessGate({ children }: { children: (access: Record<Work
   const products = useCatalogAccess("products");
   const purchases = useCatalogAccess("purchases");
   const sales = useCatalogAccess("sales");
-  return <>{children({ categories, uom, warehouses, products, purchases, sales })}</>;
+  const saleReviews = useCatalogAccess("saleReviews");
+  return <>{children({ categories, uom, warehouses, products, purchases, sales, saleReviews })}</>;
 }
 export function CatalogRoute({ resource, language, access }: { resource: CatalogResource; language: Language; access: Access }) {
   const t = translations[language];

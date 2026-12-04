@@ -12,7 +12,7 @@ from .services import create_sale, sale_review_version, update_sale_draft
 
 draft_collection, draft_detail = draft_document_views(
     domain="sales", model=Sale, draft_status=SaleStatus.DRAFT,
-    target_kind=BINDING_TARGET_SALE, date_field="sale_date",
+    target_kind=BINDING_TARGET_SALE, date_field="sale_date", party_field="customer",
     detail_fields=("sale_type", "channel", "payment_mode"),
     create=create_sale, create_input=SaleDraftInput,
     update=update_sale_draft, update_input=SaleDraftPatch, edit_fields=sale_draft_edit_fields,
@@ -33,4 +33,7 @@ urlpatterns = [
     path("drafts/<int:pk>/", draft_detail, name="sale-draft-detail"),
     path("drafts/<int:pk>/submit/", review_views.submit, name="sale-submit-for-review"),
     path("submitted/", review_views.submitted_sales, name="submitted-sales"),
+    path("submitted/<int:pk>/assign-review/", review_views.assign_review, name="sale-assign-review"),
+    path("reviews/", review_views.assigned_sales, name="sales-assigned-for-review"),
+    path("reviews/<int:pk>/", review_views.assigned_sale_detail, name="sales-assigned-review-detail"),
 ]

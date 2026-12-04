@@ -124,6 +124,7 @@ export function App() {
       const d = draftLabels[language];
       const operations = [
         { path: "/sales", label: d.sales, allowed: catalogAccess.sales.state === "allowed" },
+        { path: "/sales/reviews", label: d.mySalesReviews, allowed: catalogAccess.saleReviews.state === "allowed" },
         { path: "/purchases", label: d.purchases, allowed: catalogAccess.purchases.state === "allowed" },
         { path: "/periods", label: t.periods, allowed: true },
         { path: "/landed-costs", label: t.landed, allowed: true },
@@ -158,6 +159,8 @@ export function App() {
             <Route path="/warehouses" element={<CatalogRoute resource="warehouses" language={language} access={catalogAccess.warehouses}/>}/>
             <Route path="/purchases" element={<DraftRoute key="purchases" domain="purchases" language={language} access={catalogAccess.purchases}/>}/>
             <Route path="/sales" element={<DraftRoute key="sales" domain="sales" language={language} access={catalogAccess.sales}/>}/>
+            <Route path="/sales/reviews" element={<DraftRoute key="saleReviews" domain="sales" language={language}
+              access={catalogAccess.saleReviews} assignedOnly/>}/>
             <Route path="/about" element={<Card><h2>{t.about}</h2><p>{t.subtitle}</p><p>{t.limited}</p></Card>}/>
             <Route path="*" element={<Card><Link to="/">{t.home}</Link></Card>}/>
           </Routes>

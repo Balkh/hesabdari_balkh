@@ -1,7 +1,7 @@
 // Actual Chromium + real Django/SQLite + Vite. No transport stubs.
 // Uses the hosted runner's installed Chrome and Node's native WebSocket.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -51,8 +51,9 @@ async function evaluate(expression) {
 }
 const literal = JSON.stringify;
 async function clickText(text) {
-  await until(() => evaluate('Array.from(document.querySelectorAll("button,a")).some(e => e.textContent.trim() === ' + literal(text) + ' && !e.disabled)'), 'button ' + text);
-  assert.equal(await evaluate('(() => { const e = Array.from(document.querySelectorAll("button,a")).find(e => e.textContent.trim() === ' + literal(text) + ' && !e.disabled); if (!e) return false; e.click(); return true; })()'), true);
+  await until(() => evaluate('(() => { const e = Array.from(document.querySelectorAll("button,a")).find(e => ' +
+    'e.textContent.trim() === ' + literal(text) + ' && !e.disabled && e.getClientRects().length); ' +
+    'if (!e) return false; e.click(); return true; })()'), 'button ' + text);
 }
 async function fill(selector, value) {
   await until(() => evaluate('Boolean(document.querySelector(' + literal(selector) + '))'), selector);
@@ -82,6 +83,12 @@ async function screenshot(name) {
 async function login(username) {
   await fill('input[name="username"]', username);
   await fill('input[name="password"]', 'Browser-fixture-only-2026!');
+  if (username === 'browser-gm') {
+    const code = execFileSync(process.env.ERP_BROWSER_TEST_PY, ['-c',
+      'import os; from pathlib import Path; from security.mfa import totp_code; ' +
+      'print(totp_code(Path(os.environ["ERP_BROWSER_GM_TOTP_FILE"]).read_text()))'], { encoding: 'utf8' }).trim();
+    await fill('input[name="verification"]', code);
+  }
   loginFailure = undefined;
   await clickText('Sign in');
   await until(async () => {
@@ -221,6 +228,8 @@ try {
   }
   console.log('REAL CATALOG BROWSER PASS: both identity workspaces, edit/status, search, RTL/LTR.');
   await clickText('Products');
+  await until(() => evaluate('location.pathname === "/products" && ' +
+    'Array.from(document.querySelectorAll("main h2")).some(heading => heading.textContent.trim() === "Products")'), 'products workspace');
   await clickText('New record');
   await fill('input[name="code"]', 'BROWSER-ITEM');
   await fill('input[name="name"]', 'Browser product');
@@ -459,6 +468,39 @@ try {
   assert.equal(await evaluate('Array.from(document.querySelectorAll("main button")).some(button => ["New record", "Edit", "Deactivate", "Activate"].includes(button.textContent.trim()))'), false);
   await screenshot('keeper-warehouse-scope');
   console.log('REAL BROWSER PASS: accountant create/edit/deactivate/reactivate, EN/LTR, FA/RTL, logout clearing, Keeper direct route denial and master projections.');
+
+  await clickText('Sign out');
+  await login('browser-gm');
+  await clickText('Sales');
+  await clickText('Submitted for review');
+  await fill('input[name="jalali_from"]', '1406/01/01');
+  await clickText('Search');
+  await waitText('No records.');
+  await fill('input[name="jalali_from"]', '۱۴۰۴/۱۰/۲۵');
+  await fill('input[name="jalali_to"]', '1404/10/25');
+  await fill('input[name="counterparty"]', 'Browser created');
+  await clickText('Search');
+  await waitText(submittedNumber);
+  await clickText('Open document');
+  await fill('input[name="reviewer"]', 'browser-reviewer');
+  await fill('textarea[name="reason"]', 'Check the commercial terms');
+  await clickText('Assign review');
+  await waitText('Review assignment saved.');
+  await waitText('browser-reviewer');
+  await clickText('Sign out');
+  await login('browser-reviewer');
+  await clickText('Assigned sale reviews');
+  await waitText(submittedNumber);
+  assert.equal(await evaluate('Boolean(document.querySelector(\'nav a[href="/sales"]\'))'), false);
+  assert.equal(await evaluate('Boolean(document.querySelector(\'input[name="counterparty"]\'))'), false);
+  await clickText('Open document');
+  await waitText('Check the commercial terms');
+  assert.equal(await evaluate('Boolean(document.querySelector(\'input[name="reviewer"]\'))'), false);
+  await clickText('دری');
+  await waitText('اسناد واگذارشده برای بررسی');
+  await evaluate('document.querySelector(".draft-editor").scrollIntoView({block:"start"})');
+  await screenshot('balkh-assigned-review-dari');
+  console.log('REAL SALE ASSIGNMENT PASS: Jalali and customer search, MFA-confirmed GM assignment, and independent reviewer queue.');
 } catch (error) {
   if (ws?.readyState === WebSocket.OPEN) {
     await screenshot('failure').catch(() => {});

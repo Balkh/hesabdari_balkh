@@ -1,6 +1,7 @@
 import logging
 
-from django.db.models import F
+from django.db import transaction
+from django.db.models import OuterRef, Subquery
 from rest_framework import serializers, status
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import api_view, authentication_classes, parser_classes, permission_classes
@@ -8,19 +9,25 @@ from rest_framework.exceptions import PermissionDenied
 from rest_framework.parsers import JSONParser
 from rest_framework.response import Response
 
-from core.catalog_api import BoundedSearchQuery
+from core.document_register import document_register_page
 from core.draft_documents_api import save_draft_once
 from core.draft_inputs import DraftInput
+from core.draft_reference_labels import draft_reference_labels
 from documents.draft_forms import visible_draft_forms
 from documents.models import DraftFormKind
 from security.master_visibility import deny_scope, keeper_limited
 from security.operation_registry import BINDING_TARGET_SALE, OperationSpec, TARGET_URL_KWARG, erp_operations
-from security.permissions import HasErpOperation, IsAuthenticatedForERP, RequireStrictRBAC
-from .models import Sale, SaleStatus
-from .services import SaleReviewConflict, submit_sale_for_review
+from security.permissions import HasErpOperation, IsAuthenticatedForERP, IsGMWithVerifiedMFA, RequireStrictRBAC
+from .draft_inputs import sale_commercial_fields
+from .models import Sale, SaleReviewAssignment, SaleStatus
+from .services import (
+    SALE_ASSIGN_REVIEW_PERMISSION, SALE_REVIEW_PERMISSION, SaleReviewConflict,
+    assign_sale_reviewer, current_sale_review_assignment, submit_sale_for_review,
+)
 
 
 SUBMIT_OPERATION = "sales.document.review.submit"
+ASSIGN_OPERATION = "sales.document.review.assign"
 logger = logging.getLogger("core.requests")
 
 
@@ -28,14 +35,29 @@ class SubmissionInput(DraftInput):
     version = serializers.RegexField(regex=r"\A[0-9a-f]{64}\Z", trim_whitespace=False, max_length=64)
 
 
-def sale_submission_details(request, sale):
+class ReviewAssignmentInput(SubmissionInput):
+    reviewer_username = serializers.CharField(max_length=150)
+    previous_assignment_id = serializers.IntegerField(min_value=1, max_value=2**63 - 1, allow_null=True)
+    reason = serializers.CharField(max_length=500)
+
+
+def _assignment_details(assignment):
+    if assignment is None:
+        return None
+    return {"id": assignment.pk, "reviewer": assignment.reviewer.get_username(),
+            "assigned_at": assignment.assigned_at, "reason": assignment.reason}
+
+
+def sale_submission_details(request, sale, *, include_source=True):
     """Project submission metadata after the commercial detail access check."""
-    origin = visible_draft_forms(request.user, DraftFormKind.SALE).filter(
-        sale_id=sale.pk, completed_at__isnull=False,
-    ).values("id", "revision").first()
+    origin = None
+    if include_source:
+        origin = visible_draft_forms(request.user, DraftFormKind.SALE).filter(
+            sale_id=sale.pk, completed_at__isnull=False,
+        ).values("id", "revision").first()
     if request.method == "GET":
         logger.info("Submitted sale detail viewed sale_id=%s user_id=%s", sale.pk, request.user.pk)
-    return {
+    details = {
         "submitted_at": sale.submitted_at,
         "submitted_by": sale.submitted_by.get_username(),
         "version": sale.submitted_version,
@@ -44,6 +66,10 @@ def sale_submission_details(request, sale):
         "total": str(sale.total),
         "source_form": origin,
     }
+    if include_source and HasErpOperation.allows_projection_for_operation(request, ASSIGN_OPERATION):
+        if IsGMWithVerifiedMFA().has_permission(request, None):
+            details["assign_review"] = {"current": _assignment_details(current_sale_review_assignment(sale))}
+    return details
 
 
 @erp_operations(POST=OperationSpec(
@@ -70,6 +96,33 @@ def submit(request, pk):
         raise PermissionDenied("You do not have permission to perform this operation.")
 
 
+@erp_operations(POST=OperationSpec(
+    operation_id=ASSIGN_OPERATION, permission_key=SALE_ASSIGN_REVIEW_PERMISSION,
+    binding_kind="OBJECT", target_kind=BINDING_TARGET_SALE,
+    target_source=TARGET_URL_KWARG, target_kwarg="pk",
+))
+@api_view(["POST"])
+@authentication_classes([SessionAuthentication])
+@parser_classes([JSONParser])
+@permission_classes([IsAuthenticatedForERP, RequireStrictRBAC, HasErpOperation, IsGMWithVerifiedMFA])
+def assign_review(request, pk):
+    try:
+        return save_draft_once(
+            request, ReviewAssignmentInput, lambda values: assign_sale_reviewer(pk, user=request.user, **values),
+            pk=pk, operation=ASSIGN_OPERATION, success_status=status.HTTP_200_OK,
+        )
+    except SaleReviewConflict as exc:
+        return Response({"error": {"code": "sale_review_conflict", "message": str(exc)}},
+                        status=status.HTTP_409_CONFLICT)
+    except Sale.DoesNotExist:
+        raise PermissionDenied("You do not have permission to perform this operation.")
+
+
+def _queue_page(request, rows):
+    return document_register_page(request, rows, date_field="sale_date", party_field="customer",
+                                  order=("-submitted_at", "-pk"), extra_fields=("submitted_at",))
+
+
 @erp_operations(GET=OperationSpec(
     operation_id="sales.document.review.list", permission_key="sales.document.view",
     binding_kind="COLLECTION",
@@ -80,15 +133,53 @@ def submit(request, pk):
 def submitted_sales(request):
     if keeper_limited(request.user):
         deny_scope(request, "KEEPER_SALE_REVIEW_RESTRICTED")
-    query = BoundedSearchQuery(data=request.query_params)
-    query.is_valid(raise_exception=True)
-    params = query.validated_data
-    rows = Sale.objects.filter(status=SaleStatus.SUBMITTED).order_by("-submitted_at", "-pk")
-    if params["q"]:
-        rows = rows.filter(document_number__icontains=params["q"])
-    page, size = params["page"], params["page_size"]
-    offset = (page - 1) * size
-    results = rows.annotate(document_date=F("sale_date"), currency_code=F("currency__code")).values(
-        "id", "document_number", "document_date", "currency_code", "status", "submitted_at",
-    )[offset:offset + size]
-    return Response({"count": rows.count(), "page": page, "page_size": size, "results": list(results)})
+    return _queue_page(request, Sale.objects.filter(status=SaleStatus.SUBMITTED))
+
+
+def _assigned_sales(request):
+    if keeper_limited(request.user):
+        deny_scope(request, "KEEPER_SALE_REVIEW_RESTRICTED")
+    latest = SaleReviewAssignment.objects.filter(sale_id=OuterRef("pk"), version=OuterRef("submitted_version"))
+    return Sale.objects.filter(status=SaleStatus.SUBMITTED).annotate(
+        current_reviewer_id=Subquery(latest.values("reviewer_id")[:1]),
+    ).filter(current_reviewer_id=request.user.pk)
+
+
+@erp_operations(GET=OperationSpec(
+    operation_id="sales.document.review.assigned_list", permission_key=SALE_REVIEW_PERMISSION, binding_kind="COLLECTION",
+))
+@api_view(["GET", "HEAD"])
+@authentication_classes([SessionAuthentication])
+@permission_classes([IsAuthenticatedForERP, RequireStrictRBAC, HasErpOperation])
+def assigned_sales(request):
+    return _queue_page(request, _assigned_sales(request))
+
+
+@erp_operations(GET=OperationSpec(
+    operation_id="sales.document.review.assigned_detail", permission_key=SALE_REVIEW_PERMISSION,
+    binding_kind="OBJECT", target_kind=BINDING_TARGET_SALE, target_source=TARGET_URL_KWARG, target_kwarg="pk",
+))
+@api_view(["GET", "HEAD"])
+@authentication_classes([SessionAuthentication])
+@permission_classes([IsAuthenticatedForERP, RequireStrictRBAC, HasErpOperation])
+def assigned_sale_detail(request, pk):
+    if keeper_limited(request.user):
+        deny_scope(request, "KEEPER_SALE_REVIEW_RESTRICTED")
+    with transaction.atomic():
+        sale = Sale.objects.select_for_update(of=("self",)).select_related("currency").filter(
+            pk=pk, status=SaleStatus.SUBMITTED,
+        ).first()
+        assignment = current_sale_review_assignment(sale) if sale is not None else None
+        if assignment is not None and assignment.reviewer_id == request.user.pk:
+            fields = sale_commercial_fields(sale)
+            if fields is None:
+                raise PermissionDenied("The assigned sale version is unavailable.")
+            submission = sale_submission_details(request, sale, include_source=False)
+            submission["assignment"] = _assignment_details(assignment)
+            return Response({
+                "id": sale.pk, "document_number": sale.document_number, "document_date": sale.sale_date,
+                "currency_code": sale.currency.code, "status": sale.status, "submitted_at": sale.submitted_at,
+                "review_fields": fields,
+                "reference_labels": draft_reference_labels(request, fields), "submission": submission,
+            })
+    deny_scope(request, "SALE_REVIEW_ASSIGNMENT_REQUIRED")

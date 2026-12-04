@@ -24,6 +24,8 @@ CATALOG_DRIFT_CHECK_ID = "security.E001"
 CATALOG_INVALID_CHECK_ID = "security.E002"
 
 _COMPARED_FIELDS = ("domain", "resource", "action", "description", "is_sensitive")
+_SALE_REVIEW_PERMISSION_MIGRATION = ("security", "0019_sale_review_permissions")
+_SALE_REVIEW_PERMISSION_KEYS = frozenset({"sales.document.assign_review", "sales.document.review"})
 
 
 def _registry_errors():
@@ -51,7 +53,8 @@ def _catalog_table_exists(alias):
 
 
 def _drift_errors_for_alias(alias):
-    from django.db import router
+    from django.db import connections, router
+    from django.db.migrations.recorder import MigrationRecorder
     from security.models import Permission
 
     if not router.allow_migrate_model(alias, Permission):
@@ -69,7 +72,14 @@ def _drift_errors_for_alias(alias):
     db_keys = set(db_rows)
     registry_keys = set(CATALOG_BY_KEY)
 
-    missing = sorted(registry_keys - db_keys)
+    missing_keys = registry_keys - db_keys
+    if missing_keys & _SALE_REVIEW_PERMISSION_KEYS:
+        applied = MigrationRecorder(connections[alias]).applied_migrations()
+        # Allow migrate to reach the additive seed on a pre-existing catalog.
+        # Once that migration is recorded, both keys are required as usual.
+        if ("security", "0003_seed_rbac_catalog") in applied and _SALE_REVIEW_PERMISSION_MIGRATION not in applied:
+            missing_keys -= _SALE_REVIEW_PERMISSION_KEYS
+    missing = sorted(missing_keys)
     extra = sorted(db_keys - registry_keys)
     if missing:
         errors.append(

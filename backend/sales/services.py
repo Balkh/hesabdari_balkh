@@ -2,6 +2,7 @@ from datetime import date
 import hashlib
 from decimal import Decimal
 
+from django.contrib.auth import get_user_model
 from django.db import models, transaction
 from django.utils import timezone
 
@@ -17,6 +18,9 @@ from party_ledger.services import attribute_journal_line
 from parties.services import resolve_party
 from products.services import resolve_product
 from security.audit_chain import canonical_json_bytes
+from security.authorization import has_live_unscoped_grant
+from security.master_visibility import keeper_limited
+from security.mfa_policy import is_active_gm_holder
 from uom.models import UnitOfMeasure
 from warehouses.services import resolve_warehouse
 from security.models import AuditAction
@@ -25,7 +29,7 @@ from security.services import record_audit_event
 from .models import (
     COGSAdjustment, CheckStatus, NegativeCOGSObligation,
     NegativeCOGSReceiptAllocation,
-    PaymentMode, Sale, SaleLine, SaleLineWarehouseAllocation, SaleStatus,
+    PaymentMode, Sale, SaleLine, SaleLineWarehouseAllocation, SaleReviewAssignment, SaleStatus,
     SalesChannel, SaleType, WarehouseCheck, WarehouseCheckReversal,
 )
 
@@ -42,6 +46,10 @@ class SalesValidationError(ValueError):
 
 class SaleReviewConflict(RuntimeError):
     pass
+
+
+SALE_REVIEW_PERMISSION = "sales.document.review"
+SALE_ASSIGN_REVIEW_PERMISSION = "sales.document.assign_review"
 
 
 def _date(value):
@@ -309,6 +317,40 @@ def submit_sale_for_review(sale, *, version, user):
         previous_state=before, new_state=after,
     )
     return current
+
+
+def current_sale_review_assignment(sale):
+    return sale.review_assignments.filter(version=sale.submitted_version).select_related("reviewer").first()
+
+
+@transaction.atomic
+def assign_sale_reviewer(sale, *, version, previous_assignment_id, reviewer_username, reason, user):
+    actor = _actor(user)
+    if actor is None or not is_active_gm_holder(actor):
+        raise SalesValidationError("An active General Manager is required to assign a reviewer.")
+    current = Sale.objects.select_for_update().get(pk=getattr(sale, "pk", sale))
+    if current.status != SaleStatus.SUBMITTED or current.submitted_version != version:
+        raise SaleReviewConflict("Reload the submitted sale before assigning a reviewer.")
+    previous = current_sale_review_assignment(current)
+    if previous_assignment_id != (previous.pk if previous is not None else None):
+        raise SaleReviewConflict("The reviewer changed. Reload the sale before assigning it again.")
+
+    reviewer = get_user_model().objects.filter(username=reviewer_username, is_active=True).first()
+    if reviewer is None or keeper_limited(reviewer) or not has_live_unscoped_grant(reviewer, SALE_REVIEW_PERMISSION):
+        raise SalesValidationError("Choose an active account with permission to review sales.")
+    if previous is not None and previous.reviewer_id == reviewer.pk:
+        return previous
+
+    assignment = SaleReviewAssignment.objects.create(
+        sale=current, version=version, reviewer=reviewer, assigned_by=actor, reason=reason,
+    )
+    record_audit_event(
+        user=actor, action=AuditAction.CREATE, entity="SaleReviewAssignment", entity_id=assignment.pk,
+        reference=current.document_number, reason=reason,
+        previous_state={"assignment_id": previous.pk, "reviewer_id": previous.reviewer_id} if previous else None,
+        new_state={"sale_id": current.pk, "submitted_version": version, "reviewer_id": reviewer.pk},
+    )
+    return assignment
 
 
 _UNCHANGED_RATE = object()

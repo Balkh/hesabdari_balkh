@@ -721,6 +721,25 @@ def _gm_capability_keys():
     )
 
 
+def has_live_unscoped_grant(user, permission_key, *, at=None):
+    """Check prospective assignment eligibility, without asserting a session or access."""
+    at = at or timezone.now()
+    if not user.is_active or CATALOG_BY_KEY.get(permission_key, {}).get("scope_policy") != "NONE":
+        return False
+    permission = Permission.objects.filter(key=permission_key, is_active=True).first()
+    if permission is None:
+        return False
+    gm_assignment = _singleton_gm_assignment_id(user)
+    if gm_assignment and _linked_gm_assignment_is_active(user, gm_assignment, at):
+        if permission_key in _gm_capability_keys():
+            return True
+    overrides = _live_overrides(user, permission, at)
+    return not overrides.filter(effect=OverrideEffect.DENY).exists() and (
+        overrides.filter(effect=OverrideEffect.ALLOW).exists() or
+        permission_key in _union_of_active_role_permission_keys(user, at)
+    )
+
+
 def resolve(user, permission_key, *, auth_context, resource=None, at=None) -> PermissionDecision:
     """Legacy R1 key-only resolver. Its protected-GM sequence is intentionally unchanged."""
     return _resolve(

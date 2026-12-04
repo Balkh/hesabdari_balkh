@@ -4,10 +4,12 @@ import { draftReferenceName } from "../components/DraftReferenceDialog";
 import { draftLabels } from "../i18n/drafts";
 import { translations, type Language } from "../i18n/translations";
 import type { DraftDocument, SaleSubmission } from "../services/draftApi";
+import { fieldStyle, stackStyle } from "../theme/sharedStyles";
 import { displayDraftDate, type DraftValues } from "./draftForm";
 
-export function SaleReviewDetails({ document, submission, values, language, onSource }: {
+export function SaleReviewDetails({ document, submission, values, language, onSource, onAssign, busy }: {
   document: DraftDocument; submission: SaleSubmission; values: DraftValues; language: Language; onSource: () => void;
+  onAssign?: (reviewer: string, reason: string) => void; busy?: boolean;
 }) {
   const t = translations[language], d = draftLabels[language];
   const lineHeading = useId();
@@ -19,6 +21,7 @@ export function SaleReviewDetails({ document, submission, values, language, onSo
   const payment = header.payment_mode === "CREDIT" ? d.credit : header.payment_mode === "CASH" ? d.cash : "—";
   const channel = header.channel === "RETAIL" ? d.retail : header.channel === "WHOLESALE" ? d.wholesale : "—";
   const origin = submission.source_form;
+  const assignment = submission.assign_review?.current ?? submission.assignment;
 
   function reference(kind: "customer" | "product" | "unit", id?: string) {
     const option = document.references[`${kind}:${id}`];
@@ -64,6 +67,25 @@ export function SaleReviewDetails({ document, submission, values, language, onSo
         </dl>
         <details><summary>{d.showVersion}</summary><code dir="ltr">{submission.version}</code></details>
         {origin && <Button type="button" variant="secondary" onClick={onSource}>{d.sourceForm} <bdi>#{origin.id}</bdi></Button>}
+        {(assignment || (submission.assign_review && onAssign)) && <div className="review-assignment" style={stackStyle}>
+          <h4>{d.reviewAssignment}</h4>
+          {assignment && <dl>
+            <div><dt>{d.reviewer}</dt><dd><bdi>{assignment.reviewer}</bdi></dd></div>
+            <div><dt>{d.assignedOn}</dt><dd><bdi>{displayDraftDate(assignment.assigned_at, language)}</bdi></dd></div>
+            <div><dt>{d.assignmentReason}</dt><dd dir="auto">{assignment.reason}</dd></div>
+          </dl>}
+          {submission.assign_review && onAssign && <form key={assignment?.id} style={stackStyle} onSubmit={event => {
+            event.preventDefault();
+            const form = new FormData(event.currentTarget);
+            const reviewer = String(form.get("reviewer") ?? "").trim();
+            const reason = String(form.get("reason") ?? "").trim();
+            if (reviewer && reason && !busy) onAssign(reviewer, reason);
+          }}>
+            <label>{d.reviewerUsername}<input style={fieldStyle} name="reviewer" dir="auto" maxLength={150} required disabled={busy} /></label>
+            <label>{d.assignmentReason}<textarea style={fieldStyle} name="reason" dir="auto" maxLength={500} required disabled={busy} /></label>
+            <Button type="submit" disabled={busy}>{assignment ? d.replaceReviewer : d.assignReviewer}</Button>
+          </form>}
+        </div>}
       </section>
     </div>
   </div>;

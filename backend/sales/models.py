@@ -118,6 +118,40 @@ class Sale(models.Model):
         return super().delete(*args, **kwargs)
 
 
+class SaleReviewAssignmentQuerySet(models.QuerySet):
+    def bulk_create(self, objs, *args, **kwargs):
+        raise PostedImmutabilityError("Create sale review assignments through the domain service")
+
+    def update(self, **kwargs):
+        raise PostedImmutabilityError("Sale review assignments are immutable")
+
+    def delete(self):
+        raise PostedImmutabilityError("Sale review assignments cannot be deleted")
+
+
+class SaleReviewAssignment(models.Model):
+    sale = models.ForeignKey(Sale, on_delete=models.PROTECT, related_name="review_assignments")
+    version = models.CharField(max_length=64)
+    reviewer = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="assigned_sale_reviews")
+    assigned_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="sale_reviews_assigned")
+    assigned_at = models.DateTimeField(auto_now_add=True)
+    reason = models.CharField(max_length=500)
+
+    objects = SaleReviewAssignmentQuerySet.as_manager()
+
+    class Meta:
+        ordering = ["-id"]
+        indexes = [models.Index(fields=["sale", "version", "-id"], name="sale_review_version_latest")]
+
+    def save(self, *args, **kwargs):
+        if self.pk is not None:
+            raise PostedImmutabilityError("Sale review assignments are immutable")
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise PostedImmutabilityError("Sale review assignments cannot be deleted")
+
+
 class SaleLine(models.Model):
     sale = models.ForeignKey(Sale, on_delete=models.CASCADE, related_name="lines")
     product = models.ForeignKey("products.Product", on_delete=models.PROTECT, related_name="sale_lines")

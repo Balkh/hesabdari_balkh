@@ -15,7 +15,7 @@ from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.parsers import JSONParser
 from rest_framework.response import Response
 
-from core.catalog_api import BoundedSearchQuery
+from core.document_register import REGISTER_FIELDS, document_register_page
 from core.draft_reference_labels import draft_reference_labels
 from core.idempotency import DuplicateOperationError, idempotent_operation
 from core.models import IdempotencyRecord
@@ -60,11 +60,10 @@ def save_draft_once(request, input_class, service, *, operation, success_status,
     return Response(body, status=success_status)
 
 
-def draft_document_views(*, domain, model, draft_status, target_kind, date_field, detail_fields,
+def draft_document_views(*, domain, model, draft_status, target_kind, date_field, party_field, detail_fields,
                          create, create_input, update=None, update_input=None, edit_fields=None,
                          submitted_status=None, review_version=None, review_fields=None, submitted_details=None):
     permission_key = f"{domain}.document.view"
-    identity_fields = ("id", "document_number", "document_date", "status", "currency_code")
 
     def require_non_keeper(request, reason):
         if keeper_limited(request.user):
@@ -105,20 +104,8 @@ def draft_document_views(*, domain, model, draft_status, target_kind, date_field
                 operation=create_operation, success_status=status.HTTP_201_CREATED,
             )
         require_non_keeper(request, "KEEPER_DRAFT_DOCUMENT_VIEW_RESTRICTED")
-        rows = draft_projection(drafts()).order_by("-document_date", "-pk")
-        query = BoundedSearchQuery(data=request.query_params)
-        query.is_valid(raise_exception=True)
-        params = query.validated_data
-        if params["q"]:
-            rows = rows.filter(document_number__icontains=params["q"])
-        page, size = params["page"], params["page_size"]
-        offset = (page - 1) * size
-        return Response({
-            "count": rows.count(),
-            "page": page,
-            "page_size": size,
-            "results": list(rows.values(*identity_fields)[offset:offset + size]),
-        })
+        return document_register_page(request, drafts(), date_field=date_field, party_field=party_field,
+                                      order=(f"-{date_field}", "-pk"))
 
     target = {"binding_kind": "OBJECT", "target_kind": target_kind,
               "target_source": TARGET_URL_KWARG, "target_kwarg": "pk"}
@@ -163,7 +150,7 @@ def draft_document_views(*, domain, model, draft_status, target_kind, date_field
             draft = available.filter(pk=pk).first()
             if draft is None:
                 raise PermissionDenied("You do not have permission to perform this operation.")
-            row = {field: getattr(draft, field) for field in (*identity_fields, *detail_fields)}
+            row = {field: getattr(draft, field) for field in (*REGISTER_FIELDS, *detail_fields)}
             editable = edit_fields(draft) if may_edit and draft.status == draft_status else None
             version = review_version(draft) if may_submit and draft.status == draft_status else None
             may_inspect_submission = draft.status == submitted_status and (may_edit or may_submit)

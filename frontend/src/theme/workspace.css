@@ -314,6 +314,8 @@ body { margin: 0; background: var(--canvas); }
 .register-search { flex: 1 1 16rem; }
 .register-search label { flex: 0 1 18rem; min-inline-size: 0; }
 .register-search input { display: block; }
+.document-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr)); flex-basis: 100%; }
+.document-filters label { min-inline-size: 0; }
 .register-empty, .register-notice {
   margin: 0;
   padding: 1rem;
@@ -385,6 +387,7 @@ body { margin: 0; background: var(--canvas); }
 .review-trace summary { cursor: pointer; }
 .review-trace time bdi { white-space: nowrap; }
 .review-trace code { display: block; overflow-wrap: anywhere; margin-block-start: .35rem; }
+.review-assignment { border-block-start: 1px solid var(--border); padding-block-start: .7rem; }
 
 @media (max-width: 65rem) {
   .review-layout { grid-template-columns: minmax(0, 1fr); }
