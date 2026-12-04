@@ -149,7 +149,8 @@ assert sale.submitted_by.username == "browser-accountant" and sale.submitted_at 
 assert sale.lines.get().unit == product.primary_uom and str(sale.lines.get().unit_price) == "24.5678"
 assert DraftForm.objects.count() == 2
 assert DraftForm.objects.filter(purchase=purchase, completed_at__isnull=False).exists()
-assert DraftForm.objects.filter(sale=sale, completed_at__isnull=False).exists()
+source = DraftForm.objects.get(sale=sale, completed_at__isnull=False)
+assert source.form["lines"][0]["unit_price"] == "23.4567"
 assert not JournalEntry.objects.exists() and not StockMovement.objects.exists() and not PartyLedgerAttribution.objects.exists()
 assert verify_audit_chain()["valid"]
 print("Browser persistence, zero financial effects and audit integrity: PASS")

@@ -62,7 +62,7 @@ def save_draft_once(request, input_class, service, *, operation, success_status,
 
 def draft_document_views(*, domain, model, draft_status, target_kind, date_field, detail_fields,
                          create, create_input, update=None, update_input=None, edit_fields=None,
-                         submitted_status=None, review_version=None, review_fields=None):
+                         submitted_status=None, review_version=None, review_fields=None, submitted_details=None):
     permission_key = f"{domain}.document.view"
     identity_fields = ("id", "document_number", "document_date", "status", "currency_code")
 
@@ -166,14 +166,17 @@ def draft_document_views(*, domain, model, draft_status, target_kind, date_field
             row = {field: getattr(draft, field) for field in (*identity_fields, *detail_fields)}
             editable = edit_fields(draft) if may_edit and draft.status == draft_status else None
             version = review_version(draft) if may_submit and draft.status == draft_status else None
+            may_inspect_submission = draft.status == submitted_status and (may_edit or may_submit)
             if editable is not None:
                 row["edit_fields"] = editable
                 row["reference_labels"] = draft_reference_labels(request, editable)
-            elif review_fields is not None and (version or (draft.status == submitted_status and (may_edit or may_submit))):
+            elif review_fields is not None and (version or may_inspect_submission):
                 snapshot = review_fields(draft)
                 if snapshot is not None:
                     row["review_fields"] = snapshot
                     row["reference_labels"] = draft_reference_labels(request, snapshot)
+                    if may_inspect_submission and submitted_details is not None:
+                        row["submission"] = submitted_details(request, draft)
             if version and ("edit_fields" in row or "review_fields" in row):
                 row["review_version"] = version
         return Response(row)

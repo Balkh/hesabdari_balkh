@@ -162,6 +162,10 @@ class DraftDocumentApiTests(TestCase):
         detail = client.get(draft_route)
         self.assertEqual(detail.data["status"], SaleStatus.SUBMITTED)
         self.assertEqual(detail.data["review_fields"]["lines"][0]["unit_price"], "12.3456")
+        self.assertEqual(detail.data["submission"], {
+            "submitted_at": self.sale.submitted_at, "submitted_by": user.username, "version": version,
+            "subtotal": "24.69", "total_discount": "0.00", "total": "24.69", "source_form": None,
+        })
         self.assertNotIn("edit_fields", detail.data)
         self.assertNotIn("review_version", detail.data)
         self.assertEqual(client.patch(draft_route, {"channel": "RETAIL"}, format="json",
@@ -179,6 +183,46 @@ class DraftDocumentApiTests(TestCase):
             with self.assertRaises(PostedImmutabilityError):
                 change()
         self.assertEqual(tuple(model.objects.count() for model in models), before)
+        self.assertTrue(verify_audit_chain()["valid"])
+
+    def test_submitted_detail_preserves_source_form_scope_and_exact_commercial_version(self):
+        owner, owner_user = self.session("sale-origin-owner", "ACCOUNTANT")
+        forms = "/api/v1/sales/draft-forms/"
+        result = owner.post(forms, {"form": self.sale_input()}, format="json", HTTP_IDEMPOTENCY_KEY="origin-create")
+        self.assertEqual(result.status_code, 201, result.data)
+        source_url = f"{forms}{result.data['id']}/"
+        sale = owner.post(source_url + "complete/", {"revision": result.data["revision"]},
+                          format="json", HTTP_IDEMPOTENCY_KEY="origin-complete")
+        self.assertEqual(sale.status_code, 200, sale.data)
+        route = f"/api/v1/sales/drafts/{sale.data['id']}/"
+        change = owner.patch(route, {"channel": "RETAIL"}, format="json", HTTP_IDEMPOTENCY_KEY="revised-sale")
+        self.assertEqual(change.status_code, 200, change.data)
+        version = owner.get(route).data["review_version"]
+        submitted = owner.post(route + "submit/", {"version": version}, format="json", HTTP_IDEMPOTENCY_KEY="origin-submit")
+        self.assertEqual(submitted.status_code, 200, submitted.data)
+
+        with self.assertLogs("core.requests", level="INFO") as logs:
+            owner_detail = owner.get(route).data
+        self.assertTrue(any(f"sale_id={sale.data['id']} user_id={owner_user.pk}" in entry for entry in logs.output))
+        origin = owner.get(source_url).data
+        self.assertEqual(owner_detail["submission"]["source_form"], {"id": origin["id"], "revision": origin["revision"]})
+        self.assertEqual(owner_detail["submission"]["version"], version)
+        self.assertEqual(owner_detail["review_fields"]["channel"], "RETAIL")
+        self.assertEqual(origin["form"]["channel"], "WHOLESALE")
+        self.assertFalse(origin["can_edit"])
+        self.assertFalse(origin["can_complete"])
+
+        other, other_user = self.session("sale-origin-other", "ACCOUNTANT")
+        self.assertEqual(other.get(route).data["submission"], {**owner_detail["submission"], "source_form": None})
+        self.assertEqual(other.get(source_url).status_code, 403)
+        for key in ("sales.document.edit_draft", "sales.document.submit"):
+            UserPermissionOverride.objects.create(
+                user=other_user, permission=Permission.objects.get(key=key), effect="DENY",
+            )
+        summary = other.get(route)
+        self.assertEqual(summary.status_code, 200)
+        self.assertEqual(set(summary.data), self.identity_fields | {"sale_type", "channel", "payment_mode"})
+        self.assertEqual(other.get("/api/v1/sales/submitted/").data["count"], 1)
         self.assertTrue(verify_audit_chain()["valid"])
 
     def test_sale_submission_rejects_stale_versions_and_rolls_back_failed_audit(self):

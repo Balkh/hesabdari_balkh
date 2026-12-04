@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { ApiRequestError } from "../services/api";
+import { ApiRequestError, invalidResponse } from "../services/api";
 import {
   completeDraftForm, editDraftDocument, getDraftDocument, getDraftDocuments,
   getDraftForm, getDraftForms, getSubmittedSales, saveDraftForm, submitSaleDraft,
@@ -12,6 +12,7 @@ import { Button, Card } from "../components";
 import { actionsStyle, cellStyle, fieldStyle, helpStyle, noWrapStyle, noticeStyle, stackStyle, tableScrollStyle, tableStyle, toolbarStyle } from "../theme/sharedStyles";
 import type { Access } from "./CatalogPage";
 import { DraftEditor } from "./DraftEditor";
+import { SaleReviewDetails } from "./SaleReviewDetails";
 import { displayDraftDate, draftChanges, draftIsComplete, draftPayload, readDraftValues } from "./draftForm";
 import type { DraftValues } from "./draftForm";
 
@@ -21,8 +22,10 @@ type Payload = ReturnType<typeof draftPayload>;
 type Loaded =
   | { kind: "forms"; value: Awaited<ReturnType<typeof getDraftForms>> }
   | { kind: "documents" | "submitted"; value: Awaited<ReturnType<typeof getDraftDocuments>> };
+type OriginOf = { saleId: number; revision: number };
 type Editor =
-  | { kind: "form"; saved?: Pick<SavedForm, "id" | "revision" | "can_edit" | "can_complete" | "references">; values: DraftValues; baseline: Payload }
+  | { kind: "form"; saved?: Pick<SavedForm, "id" | "revision" | "can_edit" | "can_complete" | "references">;
+      values: DraftValues; baseline: Payload; originOf?: OriginOf }
   | { kind: "document"; document: DraftDocument; values: DraftValues | null; baseline: Payload };
 type Notice = "saved" | "completed" | "edited" | "submittedSuccess" | "invalid" | "conflict" | "denied" | "unavailable" | "uncertain" | "noChange";
 
@@ -95,9 +98,9 @@ function DraftWorkspace({ domain, language, onDenied }: { domain: DraftDomain; l
   function selectTab(next: Loaded["kind"]) {
     setTab(next); setPage(1); setQuery(""); setSearch(""); refreshList();
   }
-  function formPanel(saved: SavedForm): Editor {
+  function formPanel(saved: SavedForm, originOf?: OriginOf): Editor {
     const values = readDraftValues(domain, saved.form);
-    return { kind: "form", saved, values, baseline: draftPayload(domain, values) };
+    return { kind: "form", saved, values, baseline: draftPayload(domain, values), originOf };
   }
   function documentPanel(document: DraftDocument): Editor {
     const fields = document.edit_fields ?? document.review_fields;
@@ -105,7 +108,7 @@ function DraftWorkspace({ domain, language, onDenied }: { domain: DraftDomain; l
     return { kind: "document", document, values, baseline: values ? draftPayload(domain, values, true) : null };
   }
 
-  async function open(kind: "form" | "document", id: number) {
+  async function open(kind: "form" | "document", id: number, originOf?: OriginOf) {
     if (mutationRequest.current) return;
     detailRequest.current?.abort();
     const controller = new AbortController();
@@ -116,7 +119,10 @@ function DraftWorkspace({ domain, language, onDenied }: { domain: DraftDomain; l
       let next: Editor;
       if (kind === "form") {
         const result = await getDraftForm(domain, id, controller.signal);
-        next = result.draft_id
+        if (originOf) {
+          if (!result.completed_at || result.draft_id !== originOf.saleId || result.revision !== originOf.revision) invalidResponse();
+          next = formPanel(result, originOf);
+        } else next = result.draft_id
           ? documentPanel(await getDraftDocument(domain, result.draft_id, controller.signal)) : formPanel(result);
       } else next = documentPanel(await getDraftDocument(domain, id, controller.signal));
       if (!controller.signal.aborted) setEditor(next);
@@ -159,6 +165,7 @@ function DraftWorkspace({ domain, language, onDenied }: { domain: DraftDomain; l
   function save() {
     if (!panel || !payload) { setNotice("invalid"); return; }
     if (panel.kind === "form") {
+      if (panel.originOf) return;
       const saved = panel.saved;
       if (saved && !dirty) { setNotice("noChange"); return; }
       void mutate(JSON.stringify(["form", saved?.id, saved?.revision, payload]), async (key, signal) => {
@@ -198,7 +205,7 @@ function DraftWorkspace({ domain, language, onDenied }: { domain: DraftDomain; l
   }
 
   function complete() {
-    if (panel?.kind !== "form" || !panel.saved || !panel.saved.can_complete || dirty || !ready) return;
+    if (panel?.kind !== "form" || panel.originOf || !panel.saved || !panel.saved.can_complete || dirty || !ready) return;
     const { id, revision } = panel.saved;
     void mutate(JSON.stringify(["complete", id, revision]), async (key, signal) => {
       const documentId = await completeDraftForm(domain, id, revision, key, signal);
@@ -234,13 +241,15 @@ function DraftWorkspace({ domain, language, onDenied }: { domain: DraftDomain; l
     setEditor(current => current && current !== "loading" ? { ...current, values } : current);
   }
 
-  const canSave = panel?.kind === "form" ? panel.saved?.can_edit ?? true : !!panel?.document.edit_fields && !!panel.values;
+  const canSave = panel?.kind === "form" ? !panel.originOf && (panel.saved?.can_edit ?? true) : !!panel?.document.edit_fields && !!panel.values;
   const noticeText = notice === "denied" ? t.denied : notice === "unavailable" ? t.unavailable :
     notice === "uncertain" ? t.partyUncertain : notice === "noChange" ? t.partyNoChange : notice && d[notice];
   const success = notice === "saved" || notice === "completed" || notice === "edited" ||
     notice === "submittedSuccess" || notice === "noChange";
   const document = panel?.kind === "document" ? panel.document : undefined;
   const saved = panel?.kind === "form" ? panel.saved : undefined;
+  const originOf = panel?.kind === "form" ? panel.originOf : undefined;
+  const submission = document?.submission;
   const stages = [
     { id: "forms", label: d.forms }, { id: "documents", label: d.documents },
     ...(domain === "sales" ? [{ id: "submitted", label: d.submitted } as const] : []),
@@ -313,13 +322,16 @@ function DraftWorkspace({ domain, language, onDenied }: { domain: DraftDomain; l
     {editor === "loading" && <Card><p role="status">{t.loading}</p></Card>}
     {panel && <Card className="draft-editor">
       <div className="editor-heading" style={toolbarStyle}>
-        <h3 ref={heading} tabIndex={-1}>{document ? <bdi>{document.document_number}</bdi> : saved ? d.form + " #" + saved.id : d.newForm}</h3>
+        <h3 ref={heading} tabIndex={-1}>{document ? <bdi>{document.document_number}</bdi> :
+          saved ? <>{originOf ? d.sourceForm : d.form} <bdi>#{saved.id}</bdi></> : d.newForm}</h3>
         <div style={actionsStyle}>
           {(document || saved) && <Button variant="secondary" disabled={busy} onClick={() => {
             if (document) void open("document", document.id);
-            else if (saved) void open("form", saved.id);
+            else if (saved) void open("form", saved.id, originOf);
           }}>{d.reload}</Button>}
-          <Button variant="secondary" disabled={busy} onClick={closeEditor}>{t.cancel}</Button>
+          {originOf ? <Button variant="secondary" disabled={busy} onClick={() => void open("document", originOf.saleId)}>{d.backToSale}</Button> :
+            <Button variant="secondary" disabled={busy} onClick={closeEditor}>
+              {document?.status === "SUBMITTED" ? d.closeDetails : t.cancel}</Button>}
         </div>
       </div>
       {document && <p className="editor-document-meta">
@@ -327,15 +339,19 @@ function DraftWorkspace({ domain, language, onDenied }: { domain: DraftDomain; l
           {document.status === "SUBMITTED" ? d.submitted : t.draft}</span>
         <bdi>{displayDraftDate(document.document_date, language)}</bdi><bdi>{document.currency_code}</bdi>
       </p>}
-      {panel.values && <DraftEditor domain={domain} language={language} values={panel.values} onChange={updateEditor}
+      {panel.values && (document && submission ?
+        <SaleReviewDetails document={document} submission={submission} values={panel.values} language={language} onSource={() => {
+          const form = submission.source_form;
+          if (form) void open("form", form.id, { saleId: document.id, revision: form.revision });
+        }} /> : <DraftEditor domain={domain} language={language} values={panel.values} onChange={updateEditor}
         onSave={save} saveLabel={panel.kind === "form" ? d.saveForm : d.saveDocument} canSave={canSave} busy={busy}
         references={saved?.references ?? document?.references}
         extraActions={<>
-          {saved?.can_complete && <Button type="button" variant="secondary" disabled={busy || dirty || !ready}
+          {!originOf && saved?.can_complete && <Button type="button" variant="secondary" disabled={busy || dirty || !ready}
             onClick={complete}>{d.completeForm}</Button>}
           {document?.review_version && <Button type="button" variant="secondary" disabled={busy || dirty || !ready}
             onClick={submitForReview}>{d.submitSale}</Button>}
-        </>} />}
+        </>} />)}
       {panel.kind === "form" && canSave && (!saved || (saved.can_complete && (dirty || !ready))) &&
         <p style={helpStyle}>{d.saveBeforeComplete}</p>}
       {document?.review_version && dirty && <p style={helpStyle}>{d.saveBeforeReview}</p>}

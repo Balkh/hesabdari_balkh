@@ -2,6 +2,7 @@
 from django.db import transaction
 from django.utils import timezone
 
+from security.mfa_policy import is_active_gm_holder
 from security.models import AuditAction
 from security.services import record_audit_event
 
@@ -10,6 +11,11 @@ from .models import DraftForm, DraftFormKind
 
 class DraftFormConflict(RuntimeError):
     pass
+
+
+def visible_draft_forms(user, kind):
+    forms = DraftForm.objects.filter(kind=kind)
+    return forms if is_active_gm_holder(user) else forms.filter(created_by=user)
 
 
 def _snapshot(draft_form):

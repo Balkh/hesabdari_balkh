@@ -15,11 +15,9 @@ from core.draft_inputs import DraftInput
 from core.draft_reference_labels import draft_reference_labels
 from currencies.models import Currency
 from security.master_visibility import deny_scope, keeper_limited
-from security.mfa_policy import is_active_gm_holder
 from security.operation_registry import BINDING_TARGET_DRAFT_FORM, OperationSpec, TARGET_URL_KWARG, erp_operations
 from security.permissions import HasErpOperation, IsAuthenticatedForERP, RequireStrictRBAC
-from .draft_forms import DraftFormConflict, complete_draft_form, create_draft_form, save_draft_form
-from .models import DraftForm
+from .draft_forms import DraftFormConflict, complete_draft_form, create_draft_form, save_draft_form, visible_draft_forms
 
 
 class FormRevision(DraftInput):
@@ -68,10 +66,7 @@ def draft_form_views(*, domain, kind, document_input, create_document):
 
     def rows(request):
         require_non_keeper(request)
-        eligible = DraftForm.objects.filter(kind=kind)
-        if not is_active_gm_holder(request.user):
-            eligible = eligible.filter(created_by=request.user)
-        return eligible
+        return visible_draft_forms(request.user, kind)
 
     def get_form(request, pk):
         draft_form = rows(request).filter(pk=pk).first()

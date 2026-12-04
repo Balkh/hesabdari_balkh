@@ -1,3 +1,5 @@
+import logging
+
 from django.db.models import F
 from rest_framework import serializers, status
 from rest_framework.authentication import SessionAuthentication
@@ -9,6 +11,8 @@ from rest_framework.response import Response
 from core.catalog_api import BoundedSearchQuery
 from core.draft_documents_api import save_draft_once
 from core.draft_inputs import DraftInput
+from documents.draft_forms import visible_draft_forms
+from documents.models import DraftFormKind
 from security.master_visibility import deny_scope, keeper_limited
 from security.operation_registry import BINDING_TARGET_SALE, OperationSpec, TARGET_URL_KWARG, erp_operations
 from security.permissions import HasErpOperation, IsAuthenticatedForERP, RequireStrictRBAC
@@ -17,10 +21,29 @@ from .services import SaleReviewConflict, submit_sale_for_review
 
 
 SUBMIT_OPERATION = "sales.document.review.submit"
+logger = logging.getLogger("core.requests")
 
 
 class SubmissionInput(DraftInput):
     version = serializers.RegexField(regex=r"\A[0-9a-f]{64}\Z", trim_whitespace=False, max_length=64)
+
+
+def sale_submission_details(request, sale):
+    """Project submission metadata after the commercial detail access check."""
+    origin = visible_draft_forms(request.user, DraftFormKind.SALE).filter(
+        sale_id=sale.pk, completed_at__isnull=False,
+    ).values("id", "revision").first()
+    if request.method == "GET":
+        logger.info("Submitted sale detail viewed sale_id=%s user_id=%s", sale.pk, request.user.pk)
+    return {
+        "submitted_at": sale.submitted_at,
+        "submitted_by": sale.submitted_by.get_username(),
+        "version": sale.submitted_version,
+        "subtotal": str(sale.subtotal),
+        "total_discount": str(sale.total_discount),
+        "total": str(sale.total),
+        "source_form": origin,
+    }
 
 
 @erp_operations(POST=OperationSpec(

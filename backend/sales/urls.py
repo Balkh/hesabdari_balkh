@@ -17,6 +17,7 @@ draft_collection, draft_detail = draft_document_views(
     create=create_sale, create_input=SaleDraftInput,
     update=update_sale_draft, update_input=SaleDraftPatch, edit_fields=sale_draft_edit_fields,
     submitted_status=SaleStatus.SUBMITTED, review_version=sale_review_version, review_fields=sale_commercial_fields,
+    submitted_details=review_views.sale_submission_details,
 )
 
 form_collection, form_detail, form_complete, form_currencies = draft_form_views(

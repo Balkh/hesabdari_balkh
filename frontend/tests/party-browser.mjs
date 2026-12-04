@@ -369,9 +369,31 @@ try {
   await waitText('24.5678');
   const submittedNumber = await evaluate('document.querySelector("h3").textContent.trim()');
   assert.match(submittedNumber, /^SI-/);
+  await waitText('Submission record');
+  assert.equal(await evaluate('document.querySelector(".review-total dd").textContent.trim()'), '73.70 AFN');
+  await evaluate('document.querySelector(".review-trace summary").click()');
+  assert.match(await evaluate('document.querySelector(".review-trace details[open] code").textContent.trim()'), /^[0-9a-f]{64}$/);
+  await clickText('Source form #2');
+  await waitText('Back to sale document');
+  await until(() => evaluate('document.querySelector(\'input[data-line-field="unit_price"]\')?.value === "23.4567" || ' +
+    'document.querySelector(".draft-editor table")?.innerText.includes("23.4567")'), 'original completed form price');
+  assert.equal(await evaluate('Array.from(document.querySelectorAll("button")).some(' +
+    'button => ["Save form", "Create draft document"].includes(button.textContent.trim()))'), false);
+  await clickText('Back to sale document');
+  await waitText('24.5678');
+  await clickText('دری');
+  await waitText('سابقه ارسال');
+  await evaluate('document.querySelector(".draft-editor").scrollIntoView({block: "start"})');
+  await screenshot('balkh-sale-review-record-dari');
+  await call('Emulation.setDeviceMetricsOverride', { width: 360, height: 800, deviceScaleFactor: 1, mobile: false });
+  await until(() => evaluate('document.documentElement.scrollWidth <= innerWidth'), 'sale review detail fits narrow screens');
+  await evaluate('document.querySelector(".review-totals").scrollIntoView()');
+  await screenshot('balkh-sale-review-record-mobile-dari');
+  await call('Emulation.clearDeviceMetricsOverride');
+  await clickText('English');
   assert.equal(await evaluate('Array.from(document.querySelectorAll("button")).some(' +
     'button => ["Save document changes", "Submit for review"].includes(button.textContent.trim()))'), false);
-  await clickText('Cancel');
+  await clickText('Close details');
   await evaluate('window.scrollTo(0, 0)');
   await waitText('Date submitted');
   await screenshot('balkh-sales-review-english');
@@ -393,7 +415,7 @@ try {
   await clickText('Open document');
   await waitText('24.5678');
   assert.equal(await evaluate('document.querySelector("h3").textContent.trim()'), submittedNumber);
-  console.log('REAL DRAFT BROWSER PASS: partial resume, scoped references, draft creation and edits, and locked sale submission.');
+  console.log('REAL DRAFT BROWSER PASS: partial resume, scoped references, draft edits, sale review details and source form.');
   await clickText('Sign out');
   await waitText('Sign in');
   assert.equal(await evaluate('document.body.innerText.includes("Browser created")'), false);

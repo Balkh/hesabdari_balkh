@@ -13,9 +13,14 @@ export type DocumentSummary = {
   id: number; document_number: string; document_date: string; currency_code: string; status: "DRAFT" | "SUBMITTED";
   submitted_at?: string;
 };
+export type SaleSubmission = {
+  submitted_at: string; submitted_by: string; version: string;
+  subtotal: string; total_discount: string; total: string;
+  source_form: { id: number; revision: number } | null;
+};
 export type DraftDocument = DocumentSummary & {
   edit_fields?: Record<string, unknown>; review_fields?: Record<string, unknown>; review_version?: string;
-  references: Record<string, ReferenceOption>;
+  submission?: SaleSubmission; references: Record<string, ReferenceOption>;
 };
 
 const paths = { purchases: "/purchases/", sales: "/sales/" };
@@ -72,6 +77,23 @@ function checkedReferences(data: unknown): Record<string, ReferenceOption> {
   return labels;
 }
 
+function checkedSubmission(data: unknown): SaleSubmission {
+  const row = responseRecord(data);
+  const money = (value: unknown): value is string => typeof value === "string" && /^-?[0-9]{1,18}\.[0-9]{2}$/.test(value);
+  if (typeof row.submitted_at !== "string" || !Number.isFinite(Date.parse(row.submitted_at)) ||
+      typeof row.submitted_by !== "string" || !row.submitted_by || row.submitted_by.length > 150 ||
+      typeof row.version !== "string" || row.version.length !== 64 || !/^[0-9a-f]{64}$/.test(row.version) ||
+      !money(row.subtotal) || !money(row.total_discount) || !money(row.total)) invalidResponse();
+  let origin: SaleSubmission["source_form"] = null;
+  if (row.source_form !== null) {
+    const form = responseRecord(row.source_form);
+    if (!positiveId(form.id) || !positiveId(form.revision)) invalidResponse();
+    origin = { id: form.id, revision: form.revision };
+  }
+  return { submitted_at: row.submitted_at, submitted_by: row.submitted_by, version: row.version,
+    subtotal: row.subtotal, total_discount: row.total_discount, total: row.total, source_form: origin };
+}
+
 export async function getDraftForms(domain: DraftDomain, query: Query, signal?: AbortSignal) {
   const row = responseRecord(await request(paths[domain] + "draft-forms/" + queryString(query), { signal }));
   return { ...checkedPage(row, query, checkedForm), can_create: row.can_create === true };
@@ -101,9 +123,12 @@ export async function getDraftDocument(domain: DraftDomain, id: number, signal?:
   const version = row.review_version;
   if (summary.id !== id || (version !== undefined &&
       (summary.status !== "DRAFT" || typeof version !== "string" || !/^[0-9a-f]{64}$/.test(version)))) invalidResponse();
+  if ((summary.status === "SUBMITTED" && row.edit_fields !== undefined) ||
+      (row.submission !== undefined && (summary.status !== "SUBMITTED" || row.review_fields === undefined))) invalidResponse();
   return { ...summary, review_version: version,
     edit_fields: row.edit_fields === undefined ? undefined : responseRecord(row.edit_fields),
     review_fields: row.review_fields === undefined ? undefined : responseRecord(row.review_fields),
+    submission: row.submission === undefined ? undefined : checkedSubmission(row.submission),
     references: checkedReferences(row.reference_labels) };
 }
 
