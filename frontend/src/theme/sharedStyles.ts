@@ -1,13 +1,14 @@
 // Shared token-driven primitives. Keep business pages free of duplicate style definitions.
 import { tokens } from "./tokens";
 
-export const fieldStyle = { padding: tokens.spacing.sm, border: tokens.border.thin + " solid " + tokens.colors.border,
+export const fieldStyle = { padding: "0.625rem 0.75rem", minHeight: "2.75rem", border: tokens.border.thin + " solid var(--control-border)",
   borderRadius: tokens.radius.sm, width: "100%", boxSizing: "border-box" as const,
   color: tokens.colors.text, background: tokens.colors.surface, font: "inherit" };
 export const gridStyle = { display: "grid", gap: tokens.spacing.md,
   gridTemplateColumns: `repeat(auto-fit, minmax(min(100%, ${tokens.layout.fieldMin}), 1fr))` };
 export const actionsStyle = { display: "flex", flexWrap: "wrap" as const, gap: tokens.spacing.sm, alignItems: "center" };
-export const cellStyle = { padding: tokens.spacing.sm, textAlign: "start" as const, borderBottom: tokens.border.thin + " solid " + tokens.colors.border };
+export const cellStyle = { padding: "var(--table-cell-padding, 0.75rem 0.875rem)", textAlign: "start" as const,
+  borderBottom: `var(--table-cell-border, ${tokens.border.thin} solid ${tokens.colors.border})` };
 
 export const stackStyle = { display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: tokens.spacing.md } as const;
 export const loginFormStyle = { ...stackStyle, maxWidth: tokens.layout.loginFormMax } as const;

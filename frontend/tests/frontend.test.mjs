@@ -126,7 +126,7 @@ test('financial workspace is hidden during pending and unconfirmed logout', asyn
   assert.equal(workspaceVisible(false, true), false);
   assert.equal(workspaceVisible(true, true), false);
   const source = await read('../src/app/App.tsx');
-  assert.match(source, /!workspaceVisible\(busy, logoutError\) \? <Card>/);
+  assert.match(source, /session.state !== "authenticated" \|\| !workspaceVisible\(busy, logoutError\)/);
   assert.ok(source.indexOf('!workspaceVisible(busy, logoutError)') < source.indexOf('<Routes>'));
 });
 
@@ -222,7 +222,7 @@ test('party workspace has permission-gated navigation and bilingual controls', a
   assert.deepEqual(Object.keys(translations.fa).sort(), Object.keys(translations.en).sort());
   const shell = await read('../src/app/App.tsx');
   const page = await read('../src/pages/PartiesPage.tsx');
-  assert.match(shell, /partyAccess.state === "allowed" && <Link to="\/parties"/);
+  assert.match(shell, /path: "\/parties", label: t.parties, allowed: partyAccess.state === "allowed"/);
   assert.match(shell, /<PartyAccessGate>/);
   assert.match(page, /getParties\(\{ page: 1, page_size: 1 \}/);
   assert.match(page, /mutation.current\?\.abort\(\)/);

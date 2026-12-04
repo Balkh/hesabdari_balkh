@@ -138,8 +138,13 @@ try {
   await call('Page.enable');
   await call('Network.enable');
   await call('Page.navigate', { url });
+  await until(() => evaluate('Boolean(document.querySelector(\'input[name="username"]\'))'), 'Dari login');
+  await evaluate('document.fonts.ready.then(() => true)');
+  await screenshot('balkh-sign-in-dari');
   await clickText('English');
   await login('browser-accountant');
+  await until(() => evaluate('Boolean(document.querySelector(\'nav a[href="/sales"]\'))'), 'authorized workspace navigation');
+  await screenshot('balkh-home-english');
   await clickText('Customers and suppliers');
   await waitText('Browser seed');
   assert.equal(await evaluate('document.querySelector("main").dir'), 'ltr');
@@ -345,6 +350,16 @@ try {
   await until(() => evaluate('document.documentElement.scrollWidth <= innerWidth'), 'draft form fits the mobile viewport');
   await evaluate('document.querySelector("h3").scrollIntoView()');
   await screenshot('sale-draft-fa-mobile');
+  await evaluate('window.scrollTo(0, 0)');
+  assert.equal(await evaluate('getComputedStyle(document.querySelector("nav")).display'), 'none');
+  await clickText('منو');
+  assert.equal(await evaluate('document.querySelector(".rail-toggle").getAttribute("aria-expanded")'), 'true');
+  assert.equal(await evaluate('document.querySelector("nav [aria-current=page]").getAttribute("href")'), '/sales');
+  await screenshot('balkh-mobile-navigation-dari');
+  await evaluate('document.querySelector("nav [aria-current=page]").dispatchEvent(new KeyboardEvent(' +
+    '"keydown", { key: "Escape", bubbles: true }))');
+  await until(() => evaluate('document.querySelector(".rail-toggle") === document.activeElement && ' +
+    'document.querySelector(".rail-toggle").getAttribute("aria-expanded") === "false"'), 'mobile navigation restores focus');
   await call('Emulation.clearDeviceMetricsOverride');
   await clickText('English');
   await clickText('Submit for review');
@@ -357,6 +372,24 @@ try {
   assert.equal(await evaluate('Array.from(document.querySelectorAll("button")).some(' +
     'button => ["Save document changes", "Submit for review"].includes(button.textContent.trim()))'), false);
   await clickText('Cancel');
+  await evaluate('window.scrollTo(0, 0)');
+  await waitText('Date submitted');
+  await screenshot('balkh-sales-review-english');
+  await clickText('دری');
+  await waitText('تاریخ ارسال');
+  await screenshot('balkh-sales-review-dari');
+  await call('Emulation.setDeviceMetricsOverride', { width: 360, height: 800, deviceScaleFactor: 1, mobile: false });
+  await until(() => evaluate('document.documentElement.scrollWidth <= innerWidth'), 'review queue fits the narrow viewport');
+  assert.equal(await evaluate(`(() => {
+    const button = document.querySelector('tbody button');
+    const row = document.querySelector('tbody tr');
+    const bounds = button.getBoundingClientRect();
+    return getComputedStyle(row).display === 'grid' && bounds.left >= 0 && bounds.right <= innerWidth;
+  })()`), true);
+  await evaluate('document.querySelector("tbody tr").scrollIntoView({block: "end"})');
+  await screenshot('balkh-sales-review-mobile-dari');
+  await call('Emulation.clearDeviceMetricsOverride');
+  await clickText('English');
   await clickText('Open document');
   await waitText('24.5678');
   assert.equal(await evaluate('document.querySelector("h3").textContent.trim()'), submittedNumber);

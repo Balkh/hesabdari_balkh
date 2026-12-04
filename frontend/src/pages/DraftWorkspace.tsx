@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import { ApiRequestError } from "../services/api";
 import {
   completeDraftForm, editDraftDocument, getDraftDocument, getDraftDocuments,
@@ -24,6 +25,12 @@ type Editor =
   | { kind: "form"; saved?: Pick<SavedForm, "id" | "revision" | "can_edit" | "can_complete" | "references">; values: DraftValues; baseline: Payload }
   | { kind: "document"; document: DraftDocument; values: DraftValues | null; baseline: Payload };
 type Notice = "saved" | "completed" | "edited" | "submittedSuccess" | "invalid" | "conflict" | "denied" | "unavailable" | "uncertain" | "noChange";
+
+function RegisterCell({ label, kind, children }: { label: string; kind?: "identity" | "action"; children: ReactNode }) {
+  return <td role="cell" className="register-cell" data-kind={kind} style={cellStyle}>
+    <span className="register-cell-label" aria-hidden="true">{label}</span>{children}
+  </td>;
+}
 
 export function DraftRoute({ domain, language, access }: { domain: DraftDomain; language: Language; access: Access }) {
   const t = translations[language], d = draftLabels[language];
@@ -234,53 +241,68 @@ function DraftWorkspace({ domain, language, onDenied }: { domain: DraftDomain; l
     notice === "submittedSuccess" || notice === "noChange";
   const document = panel?.kind === "document" ? panel.document : undefined;
   const saved = panel?.kind === "form" ? panel.saved : undefined;
+  const stages = [
+    { id: "forms", label: d.forms }, { id: "documents", label: d.documents },
+    ...(domain === "sales" ? [{ id: "submitted", label: d.submitted } as const] : []),
+  ] as const;
+  const count = list && list !== "error" ? new Intl.NumberFormat(language === "fa" ? "fa-AF" : "en").format(list.value.count) : null;
+  const dateLabel = language === "fa" ? d.jalaliDate : t.dateGregorian;
 
   return <div style={stackStyle}>
-    <Card>
-      <div style={toolbarStyle}><h2>{d[domain]}</h2>
+    <section className="workspace-banner draft-banner architectural-surface">
+      <div className="draft-heading"><h2>{d[domain]}</h2>
         {list && list !== "error" && list.kind === "forms" && list.value.can_create &&
-          <Button disabled={busy} onClick={() => {
+          <Button className="banner-action" disabled={busy} onClick={() => {
             closeEditor(); setNotice(null); setEditor({ kind: "form", values: { header: {}, lines: [] }, baseline: null });
           }}>{d.newForm}</Button>}
       </div>
-      <div style={actionsStyle}>
-        <Button variant={tab === "forms" ? "primary" : "secondary"} aria-pressed={tab === "forms"}
-          disabled={busy} onClick={() => selectTab("forms")}>{d.forms}</Button>
-        <Button variant={tab === "documents" ? "primary" : "secondary"} aria-pressed={tab === "documents"}
-          disabled={busy} onClick={() => selectTab("documents")}>{d.documents}</Button>
-        {domain === "sales" && <Button variant={tab === "submitted" ? "primary" : "secondary"} aria-pressed={tab === "submitted"}
-          disabled={busy} onClick={() => selectTab("submitted")}>{d.submitted}</Button>}
-        <Button variant="secondary" disabled={busy} onClick={refreshList}>{t.refresh}</Button>
+    </section>
+    <Card className="draft-register">
+      <div className="draft-stages" role="group" aria-label={t.status}>
+        {stages.map(stage => <Button key={stage.id} variant="secondary" aria-pressed={tab === stage.id}
+          disabled={busy} onClick={() => selectTab(stage.id)}>{stage.label}</Button>)}
       </div>
-      {tab !== "forms" && <form style={actionsStyle} onSubmit={event => {
-        event.preventDefault(); setQuery(search.trim()); setPage(1); refreshList();
-      }}>
-        <label>{d.searchNumber}<input style={fieldStyle} value={search} maxLength={200} dir="auto"
-          onChange={event => setSearch(event.target.value)} /></label>
-        <Button type="submit" disabled={busy}>{t.search}</Button>
-      </form>}
-      {noticeText && <p role={success ? "status" : "alert"} style={noticeStyle(success ? "success" : "danger")}>{noticeText}</p>}
-      {list === null ? <p role="status">{t.loading}</p> : list === "error" ? <p role="alert">{t.unavailable}</p> :
+      <div className="register-controls">
+        {tab !== "forms" && <form className="register-search" onSubmit={event => {
+          event.preventDefault(); setQuery(search.trim()); setPage(1); refreshList();
+        }}>
+          <label>{d.searchNumber}<input style={fieldStyle} value={search} maxLength={200} dir="auto"
+            onChange={event => setSearch(event.target.value)} /></label>
+          <Button type="submit" disabled={busy}>{t.search}</Button>
+        </form>}
+        <div className="register-meta">
+          {count !== null && <span>{t.totalRecords} <bdi>{count}</bdi></span>}
+          <Button variant="secondary" disabled={busy} onClick={refreshList}>{t.refresh}</Button>
+        </div>
+      </div>
+      {noticeText && <p className="register-notice" role={success ? "status" : "alert"} style={noticeStyle(success ? "success" : "danger")}>{noticeText}</p>}
+      {list === null ? <p className="register-empty" role="status">{t.loading}</p> :
+        list === "error" ? <p className="register-empty" role="alert">{t.unavailable}</p> :
         <>
-          {list.value.results.length === 0 ? <p>{t.empty}</p> : <div style={tableScrollStyle}><table style={tableStyle}>
-            <thead><tr>{(list.kind === "forms" ? [d.form, d.updated, t.status, t.details] :
-              [t.number, language === "fa" ? d.jalaliDate : t.dateGregorian, t.currency, t.details])
-              .map(label => <th key={label} style={cellStyle} scope="col">{label}</th>)}</tr></thead>
-            <tbody>{list.kind === "forms" ? list.value.results.map(row => <tr key={row.id}>
-              <td style={cellStyle}><bdi>#{row.id}</bdi></td>
-              <td style={cellStyle}><bdi>{displayDraftDate(row.updated_at, language)}</bdi></td>
-              <td style={cellStyle}>{row.completed_at ? d.converted : d.pending}</td>
-              <td style={cellStyle}><Button variant="secondary" style={noWrapStyle} disabled={busy} onClick={() => void open("form", row.id)}
-                aria-label={d.openForm + " " + row.id}>{d.openForm}</Button></td>
-            </tr>) : list.value.results.map(row => <tr key={row.id}>
-              <td style={cellStyle}><bdi style={noWrapStyle}>{row.document_number}</bdi></td>
-              <td style={cellStyle}><bdi>{displayDraftDate(row.document_date, language)}</bdi></td>
-              <td style={cellStyle}><bdi>{row.currency_code}</bdi></td>
-              <td style={cellStyle}><Button variant="secondary" style={noWrapStyle} disabled={busy} onClick={() => void open("document", row.id)}
-                aria-label={d.openDocument + " " + row.document_number}>{d.openDocument}</Button></td>
+          {list.value.results.length === 0 ? <p className="register-empty">{t.empty}</p> : <div style={tableScrollStyle}>
+            <table role="table" aria-label={stages.find(stage => stage.id === tab)?.label} style={tableStyle}>
+            <thead role="rowgroup"><tr role="row">{(list.kind === "forms" ? [d.form, d.updated, t.status, t.details] :
+              [t.number, dateLabel, t.currency,
+                ...(list.kind === "submitted" ? [d.submittedOn] : []), t.details])
+              .map(label => <th key={label} role="columnheader" style={cellStyle} scope="col">{label}</th>)}</tr></thead>
+            <tbody role="rowgroup">{list.kind === "forms" ? list.value.results.map(row => <tr key={row.id} role="row">
+              <RegisterCell label={d.form} kind="identity"><bdi className="register-id">#{row.id}</bdi></RegisterCell>
+              <RegisterCell label={d.updated}><bdi>{displayDraftDate(row.updated_at, language)}</bdi></RegisterCell>
+              <RegisterCell label={t.status}><span className="document-state" data-tone={row.completed_at ? "done" : "draft"}>
+                {row.completed_at ? d.converted : d.pending}</span></RegisterCell>
+              <RegisterCell label={t.details} kind="action"><Button variant="secondary" style={noWrapStyle} disabled={busy}
+                onClick={() => void open("form", row.id)} aria-label={d.openForm + " " + row.id}>{d.openForm}</Button></RegisterCell>
+            </tr>) : list.value.results.map(row => <tr key={row.id} role="row">
+              <RegisterCell label={t.number} kind="identity"><bdi className="register-id" style={noWrapStyle}>{row.document_number}</bdi></RegisterCell>
+              <RegisterCell label={dateLabel}><bdi>{displayDraftDate(row.document_date, language)}</bdi></RegisterCell>
+              <RegisterCell label={t.currency}><bdi>{row.currency_code}</bdi></RegisterCell>
+              {list.kind === "submitted" && <RegisterCell label={d.submittedOn}>
+                <bdi>{displayDraftDate(row.submitted_at ?? "", language)}</bdi></RegisterCell>}
+              <RegisterCell label={t.details} kind="action"><Button variant="secondary" style={noWrapStyle} disabled={busy}
+                onClick={() => void open("document", row.id)} aria-label={d.openDocument + " " + row.document_number}>{d.openDocument}</Button></RegisterCell>
             </tr>)}</tbody>
           </table></div>}
-          {list.value.count > size && <div style={actionsStyle}>
+          {list.value.count > size && <div className="register-pagination" style={actionsStyle}>
             <Button variant="secondary" disabled={busy || page <= 1} onClick={() => { setPage(page - 1); setList(null); }}>{t.previous}</Button>
             <bdi>{page}</bdi>
             <Button variant="secondary" disabled={busy || page >= 100000 || page * size >= list.value.count}
@@ -289,8 +311,8 @@ function DraftWorkspace({ domain, language, onDenied }: { domain: DraftDomain; l
         </>}
     </Card>
     {editor === "loading" && <Card><p role="status">{t.loading}</p></Card>}
-    {panel && <Card>
-      <div style={toolbarStyle}>
+    {panel && <Card className="draft-editor">
+      <div className="editor-heading" style={toolbarStyle}>
         <h3 ref={heading} tabIndex={-1}>{document ? <bdi>{document.document_number}</bdi> : saved ? d.form + " #" + saved.id : d.newForm}</h3>
         <div style={actionsStyle}>
           {(document || saved) && <Button variant="secondary" disabled={busy} onClick={() => {
@@ -300,8 +322,11 @@ function DraftWorkspace({ domain, language, onDenied }: { domain: DraftDomain; l
           <Button variant="secondary" disabled={busy} onClick={closeEditor}>{t.cancel}</Button>
         </div>
       </div>
-      {document && <p>{document.status === "SUBMITTED" ? d.submitted : t.draft} ·
-        <bdi>{displayDraftDate(document.document_date, language)}</bdi> · <bdi>{document.currency_code}</bdi></p>}
+      {document && <p className="editor-document-meta">
+        <span className="document-state" data-tone={document.status === "SUBMITTED" ? "done" : "draft"}>
+          {document.status === "SUBMITTED" ? d.submitted : t.draft}</span>
+        <bdi>{displayDraftDate(document.document_date, language)}</bdi><bdi>{document.currency_code}</bdi>
+      </p>}
       {panel.values && <DraftEditor domain={domain} language={language} values={panel.values} onChange={updateEditor}
         onSave={save} saveLabel={panel.kind === "form" ? d.saveForm : d.saveDocument} canSave={canSave} busy={busy}
         references={saved?.references ?? document?.references}
@@ -313,6 +338,7 @@ function DraftWorkspace({ domain, language, onDenied }: { domain: DraftDomain; l
         </>} />}
       {panel.kind === "form" && canSave && (!saved || (saved.can_complete && (dirty || !ready))) &&
         <p style={helpStyle}>{d.saveBeforeComplete}</p>}
+      {document?.review_version && dirty && <p style={helpStyle}>{d.saveBeforeReview}</p>}
     </Card>}
   </div>;
 }

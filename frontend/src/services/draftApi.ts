@@ -11,6 +11,7 @@ export type SavedForm = FormSummary & {
 };
 export type DocumentSummary = {
   id: number; document_number: string; document_date: string; currency_code: string; status: "DRAFT" | "SUBMITTED";
+  submitted_at?: string;
 };
 export type DraftDocument = DocumentSummary & {
   edit_fields?: Record<string, unknown>; review_fields?: Record<string, unknown>; review_version?: string;
@@ -51,9 +52,11 @@ function checkedDocument(data: unknown, expectedStatus?: DocumentSummary["status
   const row = responseRecord(data);
   if (!positiveId(row.id) || (row.status !== "DRAFT" && row.status !== "SUBMITTED") ||
       (expectedStatus && row.status !== expectedStatus) || typeof row.document_number !== "string" ||
-      typeof row.document_date !== "string" || typeof row.currency_code !== "string") invalidResponse();
+      typeof row.document_date !== "string" || typeof row.currency_code !== "string" ||
+      (expectedStatus === "SUBMITTED" && typeof row.submitted_at !== "string")) invalidResponse();
   return { id: row.id, status: row.status, document_number: row.document_number,
-    document_date: row.document_date, currency_code: row.currency_code };
+    document_date: row.document_date, currency_code: row.currency_code,
+    submitted_at: typeof row.submitted_at === "string" ? row.submitted_at : undefined };
 }
 
 function checkedReferences(data: unknown): Record<string, ReferenceOption> {

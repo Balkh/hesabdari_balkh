@@ -83,7 +83,7 @@ export function DraftEditor({ domain, language, values, onChange, onSave, saveLa
   }
 
   return <>
-    <form style={stackStyle} onSubmit={event => { event.preventDefault(); if (!disabled) onSave(); }}>
+    <form className="edit-form" style={stackStyle} onSubmit={event => { event.preventDefault(); if (!disabled) onSave(); }}>
       <fieldset style={fieldsetStyle} disabled={disabled}>
         {headerReference(purchase ? "supplier" : "customer", purchase ? t.supplier : t.customer)}
         {dateInput(purchase ? "purchase_date" : "sale_date", t.dateGregorian)}
@@ -128,7 +128,7 @@ export function DraftEditor({ domain, language, values, onChange, onSave, saveLa
           </tr>)}</tbody>
         </table>
       </div>}
-      <div style={actionsStyle}>
+      <div className="edit-actions" style={actionsStyle}>
         {canSave && <>
           <Button type="button" variant="secondary" disabled={busy || values.lines.length >= MAX_DRAFT_LINES} onClick={addLine}>{d.addLine}</Button>
           <Button type="submit" disabled={busy}>{saveLabel}</Button>
