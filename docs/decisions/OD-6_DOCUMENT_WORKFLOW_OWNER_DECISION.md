@@ -34,6 +34,10 @@ Required fields and document-specific validations must be checked before submiss
 
 The GM assigns reviewers/approvers according to document type and the approved workflow configuration. Assignment and reassignment must be recorded.
 
+### Ordinary sale approval (owner decision, 2026-12-04)
+
+The active General Manager with a verified MFA session holds commercial approval authority for ordinary sales. Review remains a separate permission. The GM approves an exact submitted version by selecting its attached sales invoice and confirming the match. The GM may revoke that approval before posting by recording a reason, which returns the sale for correction.
+
 ## 5. Self-approval and GM authority
 
 A creator may approve their own document only when the creator has the explicit permission for that document/action. The GM may create and approve the GM's own operations; no second approver is required for the GM. These rules do not override any hard accounting, evidence, or posted-history invariant.

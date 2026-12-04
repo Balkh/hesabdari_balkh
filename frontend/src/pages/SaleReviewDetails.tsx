@@ -7,11 +7,14 @@ import type { DraftDocument, SaleEvidenceKind, SaleSubmission } from "../service
 import { fieldStyle, stackStyle } from "../theme/sharedStyles";
 import { displayDraftDate, type DraftValues } from "./draftForm";
 import { SaleEvidencePanel } from "./SaleEvidencePanel";
+import { CommercialApprovalPanel } from "./CommercialApprovalPanel";
 
-export function SaleReviewDetails({ document, submission, values, language, onSource, onAssign, onReturn, onAttach, busy }: {
+export function SaleReviewDetails({ document, submission, values, language, onSource, onAssign, onReturn, onAttach,
+  onApprove, onRevoke, busy }: {
   document: DraftDocument; submission: SaleSubmission; values: DraftValues; language: Language; onSource: () => void;
   onAssign?: (reviewer: string, reason: string) => void; onReturn?: (reason: string) => void;
-  onAttach?: (kind: SaleEvidenceKind, file: File) => void; busy: boolean;
+  onAttach?: (kind: SaleEvidenceKind, file: File) => void;
+  onApprove?: (invoiceId: number) => void; onRevoke?: (reason: string) => void; busy: boolean;
 }) {
   const t = translations[language], d = draftLabels[language];
   const lineHeading = useId();
@@ -37,7 +40,8 @@ export function SaleReviewDetails({ document, submission, values, language, onSo
       <div><dt>{d.totalDiscount}</dt><dd><bdi>{submission.total_discount}</bdi></dd></div>
       <div className="review-total"><dt>{d.total}</dt><dd><bdi dir="ltr">{submission.total} <small>{document.currency_code}</small></bdi></dd></div>
     </dl>
-    <SaleEvidencePanel key={submission.evidence.files[0]?.id} saleId={document.id} evidence={submission.evidence} language={language}
+    <SaleEvidencePanel key={`evidence:${submission.evidence.files[0]?.id ?? "empty"}`}
+      saleId={document.id} evidence={submission.evidence} language={language}
       assignedOnly={!!submission.assignment} onAttach={onAttach} busy={busy} />
     <div className="review-layout">
       <div className="review-commercial">
@@ -106,5 +110,8 @@ export function SaleReviewDetails({ document, submission, values, language, onSo
         </details>}
       </section>
     </div>
+    <CommercialApprovalPanel key={submission.approval ? `approved:${submission.approval.id}` :
+      `choose-invoice:${submission.evidence.files[0]?.id ?? "empty"}`}
+      saleId={document.id} submission={submission} language={language} busy={busy} onApprove={onApprove} onRevoke={onRevoke} />
   </div>;
 }

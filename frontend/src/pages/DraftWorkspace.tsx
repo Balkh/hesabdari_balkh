@@ -2,9 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { ApiRequestError, invalidResponse } from "../services/api";
 import {
-  assignSaleReview, attachSaleEvidence, completeDraftForm, editDraftDocument, getAssignedSale, getAssignedSales,
+  approveCommercialSale, assignSaleReview, attachSaleEvidence, completeDraftForm, editDraftDocument, getApprovedSales,
+  getAssignedSale, getAssignedSales,
   getDraftDocument, getDraftDocuments, getDraftForm, getDraftForms, getSubmittedSales, returnSaleReview,
-  saleEvidenceLimits, saveDraftForm, submitSaleDraft,
+  revokeCommercialSaleApproval, saleEvidenceLimits, saveDraftForm, submitSaleDraft,
 } from "../services/draftApi";
 import type { DocumentFilters, DraftDomain, DraftDocument, SaleEvidenceKind, SavedForm } from "../services/draftApi";
 import { translations, type Language } from "../i18n/translations";
@@ -23,7 +24,7 @@ const denied = (error: unknown) => error instanceof ApiRequestError && [401, 403
 type Payload = ReturnType<typeof draftPayload>;
 type Loaded =
   | { kind: "forms"; value: Awaited<ReturnType<typeof getDraftForms>> }
-  | { kind: "documents" | "submitted"; value: Awaited<ReturnType<typeof getDraftDocuments>> };
+  | { kind: "documents" | "submitted" | "approved"; value: Awaited<ReturnType<typeof getDraftDocuments>> };
 type OriginOf = { saleId: number; revision: number };
 type Editor =
   | { kind: "form"; saved?: Pick<SavedForm, "id" | "revision" | "can_edit" | "can_complete" | "references">;
@@ -31,7 +32,8 @@ type Editor =
   | { kind: "document"; document: DraftDocument; values: DraftValues | null; baseline: Payload };
 type Notice = "saved" | "completed" | "edited" | "submittedSuccess" | "invalid" | "conflict" | "denied" | "unavailable" |
   "uncertain" | "noChange" | "assignmentSaved" | "assignmentInvalid" | "invalidFilters" | "counterpartyDenied" |
-  "returnSaved" | "returnInvalid" | "resubmittedSuccess" | "reviewConflict" | "evidenceSaved" | "evidenceInvalid";
+  "returnSaved" | "returnInvalid" | "resubmittedSuccess" | "reviewConflict" | "evidenceSaved" | "evidenceInvalid" |
+  "approvalSaved" | "approvalInvalid" | "approvalRevoked" | "revokeInvalid";
 
 function RegisterCell({ label, kind, children }: { label: string; kind?: "identity" | "action"; children: ReactNode }) {
   return <td role="cell" className="register-cell" data-kind={kind} style={cellStyle}>
@@ -41,10 +43,10 @@ function RegisterCell({ label, kind, children }: { label: string; kind?: "identi
 
 function DocumentState({ status, language }: { status: DraftDocument["status"]; language: Language }) {
   const d = draftLabels[language];
-  const tone = status === "SUBMITTED" ? "done" : status === "RETURNED" ? "returned" : "draft";
-  return <span className="document-state" data-tone={tone}>
-    {status === "SUBMITTED" ? d.submitted : status === "RETURNED" ? d.returned : translations[language].draft}
-  </span>;
+  const labels = { DRAFT: translations[language].draft, RETURNED: d.returned, SUBMITTED: d.submitted,
+    APPROVED: d.commerciallyApproved };
+  const tone = status === "DRAFT" ? "draft" : status === "RETURNED" ? "returned" : "done";
+  return <span className="document-state" data-tone={tone}>{labels[status]}</span>;
 }
 
 export function DraftRoute({ domain, language, access, assignedOnly = false }: {
@@ -89,7 +91,8 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
     } else {
       const filters = { page, page_size: size, ...query };
       const request = assignedOnly ? getAssignedSales(filters, signal) : tab === "submitted"
-        ? getSubmittedSales(filters, signal) : getDraftDocuments(domain, filters, signal);
+        ? getSubmittedSales(filters, signal) : tab === "approved"
+          ? getApprovedSales(filters, signal) : getDraftDocuments(domain, filters, signal);
       request.then(value => {
         if (!signal.aborted) {
           setCanSearchParty(value.canSearchCounterparty);
@@ -191,6 +194,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
       else if (error instanceof ApiRequestError && error.status === 409) {
         setNotice(error.code === "sale_review_conflict" ? "reviewConflict" : "conflict");
       }
+      else if (error instanceof ApiRequestError && error.code === "sale_evidence_unavailable") setNotice("approvalInvalid");
       else setNotice("uncertain");
     } finally {
       mutationRequest.current = null;
@@ -322,12 +326,47 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
     }, "evidenceInvalid");
   }
 
+  async function openAfterCommercialDecision(id: number, next: "approved" | "documents",
+    notice: "approvalSaved" | "approvalRevoked", signal: AbortSignal) {
+    if (signal.aborted) return;
+    closeEditor();
+    if (tab === next) refreshList();
+    else selectTab(next);
+    setNotice(notice);
+    try {
+      const latest = await getDraftDocument("sales", id, signal);
+      if (!signal.aborted) setEditor(documentPanel(latest));
+    } catch { /* The refreshed register is still available after the decision. */ }
+  }
+
+  function approveVersion(invoiceId: number) {
+    if (panel?.kind !== "document" || assignedOnly) return;
+    const { id, submission } = panel.document;
+    if (!submission?.can_approve) return;
+    void mutate(JSON.stringify(["commercial-approve", id, submission.version, invoiceId]), async (key, signal) => {
+      await approveCommercialSale(id, submission.version, invoiceId, key, signal);
+      await openAfterCommercialDecision(id, "approved", "approvalSaved", signal);
+    }, "approvalInvalid");
+  }
+
+  function revokeApproval(reason: string) {
+    if (panel?.kind !== "document" || assignedOnly) return;
+    const { id, submission } = panel.document;
+    if (!submission?.approval || !submission.can_revoke_approval) return;
+    const payload = { version: submission.version, approval_id: submission.approval.id, reason };
+    void mutate(JSON.stringify(["commercial-revoke", id, payload]), async (key, signal) => {
+      await revokeCommercialSaleApproval(id, payload, key, signal);
+      await openAfterCommercialDecision(id, "documents", "approvalRevoked", signal);
+    }, "revokeInvalid");
+  }
+
   const canSave = panel?.kind === "form" ? !panel.originOf && (panel.saved?.can_edit ?? true) : !!panel?.document.edit_fields && !!panel.values;
   const noticeText = notice === "denied" ? t.denied : notice === "unavailable" ? t.unavailable :
     notice === "uncertain" ? t.partyUncertain : notice === "noChange" ? t.partyNoChange : notice && d[notice];
   const success = notice === "saved" || notice === "completed" || notice === "edited" ||
     notice === "submittedSuccess" || notice === "resubmittedSuccess" || notice === "noChange" ||
-    notice === "assignmentSaved" || notice === "returnSaved" || notice === "evidenceSaved";
+    notice === "assignmentSaved" || notice === "returnSaved" || notice === "evidenceSaved" ||
+    notice === "approvalSaved" || notice === "approvalRevoked";
   const document = panel?.kind === "document" ? panel.document : undefined;
   const saved = panel?.kind === "form" ? panel.saved : undefined;
   const originOf = panel?.kind === "form" ? panel.originOf : undefined;
@@ -335,7 +374,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
   const returned = document?.returned_review;
   const stages = [
     { id: "forms", label: d.forms }, { id: "documents", label: d.documents },
-    ...(domain === "sales" ? [{ id: "submitted", label: d.submitted } as const] : []),
+    ...(domain === "sales" ? [{ id: "submitted", label: d.submitted }, { id: "approved", label: d.approvedSales }] as const : []),
   ] as const;
   const count = list && list !== "error" ? new Intl.NumberFormat(language === "fa" ? "fa-AF" : "en").format(list.value.count) : null;
   const dateLabel = language === "fa" ? d.jalaliDate : t.dateGregorian;
@@ -388,7 +427,8 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
             <table role="table" aria-label={stages.find(stage => stage.id === tab)?.label} style={tableStyle}>
             <thead role="rowgroup"><tr role="row">{(list.kind === "forms" ? [d.form, d.updated, t.status, t.details] :
               [t.number, dateLabel, t.currency,
-                ...(list.kind === "submitted" ? [d.submittedOn, d.evidence] : domain === "sales" ? [t.status] : []), t.details])
+                ...(list.kind === "submitted" ? [d.submittedOn, d.evidence] : list.kind === "approved" ? [d.approvedOn] :
+                  domain === "sales" ? [t.status] : []), t.details])
               .map(label => <th key={label} role="columnheader" style={cellStyle} scope="col">{label}</th>)}</tr></thead>
             <tbody role="rowgroup">{list.kind === "forms" ? list.value.results.map(row => <tr key={row.id} role="row">
               <RegisterCell label={d.form} kind="identity"><bdi className="register-id">#{row.id}</bdi></RegisterCell>
@@ -405,6 +445,8 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
                 <bdi>{displayDraftDate(row.submitted_at ?? "", language)}</bdi></RegisterCell>}
               {list.kind === "submitted" && row.evidence_state && <RegisterCell label={d.evidence}>
                 <EvidenceStatus state={row.evidence_state} language={language} /></RegisterCell>}
+              {list.kind === "approved" && <RegisterCell label={d.approvedOn}>
+                <bdi>{displayDraftDate(row.approved_at ?? "", language)}</bdi></RegisterCell>}
               {list.kind === "documents" && domain === "sales" && <RegisterCell label={t.status}>
                 <DocumentState status={row.status} language={language} /></RegisterCell>}
               <RegisterCell label={t.details} kind="action"><Button variant="secondary" style={noWrapStyle} disabled={busy}
@@ -431,16 +473,17 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
           }}>{d.reload}</Button>}
           {originOf ? <Button variant="secondary" disabled={busy} onClick={() => void open("document", originOf.saleId)}>{d.backToSale}</Button> :
             <Button variant="secondary" disabled={busy} onClick={closeEditor}>
-              {document?.status === "SUBMITTED" ? d.closeDetails : t.cancel}</Button>}
+              {submission ? d.closeDetails : t.cancel}</Button>}
         </div>
       </div>
       {document && <p className="editor-document-meta">
         <DocumentState status={document.status} language={language} />
         <bdi>{displayDraftDate(document.document_date, language)}</bdi><bdi>{document.currency_code}</bdi>
       </p>}
-      {returned && <aside className="review-return-note" aria-label={d.lastReturn}>
+      {returned && <aside className="review-return-note"
+        aria-label={returned.approval_revoked ? d.lastApprovalRevocation : d.lastReturn}>
         <div className="review-return-note-heading">
-          <h4>{d.lastReturn}</h4>
+          <h4>{returned.approval_revoked ? d.lastApprovalRevocation : d.lastReturn}</h4>
           <p><bdi>{returned.reviewer}</bdi> · <time dateTime={returned.returned_at}>
             <bdi>{displayDraftDate(returned.returned_at, language)}</bdi>
           </time></p>
@@ -453,6 +496,8 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
         <SaleReviewDetails key={submission.version} document={document} submission={submission} values={panel.values} language={language}
           onAssign={assignedOnly ? undefined : assignReviewer} onReturn={assignedOnly ? returnForCorrection : undefined}
           onAttach={submission.can_attach_evidence ? attachEvidence : undefined}
+          onApprove={submission.can_approve ? approveVersion : undefined}
+          onRevoke={submission.can_revoke_approval ? revokeApproval : undefined}
           busy={busy} onSource={() => {
           const form = submission.source_form;
           if (form) void open("form", form.id, { saleId: document.id, revision: form.revision });

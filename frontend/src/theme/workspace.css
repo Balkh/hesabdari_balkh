@@ -453,6 +453,34 @@ body { margin: 0; background: var(--canvas); }
 }
 .sale-evidence-file-control bdi { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
 .sale-evidence-hint { flex: 1 1 100%; }
+.commercial-approval {
+  display: grid;
+  gap: .7rem;
+  padding: .9rem 1rem;
+  background: var(--surface-quiet);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+.commercial-approval[data-approved="true"] { border-inline-start: .25rem solid var(--success); }
+.commercial-approval p { color: var(--muted); margin: 0; }
+.commercial-approval-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+  gap: .6rem 1rem;
+}
+.commercial-approval a { color: var(--primary-strong); text-underline-offset: .18em; justify-self: start; }
+.commercial-approval-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: .65rem; max-inline-size: 34rem; }
+.commercial-approval-form label:has(select), .commercial-approval-form label:has(textarea) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .3rem;
+}
+.commercial-approval-check { display: flex; align-items: flex-start; gap: .55rem; }
+.commercial-approval-check input { accent-color: var(--primary); margin-block-start: .35rem; }
+.commercial-approval-form .button { justify-self: start; white-space: normal; }
+.commercial-revocation { border-block-start: 1px solid var(--border); padding-block-start: .65rem; }
+.commercial-revocation summary { cursor: pointer; color: var(--warning); font-weight: 700; }
+.commercial-revocation form { margin-block-start: .7rem; }
 
 @media (max-width: 65rem) {
   .review-layout { grid-template-columns: minmax(0, 1fr); }

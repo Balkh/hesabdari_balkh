@@ -23,7 +23,10 @@ from products.services import create_product
 from purchases.models import Purchase, PurchaseStatus
 from purchases.services import create_purchase
 from sales.evidence import MAX_EVIDENCE_BYTES
-from sales.models import PaymentMode, Sale, SaleEvidence, SaleLine, SaleReviewAssignment, SaleReviewReturn, SaleStatus, SalesChannel
+from sales.models import (
+    PaymentMode, Sale, SaleApprovalRevocation, SaleCommercialApproval, SaleEvidence, SaleLine,
+    SaleReviewAssignment, SaleReviewReturn, SaleStatus, SalesChannel,
+)
 from sales.services import SalesValidationError, create_sale, finalize_sale
 from security.audit_chain import verify_audit_chain
 from security.models import AuditChainHead, AuditEvent, GMRoleSlot, Permission, Role, RolePermission, UserPermissionOverride, UserRoleAssignment
@@ -510,6 +513,123 @@ class DraftDocumentApiTests(TestCase):
         self.assertEqual(SaleEvidence.objects.get(pk=invoice_id).uploaded_by, writer_user)
         with self.assertRaises(SalesValidationError):
             finalize_sale(sale=self.sale, user=writer_user)
+        self.assertFalse(JournalEntry.objects.exists() or StockMovement.objects.exists() or PartyLedgerAttribution.objects.exists())
+        self.assertTrue(verify_audit_chain()["valid"])
+
+    def test_only_verified_gm_can_approve_an_exact_invoice_and_revoke_for_correction(self):
+        writer, _ = self.session("approval-writer", "ACCOUNTANT")
+        reviewer, reviewer_user, _ = self.reviewer_session("approval-reviewer")
+        gm, gm_user, gm_session = self.gm_session("approval-gm")
+        self.sale.created_by = gm_user
+        self.sale.save(update_fields=["created_by"])
+        permission = Permission.objects.get(key="sales.document.approve")
+        self.assertEqual(list(RolePermission.objects.filter(permission=permission).values_list("role__code", flat=True)), ["GM"])
+        UserPermissionOverride.objects.create(user=reviewer_user, permission=permission, effect="ALLOW")
+        draft_url = f"/api/v1/sales/drafts/{self.sale.pk}/"
+        approve_url = f"/api/v1/sales/submitted/{self.sale.pk}/approve/"
+        assignment_url = f"/api/v1/sales/submitted/{self.sale.pk}/assign-review/"
+        approved_url = "/api/v1/sales/approved/"
+        revoke_url = f"{approved_url}{self.sale.pk}/revoke/"
+        review_url = f"/api/v1/sales/reviews/{self.sale.pk}/"
+        initial_version = writer.get(draft_url).data["review_version"]
+        png = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+lIukAAAAASUVORK5CYII=")
+
+        def change(client, url, data, key):
+            return client.post(url, data, format="json", HTTP_IDEMPOTENCY_KEY=key)
+
+        def attach(kind, version):
+            response = writer.post(draft_url + "evidence/", {
+                "version": version, "kind": kind, "file": SimpleUploadedFile("invoice.png", png, content_type="image/png"),
+            }, format="multipart")
+            self.assertEqual(response.status_code, 200, response.data)
+            return response.data["id"]
+
+        response = change(writer, draft_url + "submit/", {"version": initial_version}, "approval-submit")
+        self.assertEqual(response.status_code, 200, response.data)
+        payload = {"version": initial_version, "invoice_id": 1, "invoice_check": "MATCHED"}
+        self.assertEqual(change(gm, approve_url, payload, "approval-without-mfa").status_code, 403)
+        gm_session.mfa_verified_at = timezone.now()
+        gm_session.save(update_fields=["mfa_verified_at"])
+        assignment = change(gm, assignment_url, {
+            "version": initial_version, "reviewer_username": reviewer_user.username,
+            "reason": "Review the invoice", "previous_assignment_id": None,
+        }, "approval-assignment")
+        self.assertEqual(assignment.status_code, 200, assignment.data)
+        self.assertEqual(change(writer, approve_url, payload, "writer-approval").status_code, 403)
+        self.assertEqual(change(reviewer, approve_url, payload, "reviewer-approval").status_code, 403)
+        self.assertNotIn("can_approve", reviewer.get(review_url).data["submission"])
+        self.assertNotIn("can_approve", writer.get(draft_url).data["submission"])
+        self.assertTrue(gm.get(draft_url).data["submission"]["can_approve"])
+        self.assertEqual(change(gm, approve_url, payload, "missing-invoice").status_code, 400)
+        supporting_id = attach("SUPPORTING", initial_version)
+        self.assertEqual(change(gm, approve_url, {**payload, "invoice_id": supporting_id}, "supporting").status_code, 400)
+        invoice_id = attach("INVOICE", initial_version)
+        payload["invoice_id"] = invoice_id
+        self.assertEqual(change(gm, approve_url, {**payload, "invoice_check": "unchecked"}, "unchecked").status_code, 400)
+        self.assertEqual(change(gm, approve_url, {**payload, "version": "0" * 64}, "old-approval").status_code, 409)
+        SaleEvidence._base_manager.filter(pk=invoice_id).update(content=b"corrupted fixture")
+        self.assertEqual(change(gm, approve_url, payload, "corrupted-invoice").status_code, 503)
+        SaleEvidence._base_manager.filter(pk=invoice_id).update(content=png)
+        with patch.object(AuditChainHead, "save", side_effect=RuntimeError("fixture audit rollback")):
+            self.assertEqual(change(gm, approve_url, payload, "approve-once").status_code, 500)
+        self.sale.refresh_from_db()
+        self.assertEqual(self.sale.status, SaleStatus.SUBMITTED)
+        self.assertFalse(SaleCommercialApproval.objects.exists())
+
+        for _ in range(2):
+            response = change(gm, approve_url, payload, "approve-once")
+            self.assertEqual((response.status_code, response.data), (200, {"id": self.sale.pk}))
+        self.assertEqual(change(gm, approve_url, payload, "approve-again").status_code, 409)
+        approval = SaleCommercialApproval.objects.get()
+        self.assertEqual((approval.invoice_id, approval.version, approval.approved_by), (invoice_id, initial_version, gm_user))
+        self.assertEqual(approval.submitted_snapshot["total"], "24.69")
+        self.assertEqual(AuditEvent.objects.get(entity="SaleCommercialApproval", action="APPROVE").new_state["invoice_check"], "MATCHED")
+        self.assertEqual(writer.get("/api/v1/sales/submitted/").data["count"], 0)
+        approved, = writer.get(approved_url, {"q": self.sale.document_number}).data["results"]
+        self.assertEqual((approved["status"], approved["approved_at"]), (SaleStatus.APPROVED, approval.approved_at))
+        detail = writer.get(draft_url).data
+        self.assertEqual(detail["submission"]["approval"]["invoice_id"], invoice_id)
+        self.assertNotIn("edit_fields", detail)
+        self.assertNotIn("can_revoke_approval", detail["submission"])
+        self.assertTrue(gm.get(draft_url).data["submission"]["can_revoke_approval"])
+        self.assertEqual(writer.get(f"{draft_url}evidence/{invoice_id}/").content, png)
+        self.assertEqual(reviewer.get(review_url).status_code, 403)
+        self.assertEqual(writer.patch(draft_url, {"channel": "RETAIL"}, format="json",
+                                      HTTP_IDEMPOTENCY_KEY="approved-edit").status_code, 403)
+        with self.assertRaises(PostedImmutabilityError):
+            self.sale.lines.update(unit_price=Decimal("1.00"))
+        with self.assertRaises(PostedImmutabilityError):
+            approval.delete()
+        with self.assertRaises(SalesValidationError):
+            finalize_sale(sale=self.sale, user=gm_user)
+
+        revocation = {"version": initial_version, "approval_id": approval.pk, "reason": "Correct the invoice quantity"}
+        self.assertEqual(change(reviewer, revoke_url, revocation, "reviewer-revoke").status_code, 403)
+        self.assertEqual(change(gm, revoke_url, {**revocation, "reason": "  "}, "blank-revoke").status_code, 400)
+        self.assertEqual(change(gm, revoke_url, {**revocation, "approval_id": approval.pk + 1}, "stale-revoke").status_code, 409)
+        with patch.object(AuditChainHead, "save", side_effect=RuntimeError("fixture audit rollback")):
+            self.assertEqual(change(gm, revoke_url, revocation, "revoke-once").status_code, 500)
+        self.assertFalse(SaleApprovalRevocation.objects.exists())
+        self.assertEqual(writer.get(approved_url).data["count"], 1)
+        for _ in range(2):
+            self.assertEqual(change(gm, revoke_url, revocation, "revoke-once").status_code, 200)
+        self.assertEqual(change(gm, revoke_url, revocation, "revoke-again").status_code, 409)
+        self.assertEqual(SaleApprovalRevocation.objects.get().reason, revocation["reason"])
+        self.assertEqual(writer.get(approved_url).data["count"], 0)
+        correction = writer.get(draft_url).data
+        self.assertEqual(correction["status"], SaleStatus.RETURNED)
+        self.assertTrue(correction["returned_review"]["approval_revoked"])
+        self.assertEqual(correction["returned_review"]["reason"], revocation["reason"])
+        self.assertIn("edit_fields", correction)
+        corrected_version = correction["review_version"]
+        self.assertNotEqual(corrected_version, initial_version)
+        self.assertEqual(change(writer, draft_url + "submit/", {"version": corrected_version}, "approval-resubmit").status_code, 200)
+        self.assertEqual(change(gm, approve_url, {**payload, "version": corrected_version}, "old-invoice").status_code, 400)
+        corrected_invoice = attach("INVOICE", corrected_version)
+        response = change(gm, approve_url, {**payload, "version": corrected_version, "invoice_id": corrected_invoice}, "approve-corrected")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(SaleCommercialApproval.objects.count(), 2)
+        self.assertEqual(SaleApprovalRevocation.objects.count(), 1)
         self.assertFalse(JournalEntry.objects.exists() or StockMovement.objects.exists() or PartyLedgerAttribution.objects.exists())
         self.assertTrue(verify_audit_chain()["valid"])
 

@@ -384,7 +384,9 @@ def return_sale_for_correction(sale, *, version, assignment_id, reason, user):
         assignment=assignment, submitted_by_id=current.submitted_by_id, submitted_at=current.submitted_at,
         reason=reason, submitted_snapshot=json.loads(canonical_json_bytes(_sale_audit_snapshot(current))),
     )
-    if not Sale.objects.all()._return_submitted_version(pk=current.pk, version=version):
+    if not Sale.objects.all()._transition_review_version(
+        pk=current.pk, version=version, expected_status=SaleStatus.SUBMITTED, new_status=SaleStatus.RETURNED,
+    ):
         raise SaleReviewConflict("The review changed. Reload the assigned sale before returning it.")
     before = {"status": current.status, "assignment_id": assignment.pk, "submitted_version": version}
     record_audit_event(

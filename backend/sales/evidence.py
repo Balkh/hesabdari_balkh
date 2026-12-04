@@ -75,6 +75,22 @@ def _read_upload(upload):
     return filename, content
 
 
+def _verified_evidence_bytes(item):
+    content = bytes(item.content)
+    if len(content) != item.size_bytes or hashlib.sha256(content).hexdigest() != item.sha256:
+        logger.error("Sale evidence integrity check failed sale_id=%s evidence_id=%s", item.sale_id, item.pk)
+        raise SaleEvidenceUnavailable()
+    return content
+
+
+def verified_sale_invoice(sale, invoice_id):
+    invoice = _evidence_files(sale, sale.submitted_version).filter(pk=invoice_id, kind=INVOICE_REQUIRED).first()
+    if invoice is None:
+        raise SalesValidationError("Select a sales invoice attached to this exact version.")
+    _verified_evidence_bytes(invoice)
+    return invoice
+
+
 @transaction.atomic
 def attach_sale_evidence(sale_id, *, version, kind, upload, actor):
     sale = Sale.objects.select_for_update().filter(pk=sale_id).first()
@@ -112,7 +128,7 @@ def attach_sale_evidence(sale_id, *, version, kind, upload, actor):
 @transaction.atomic
 def read_sale_evidence(sale_id, evidence_id, *, assigned_only, actor, download):
     sale = Sale.objects.select_for_update().filter(
-        pk=sale_id, status__in=(SaleStatus.SUBMITTED, SaleStatus.RETURNED),
+        pk=sale_id, status__in=(SaleStatus.SUBMITTED, SaleStatus.APPROVED, SaleStatus.RETURNED),
     ).first()
     if sale is None or keeper_limited(actor):
         raise SaleEvidenceForbidden()
@@ -131,10 +147,7 @@ def read_sale_evidence(sale_id, evidence_id, *, assigned_only, actor, download):
     item = files.filter(pk=evidence_id).first()
     if item is None:
         raise SaleEvidenceForbidden()
-    content = bytes(item.content)
-    if len(content) != item.size_bytes or hashlib.sha256(content).hexdigest() != item.sha256:
-        logger.error("Sale evidence integrity check failed sale_id=%s evidence_id=%s", sale.pk, item.pk)
-        raise SaleEvidenceUnavailable()
+    content = _verified_evidence_bytes(item)
     if download:
         record_audit_event(
             user=actor, action=AuditAction.ACCESS_GRANTED, entity="SaleEvidence", entity_id=item.pk,

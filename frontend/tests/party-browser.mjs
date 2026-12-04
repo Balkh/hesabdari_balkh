@@ -100,13 +100,16 @@ function fixtureInvoice(documentNumber) {
   for (const offset of offsets) pdf += String(offset).padStart(10, '0') + ' 00000 n \n';
   return Buffer.from(pdf + 'trailer\n<< /Root 1 0 R /Size 6 >>\nstartxref\n' + xref + '\n%%EOF\n');
 }
+let lastGmTotpStep = -1;
 async function login(username) {
   await fill('input[name="username"]', username);
   await fill('input[name="password"]', 'Browser-fixture-only-2026!');
   if (username === 'browser-gm') {
+    await until(() => Math.floor(Date.now() / 30000) > lastGmTotpStep, 'next GM verification interval', 35000);
     const code = execFileSync(process.env.ERP_BROWSER_TEST_PY, ['-c',
       'import os; from pathlib import Path; from security.mfa import totp_code; ' +
       'print(totp_code(Path(os.environ["ERP_BROWSER_GM_TOTP_FILE"]).read_text()))'], { encoding: 'utf8' }).trim();
+    lastGmTotpStep = Math.floor(Date.now() / 30000);
     await fill('input[name="verification"]', code);
   }
   loginFailure = undefined;
@@ -117,6 +120,12 @@ async function login(username) {
   }, 'authenticated ' + username);
   assert.equal(loginFailure, undefined, 'Browser login failed: ' + JSON.stringify(loginFailure));
   await waitText(username);
+}
+async function chooseFixtureInvoice(path) {
+  const { root } = await call('DOM.getDocument');
+  const { nodeId } = await call('DOM.querySelector', { nodeId: root.nodeId, selector: 'input[type="file"][name="file"]' });
+  assert.ok(nodeId);
+  await call('DOM.setFileInputFiles', { nodeId, files: [path] });
 }
 try {
   const port = await until(async () => {
@@ -405,10 +414,7 @@ try {
   const invoicePath = join(profile, invoiceName);
   const invoiceBytes = fixtureInvoice(submittedNumber);
   await writeFile(invoicePath, invoiceBytes);
-  const { root } = await call('DOM.getDocument');
-  const { nodeId } = await call('DOM.querySelector', { nodeId: root.nodeId, selector: 'input[type="file"][name="file"]' });
-  assert.ok(nodeId);
-  await call('DOM.setFileInputFiles', { nodeId, files: [invoicePath] });
+  await chooseFixtureInvoice(invoicePath);
   await clickText('دری');
   await call('Emulation.setDeviceMetricsOverride', { width: 360, height: 800, deviceScaleFactor: 1, mobile: false });
   await waitText('انتخاب فایل');
@@ -597,6 +603,46 @@ try {
   await waitText(invoiceName);
   console.log('REAL SALE EVIDENCE PASS: invoice upload and verified byte-for-byte download, mobile RTL, and a fresh requirement after resubmission.');
   console.log('REAL SALE CORRECTION PASS: mobile RTL return, writer reason and correction, and a newly submitted version.');
+
+  assert.equal(await evaluate('Boolean(document.querySelector(\'input[name="invoice_matches"]\'))'), false);
+  await clickText('English');
+  await clickText('Sign out');
+  await login('browser-gm');
+  await clickText('Sales');
+  await clickText('Submitted for review');
+  await clickText('Open document');
+  await waitText('Attach this version’s invoice before approving it.');
+  assert.equal(await evaluate('Boolean(document.querySelector(\'input[name="invoice_matches"]\'))'), false);
+  const correctedInvoice = join(profile, 'فاکتور اصلاح شده.pdf');
+  await writeFile(correctedInvoice, fixtureInvoice(submittedNumber + ' corrected'));
+  await chooseFixtureInvoice(correctedInvoice);
+  await clickText('Attach evidence');
+  await waitText('Evidence attached to the submitted version.');
+  await clickText('دری');
+  await waitText('تأیید تجاری این نسخه');
+  assert.equal(await evaluate('document.querySelector(\'input[name="invoice_matches"]\').validity.valueMissing'), true);
+  await call('Emulation.setDeviceMetricsOverride', { width: 360, height: 800, deviceScaleFactor: 1, mobile: false });
+  await until(() => evaluate('document.documentElement.scrollWidth <= innerWidth'), 'commercial approval fits narrow RTL screens');
+  await evaluate('document.querySelector(\'input[name="invoice_matches"]\').click()');
+  await evaluate('document.querySelector(".commercial-approval").scrollIntoView({block:"center"})');
+  await screenshot('balkh-commercial-approve-mobile-dari');
+  await clickText('تأیید تجاری این نسخه');
+  await waitText('تأیید تجاری این نسخه ثبت شد.');
+  await waitText('تأیید تجاری شده');
+  await until(() => evaluate('document.querySelector(".commercial-approval")?.dataset.approved === "true"'), 'approved dossier');
+  assert.equal(await evaluate('Boolean(document.querySelector(\'input[type="file"]\'))'), false);
+  await evaluate('document.querySelector(".commercial-approval").scrollIntoView({block:"center"})');
+  await screenshot('balkh-commercial-approved-mobile-dari');
+  await call('Emulation.clearDeviceMetricsOverride');
+  await evaluate('document.querySelector(".commercial-revocation summary").click()');
+  const revokeReason = 'مقدار یکی از اقلام فاکتور باید اصلاح شود.';
+  await fill('textarea[name="revoke_approval_reason"]', revokeReason);
+  await clickText('لغو تأیید و بازگرداندن سند');
+  await waitText('تأیید لغو شد و سند برای اصلاح بازگشت.');
+  await waitText('آخرین لغو تأیید');
+  await waitText(revokeReason);
+  await until(() => evaluate('Boolean(document.querySelector(\'input[data-line-field="unit_price"]\'))'), 'editing restored after revocation');
+  console.log('REAL COMMERCIAL APPROVAL PASS: GM MFA, exact invoice attestation, mobile RTL, and revocation with preserved reason.');
 } catch (error) {
   if (ws?.readyState === WebSocket.OPEN) {
     await screenshot('failure').catch(() => {});

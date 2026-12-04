@@ -137,10 +137,10 @@ export function App() {
         { path: "/warehouses", label: t.warehouses, allowed: catalogAccess.warehouses.state === "allowed" },
       ].filter(link => link.allowed);
       const sections = [
-        { links: [{ path: "/", label: t.home }] },
-        { label: t.operations, links: operations },
-        { label: t.masterData, links: masters },
-        { links: [{ path: "/about", label: t.about }] },
+        { id: "home", links: [{ path: "/", label: t.home }] },
+        { id: "operations", label: t.operations, links: operations },
+        { id: "master-data", label: t.masterData, links: masters },
+        { id: "about", links: [{ path: "/about", label: t.about }] },
       ];
       return <WorkspaceFrame language={language} username={session.user.username} sections={sections}
         languageControl={languageControl} onCheck={recheck} onSignOut={signOut}>

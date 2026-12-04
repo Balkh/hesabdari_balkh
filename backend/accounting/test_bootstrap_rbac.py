@@ -44,7 +44,7 @@ class SeededReferenceRowsBootstrapTests(TestCase):
         canonical RBAC reference rows and nothing else."""
         self.assertEqual(Permission.objects.count(), 164)
         self.assertEqual(Role.objects.count(), 3)
-        self.assertEqual(RolePermission.objects.count(), 268)
+        self.assertEqual(RolePermission.objects.count(), 269)
         self.assertFalse(UserRoleAssignment.objects.exists())
         self.assertFalse(UserPermissionOverride.objects.exists())
         self.assertFalse(UserWarehouseScope.objects.exists())
@@ -172,7 +172,7 @@ class RollbackAndNoOverwriteTests(TestCase):
         # transaction and must be untouched by the rollback.
         self.assertEqual(Permission.objects.count(), 164)
         self.assertEqual(Role.objects.count(), 3)
-        self.assertEqual(RolePermission.objects.count(), 268)
+        self.assertEqual(RolePermission.objects.count(), 269)
 
     def test_existing_financial_setup_is_never_overwritten(self):
         bootstrap()

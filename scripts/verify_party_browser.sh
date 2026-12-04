@@ -141,6 +141,7 @@ node tests/party-browser.mjs
 cd "$ROOT/backend"
 "$PY" manage.py shell -c '
 import hashlib
+from decimal import Decimal
 from parties.models import Party
 from categories.models import Category
 from uom.models import UnitOfMeasure
@@ -151,7 +152,7 @@ from inventory.models import StockMovement
 from party_ledger.models import PartyLedgerAttribution
 from documents.models import DraftForm
 from purchases.models import Purchase, PurchaseStatus
-from sales.models import Sale, SaleEvidence, SaleReviewAssignment, SaleReviewReturn, SaleStatus
+from sales.models import Sale, SaleApprovalRevocation, SaleCommercialApproval, SaleEvidence, SaleReviewAssignment, SaleReviewReturn, SaleStatus
 from security.audit_chain import verify_audit_chain
 from security.models import AuditEvent
 party = Party.objects.get(name="Browser created")
@@ -170,7 +171,7 @@ assert purchase.status == PurchaseStatus.DRAFT and purchase.supplier.name == "Br
 assert purchase.warehouse == warehouse and purchase.description == "Reviewed purchase draft"
 assert str(purchase.lines.get().unit_price) == "12.3456"
 sale = Sale.objects.get()
-assert sale.status == SaleStatus.SUBMITTED and sale.customer == party
+assert sale.status == SaleStatus.RETURNED and sale.customer == party
 assert sale.submitted_by.username == "browser-accountant" and sale.submitted_at and len(sale.submitted_version) == 64
 assignment = SaleReviewAssignment.objects.get(sale=sale)
 assert assignment.version != sale.submitted_version and assignment.assigned_by.username == "browser-gm"
@@ -180,12 +181,20 @@ assert returned.submitted_by.username == "browser-accountant"
 assert returned.submitted_at < returned.returned_at < sale.submitted_at
 assert returned.reason == "قیمت واحد سند را با توافق مشتری برابر کنید."
 assert returned.submitted_snapshot["lines"][0]["unit_price"] == "24.5678"
-invoice = SaleEvidence.objects.get(sale=sale)
+invoice = SaleEvidence.objects.get(sale=sale, version=assignment.version)
 assert invoice.kind == "INVOICE" and invoice.version == assignment.version
 assert invoice.filename == "فاکتور فروش نمونه.pdf"
 assert hashlib.sha256(bytes(invoice.content)).hexdigest() == invoice.sha256
 assert AuditEvent.objects.filter(entity="SaleEvidence", entity_id=str(invoice.pk), action="ACCESS_GRANTED",
                                  user__username="browser-reviewer").exists()
+approval = SaleCommercialApproval.objects.get(sale=sale)
+assert approval.version == sale.submitted_version and approval.approved_by.username == "browser-gm"
+assert approval.invoice.version == approval.version and approval.invoice.filename == "فاکتور اصلاح شده.pdf"
+assert Decimal(approval.submitted_snapshot["total"]) == Decimal("76.50")
+revocation = SaleApprovalRevocation.objects.get(approval=approval)
+assert revocation.revoked_by.username == "browser-gm" and approval.approved_at < revocation.revoked_at
+assert revocation.reason == "مقدار یکی از اقلام فاکتور باید اصلاح شود."
+assert AuditEvent.objects.filter(entity="SaleCommercialApproval", action="APPROVE", entity_id=str(approval.pk)).exists()
 assert sale.lines.get().unit == product.primary_uom and str(sale.lines.get().unit_price) == "25.5000"
 assert DraftForm.objects.count() == 2
 assert DraftForm.objects.filter(purchase=purchase, completed_at__isnull=False).exists()

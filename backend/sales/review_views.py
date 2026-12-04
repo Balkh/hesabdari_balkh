@@ -18,9 +18,10 @@ from documents.models import DraftFormKind
 from security.master_visibility import deny_scope, keeper_limited
 from security.operation_registry import BINDING_TARGET_SALE, OperationSpec, TARGET_URL_KWARG, erp_operations
 from security.permissions import HasErpOperation, IsAuthenticatedForERP, IsGMWithVerifiedMFA, RequireStrictRBAC
+from .approval import APPROVE_OPERATION, REVOKE_APPROVAL_OPERATION
 from .draft_inputs import sale_commercial_fields
 from .evidence import ATTACH_EVIDENCE_OPERATION, INVOICE_ATTACHED, INVOICE_REQUIRED, PENDING_EVIDENCE, evidence_details
-from .models import Sale, SaleEvidence, SaleReviewAssignment, SaleReviewReturn, SaleStatus
+from .models import Sale, SaleApprovalRevocation, SaleEvidence, SaleReviewAssignment, SaleReviewReturn, SaleStatus
 from .services import (
     SALE_ASSIGN_REVIEW_PERMISSION, SALE_REVIEW_PERMISSION, SaleReviewConflict, SaleReviewForbidden,
     assign_sale_reviewer, current_sale_review_assignment, return_sale_for_correction, submit_sale_for_review,
@@ -63,7 +64,7 @@ def sale_submission_details(request, sale, *, include_source=True):
             sale_id=sale.pk, completed_at__isnull=False,
         ).values("id", "revision").first()
     if request.method == "GET":
-        logger.info("Submitted sale detail viewed sale_id=%s user_id=%s", sale.pk, request.user.pk)
+        logger.info("Commercial sale detail viewed sale_id=%s user_id=%s status=%s", sale.pk, request.user.pk, sale.status)
     details = {
         "submitted_at": sale.submitted_at,
         "submitted_by": sale.submitted_by.get_username(),
@@ -74,11 +75,25 @@ def sale_submission_details(request, sale, *, include_source=True):
         "source_form": origin,
         "evidence": evidence_details(sale, sale.submitted_version),
     }
-    if include_source and HasErpOperation.allows_projection_for_operation(request, ATTACH_EVIDENCE_OPERATION):
-        details["can_attach_evidence"] = True
-    if include_source and HasErpOperation.allows_projection_for_operation(request, ASSIGN_OPERATION):
+    if include_source and sale.status == SaleStatus.SUBMITTED:
+        if HasErpOperation.allows_projection_for_operation(request, ATTACH_EVIDENCE_OPERATION):
+            details["can_attach_evidence"] = True
         if IsGMWithVerifiedMFA().has_permission(request, None):
-            details["assign_review"] = {"current": _assignment_details(current_sale_review_assignment(sale))}
+            if HasErpOperation.allows_projection_for_operation(request, ASSIGN_OPERATION):
+                details["assign_review"] = {"current": _assignment_details(current_sale_review_assignment(sale))}
+            if HasErpOperation.allows_projection_for_operation(request, APPROVE_OPERATION):
+                details["can_approve"] = True
+    if sale.status == SaleStatus.APPROVED:
+        approval = sale.commercial_approvals.select_related("approved_by").defer("submitted_snapshot").get(
+            version=sale.submitted_version, revocation__isnull=True,
+        )
+        details["approval"] = {
+            "id": approval.pk, "approved_at": approval.approved_at,
+            "approved_by": approval.approved_by.get_username(), "invoice_id": approval.invoice_id,
+        }
+        if (include_source and HasErpOperation.allows_projection_for_operation(request, REVOKE_APPROVAL_OPERATION)
+                and IsGMWithVerifiedMFA().has_permission(request, None)):
+            details["can_revoke_approval"] = True
     return details
 
 
@@ -88,6 +103,18 @@ def sale_return_details(sale):
     returned = SaleReviewReturn.objects.filter(assignment__sale=sale).select_related(
         "assignment__reviewer",
     ).order_by("-id").first()
+    revoked = SaleApprovalRevocation.objects.filter(approval__sale=sale).select_related(
+        "approval", "revoked_by",
+    ).defer("approval__submitted_snapshot").order_by("-id").first()
+    if revoked is not None and (returned is None or revoked.revoked_at >= returned.returned_at):
+        return {
+            "version": revoked.approval.version,
+            "reviewer": revoked.revoked_by.get_username(),
+            "returned_at": revoked.revoked_at,
+            "reason": revoked.reason,
+            "approval_revoked": True,
+            "evidence": evidence_details(sale, revoked.approval.version),
+        }
     if returned is None:
         return None
     return {
@@ -145,14 +172,14 @@ def assign_review(request, pk):
         raise PermissionDenied("You do not have permission to perform this operation.")
 
 
-def _queue_page(request, rows):
+def sale_review_queue_page(request, rows, *, date="submitted_at"):
     invoice = SaleEvidence.objects.filter(sale_id=OuterRef("pk"), version=OuterRef("submitted_version"),
                                           kind=INVOICE_REQUIRED)
     rows = rows.annotate(evidence_state=Case(
         When(Exists(invoice), then=Value(INVOICE_ATTACHED)), default=Value(PENDING_EVIDENCE),
     ))
     return document_register_page(request, rows, date_field="sale_date", party_field="customer",
-                                  order=("-submitted_at", "-pk"), extra_fields=("submitted_at", "evidence_state"))
+                                  order=(f"-{date}", "-pk"), extra_fields=(date, "evidence_state"))
 
 
 @erp_operations(GET=OperationSpec(
@@ -165,7 +192,7 @@ def _queue_page(request, rows):
 def submitted_sales(request):
     if keeper_limited(request.user):
         deny_scope(request, "KEEPER_SALE_REVIEW_RESTRICTED")
-    return _queue_page(request, Sale.objects.filter(status=SaleStatus.SUBMITTED))
+    return sale_review_queue_page(request, Sale.objects.filter(status=SaleStatus.SUBMITTED))
 
 
 def _assigned_sales(request):
@@ -184,7 +211,7 @@ def _assigned_sales(request):
 @authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticatedForERP, RequireStrictRBAC, HasErpOperation])
 def assigned_sales(request):
-    return _queue_page(request, _assigned_sales(request))
+    return sale_review_queue_page(request, _assigned_sales(request))
 
 
 @erp_operations(GET=OperationSpec(

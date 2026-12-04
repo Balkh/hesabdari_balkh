@@ -62,11 +62,11 @@ def save_draft_once(request, input_class, service, *, operation, success_status,
 
 def draft_document_views(*, domain, model, draft_status, target_kind, date_field, party_field, detail_fields,
                          create, create_input, update=None, update_input=None, edit_fields=None,
-                         submitted_status=None, review_version=None, review_fields=None, submitted_details=None,
+                         submitted_statuses=(), review_version=None, review_fields=None, submitted_details=None,
                          correction_status=None, return_details=None):
     permission_key = f"{domain}.document.view"
     editable_statuses = (draft_status, correction_status) if correction_status else (draft_status,)
-    readable_statuses = (*editable_statuses, submitted_status) if submitted_status else editable_statuses
+    readable_statuses = (*editable_statuses, *submitted_statuses)
 
     def require_non_keeper(request, reason):
         if keeper_limited(request.user):
@@ -154,7 +154,7 @@ def draft_document_views(*, domain, model, draft_status, target_kind, date_field
             row = {field: getattr(draft, field) for field in (*REGISTER_FIELDS, *detail_fields)}
             editable = edit_fields(draft) if may_edit and draft.status in editable_statuses else None
             version = review_version(draft) if may_submit and draft.status in editable_statuses else None
-            may_inspect_submission = draft.status == submitted_status and (may_edit or may_submit)
+            may_inspect_submission = draft.status in submitted_statuses and (may_edit or may_submit)
             if editable is not None:
                 row["edit_fields"] = editable
                 row["reference_labels"] = draft_reference_labels(request, editable)

@@ -5,7 +5,7 @@ import { Button } from "../components";
 import { translations, type Language } from "../i18n/translations";
 
 export type WorkspaceLink = { path: string; label: string };
-export type WorkspaceSection = { label?: string; links: WorkspaceLink[] };
+export type WorkspaceSection = { id: string; label?: string; links: WorkspaceLink[] };
 
 export function Brand({ language }: { language: Language }) {
   return <div className="brand">
@@ -43,7 +43,7 @@ export function WorkspaceFrame({ language, username, sections, languageControl, 
         onKeyDown={event => {
           if (event.key === "Escape" && menuOpen) { setMenuOpen(false); menuButton.current?.focus(); }
         }}>
-        {sections.filter(section => section.links.length > 0).map(section => <div key={section.label ?? "home"} className="rail-section">
+        {sections.filter(section => section.links.length > 0).map(section => <div key={section.id} className="rail-section">
           {section.label && <p>{section.label}</p>}
           <ul>{section.links.map(link => <li key={link.path}>
             <NavLink to={link.path} end onClick={followLink}>{link.label}</NavLink>

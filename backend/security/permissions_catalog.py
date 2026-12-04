@@ -17,7 +17,7 @@ Rules encoded here (§15.1):
   OBJECT_REQUIRED, or the design-time fail-closed marker UNRESOLVED.
   Missing/unrecognized metadata is a configuration error that fails
   closed; it MUST NOT default to NONE.
-- The ten UNRESOLVED keys (documents.document.* 9 + sales.document.approve)
+- The nine UNRESOLVED keys (documents.document.*)
   are not seedable and are seeded to no one (§15.4).
 - Status vocabulary: ENDPOINT (mounted API today), SERVICE (service-layer
   chokepoint today), MATRIX (owner-approved matrix only), RESERVED (OD-6
@@ -1201,8 +1201,8 @@ SECURITY_PERMISSION_CATALOG: Tuple[Dict[str, object], ...] = (
         "action": 'approve',
         "description": 'Approve sale (OD-6)',
         "is_sensitive": False,
-        "scope_policy": 'UNRESOLVED',
-        "status": 'RESERVED',
+        "scope_policy": 'NONE',
+        "status": 'ENDPOINT',
     },
     {
         "key": 'sales.document.assign_review',
@@ -1740,7 +1740,6 @@ UNRESOLVED_PERMISSION_KEYS: FrozenSet[str] = frozenset({
     'documents.document.post',
     'documents.document.submit',
     'documents.document.view',
-    'sales.document.approve',
 })
 
 # §15.1 GM seed rule: every ENDPOINT/SERVICE/MATRIX key = GM capability set.
@@ -1847,6 +1846,7 @@ GM_SEED_PERMISSION_KEYS: Tuple[str, ...] = (
     'purchases.supplierrefund.reverse',
     'purchases.supplierrefund.view',
     'reporting.dashboard.view',
+    'sales.document.approve',
     'sales.document.assign_review',
     'sales.document.cancel',
     'sales.document.create',
@@ -2055,17 +2055,17 @@ ROLE_SEEDS: Tuple[Tuple[str, str, str, str, Tuple[str, ...]], ...] = (
 EXPECTED_CATALOG_TOTALS = {
     "keys": 164,
     "domains": 20,
-    "scope_NONE": 142,
+    "scope_NONE": 143,
     "scope_WAREHOUSE_REQUIRED": 10,
     "scope_OBJECT_REQUIRED": 2,
-    "scope_UNRESOLVED": 10,
-    "status_ENDPOINT": 13,
+    "scope_UNRESOLVED": 9,
+    "status_ENDPOINT": 14,
     "status_SERVICE": 53,
     "status_MATRIX": 88,
-    "status_RESERVED": 10,
+    "status_RESERVED": 9,
     "status_UNRESOLVED": 0,
     "sensitive": 30,
-    "seed_GM": 154,
+    "seed_GM": 155,
     "seed_ACCOUNTANT": 102,
     "seed_WAREHOUSE_KEEPER": 12,
 }
