@@ -1,9 +1,12 @@
 """Authorization and projection regressions for the purchase and sale draft reads."""
+import hashlib
+from base64 import b64decode
 from datetime import date
 from decimal import Decimal
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -19,7 +22,8 @@ from party_ledger.models import PartyLedgerAttribution
 from products.services import create_product
 from purchases.models import Purchase, PurchaseStatus
 from purchases.services import create_purchase
-from sales.models import PaymentMode, Sale, SaleLine, SaleReviewAssignment, SaleReviewReturn, SaleStatus, SalesChannel
+from sales.evidence import MAX_EVIDENCE_BYTES
+from sales.models import PaymentMode, Sale, SaleEvidence, SaleLine, SaleReviewAssignment, SaleReviewReturn, SaleStatus, SalesChannel
 from sales.services import SalesValidationError, create_sale, finalize_sale
 from security.audit_chain import verify_audit_chain
 from security.models import AuditChainHead, AuditEvent, GMRoleSlot, Permission, Role, RolePermission, UserPermissionOverride, UserRoleAssignment
@@ -177,6 +181,7 @@ class DraftDocumentApiTests(TestCase):
         self.assertEqual(response.data["results"], [{
             "id": self.sale.pk, "document_number": self.sale.document_number, "document_date": self.sale.sale_date,
             "status": SaleStatus.SUBMITTED, "currency_code": "AFN", "submitted_at": self.sale.submitted_at,
+            "evidence_state": "PENDING_EVIDENCE",
         }])
         self.assertEqual(client.get(queue, {"q": "final"}).data["results"], [])
         self.assertEqual(client.get(queue, {"page_size": 101}).status_code, 400)
@@ -186,6 +191,7 @@ class DraftDocumentApiTests(TestCase):
         self.assertEqual(detail.data["submission"], {
             "submitted_at": self.sale.submitted_at, "submitted_by": user.username, "version": version,
             "subtotal": "24.69", "total_discount": "0.00", "total": "24.69", "source_form": None,
+            "evidence": {"version": version, "state": "PENDING_EVIDENCE", "files": []}, "can_attach_evidence": True,
         })
         self.assertNotIn("edit_fields", detail.data)
         self.assertNotIn("review_version", detail.data)
@@ -401,6 +407,109 @@ class DraftDocumentApiTests(TestCase):
         self.assertEqual((event.previous_state["submitted_version"], event.new_state["submitted_version"]), (version, new_version))
         record.refresh_from_db()
         self.assertEqual(record.submitted_snapshot["total"], "24.69")
+        self.assertFalse(JournalEntry.objects.exists() or StockMovement.objects.exists() or PartyLedgerAttribution.objects.exists())
+        self.assertTrue(verify_audit_chain()["valid"])
+
+    def test_sale_evidence_requires_an_invoice_and_preserves_version_access_and_audit(self):
+        writer, writer_user = self.session("evidence-writer", "ACCOUNTANT")
+        reviewer, reviewer_user, _ = self.reviewer_session("evidence-reviewer")
+        outsider, _, _ = self.reviewer_session("evidence-unassigned")
+        keeper, _ = self.session("evidence-keeper", "WAREHOUSE_KEEPER")
+        gm, _, gm_session = self.gm_session("evidence-gm")
+        gm_session.mfa_verified_at = timezone.now()
+        gm_session.save(update_fields=["mfa_verified_at"])
+        draft_url = f"/api/v1/sales/drafts/{self.sale.pk}/"
+        review_url = f"/api/v1/sales/reviews/{self.sale.pk}/"
+        assignment_url = f"/api/v1/sales/submitted/{self.sale.pk}/assign-review/"
+        commercial_queue = "/api/v1/sales/submitted/"
+        version = writer.get(draft_url).data["review_version"]
+        png = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+lIukAAAAASUVORK5CYII=")
+        filename = "فاکتور نمونه.png"
+
+        def attach(client, kind="INVOICE", content=png, name=filename, target_version=version):
+            return client.post(draft_url + "evidence/", {
+                "version": target_version, "kind": kind, "file": SimpleUploadedFile(name, content, content_type="image/png"),
+            }, format="multipart")
+
+        def change(client, url, data, key):
+            return client.post(url, data, format="json", HTTP_IDEMPOTENCY_KEY=key)
+
+        self.assertEqual(attach(writer).status_code, 409)
+        submitted = change(writer, draft_url + "submit/", {"version": version}, "evidence-submit")
+        self.assertEqual(submitted.status_code, 200, submitted.data)
+        pending = writer.get(draft_url).data["submission"]
+        self.assertTrue(pending["can_attach_evidence"])
+        self.assertEqual(pending["evidence"], {"version": version, "state": "PENDING_EVIDENCE", "files": []})
+        self.assertEqual(writer.get(commercial_queue).data["results"][0]["evidence_state"], "PENDING_EVIDENCE")
+        for client in (reviewer, outsider, keeper):
+            self.assertEqual(attach(client).status_code, 403)
+        self.assertEqual(attach(writer, target_version="0" * 64).status_code, 409)
+        self.assertEqual(attach(writer, content=b"not a PNG").status_code, 400)
+        self.assertEqual(attach(writer, name="invoice.html").status_code, 400)
+        self.assertEqual(attach(writer, kind=["INVOICE", "SUPPORTING"]).status_code, 400)
+        self.assertEqual(attach(writer, content=b"x" * (MAX_EVIDENCE_BYTES + 9000)).status_code, 413)
+        with patch.object(AuditChainHead, "save", side_effect=RuntimeError("fixture audit rollback")):
+            self.assertEqual(attach(writer).status_code, 500)
+        self.assertFalse(SaleEvidence.objects.exists())
+
+        other = attach(writer, kind="SUPPORTING", name="note.png")
+        self.assertEqual(other.status_code, 200, other.data)
+        self.assertEqual(writer.get(draft_url).data["submission"]["evidence"]["state"], "PENDING_EVIDENCE")
+        invoice = attach(writer)
+        self.assertEqual(invoice.status_code, 200, invoice.data)
+        invoice_id = invoice.data["id"]
+        self.assertEqual(attach(writer, name="duplicate.png").data, {"id": invoice_id})
+        self.assertEqual(SaleEvidence.objects.count(), 2)
+        with self.assertRaises(PostedImmutabilityError):
+            SaleEvidence.objects.filter(pk=invoice_id).update(filename="changed.png")
+        self.assertEqual(writer.get(commercial_queue).data["results"][0]["evidence_state"], "INVOICE_ATTACHED")
+        self.assertEqual(writer.get(draft_url).data["submission"]["evidence"]["files"][0]["filename"], filename)
+        self.assertEqual(AuditEvent.objects.get(entity="SaleEvidence", entity_id=str(invoice_id)).new_state["sha256"],
+                         hashlib.sha256(png).hexdigest())
+
+        reviewer_data = {"reviewer_username": reviewer_user.username, "reason": "Review the invoice",
+                         "previous_assignment_id": None, "version": version}
+        assigned = change(gm, assignment_url, reviewer_data, "evidence-assign")
+        self.assertEqual(assigned.status_code, 200, assigned.data)
+        assignment_id = assigned.data["id"]
+        evidence_url = f"{review_url}evidence/{invoice_id}/"
+        writer_download = f"{draft_url}evidence/{invoice_id}/"
+        self.assertEqual(outsider.get(evidence_url).status_code, 403)
+        self.assertEqual(reviewer.get(writer_download).status_code, 403)
+        self.assertEqual(keeper.get(writer_download).status_code, 403)
+        self.assertEqual(reviewer.get(f"{review_url}evidence/{invoice_id + 1000}/").status_code, 403)
+        self.assertNotIn("can_attach_evidence", reviewer.get(review_url).data["submission"])
+        self.assertEqual(reviewer.head(evidence_url).status_code, 200)
+        self.assertFalse(AuditEvent.objects.filter(entity="SaleEvidence", action="ACCESS_GRANTED").exists())
+        download = reviewer.get(evidence_url)
+        self.assertEqual((download.status_code, download.content), (200, png))
+        self.assertEqual(download["Content-Type"], "application/octet-stream")
+        self.assertIn("attachment; filename*=utf-8''", download["Content-Disposition"])
+        self.assertEqual(download["Cache-Control"], "private, no-store")
+        self.assertEqual(download["X-Content-Type-Options"], "nosniff")
+        self.assertTrue(AuditEvent.objects.filter(entity="SaleEvidence", action="ACCESS_GRANTED", user=reviewer_user).exists())
+
+        returned = change(reviewer, review_url + "return/", {
+            "assignment_id": assignment_id, "version": version, "reason": "Correct the price",
+        }, "evidence-return")
+        self.assertEqual(returned.status_code, 200, returned.data)
+        self.assertEqual(reviewer.get(evidence_url).status_code, 403)
+        correction = writer.get(draft_url).data
+        self.assertEqual(correction["returned_review"]["evidence"]["state"], "INVOICE_ATTACHED")
+        self.assertEqual(writer.get(writer_download).content, png)
+        next_version = correction["review_version"]
+        resubmitted = change(writer, draft_url + "submit/", {"version": next_version}, "evidence-resubmit")
+        self.assertEqual(resubmitted.status_code, 200, resubmitted.data)
+        state = writer.get(draft_url).data
+        self.assertEqual(state["submission"]["evidence"], {"version": next_version, "state": "PENDING_EVIDENCE", "files": []})
+        self.assertEqual(state["returned_review"]["evidence"]["files"][0]["id"], invoice_id)
+        reassigned = change(gm, assignment_url, {**reviewer_data, "version": next_version}, "evidence-assign-new")
+        self.assertEqual(reassigned.status_code, 200, reassigned.data)
+        self.assertEqual(reviewer.get(evidence_url).status_code, 403)
+        self.assertEqual(attach(writer).status_code, 409)
+        self.assertEqual(SaleEvidence.objects.get(pk=invoice_id).uploaded_by, writer_user)
+        with self.assertRaises(SalesValidationError):
+            finalize_sale(sale=self.sale, user=writer_user)
         self.assertFalse(JournalEntry.objects.exists() or StockMovement.objects.exists() or PartyLedgerAttribution.objects.exists())
         self.assertTrue(verify_audit_chain()["valid"])
 

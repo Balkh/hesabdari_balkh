@@ -5,7 +5,7 @@ from documents.draft_form_views import draft_form_views
 from documents.models import DraftFormKind
 from security.operation_registry import BINDING_TARGET_SALE
 
-from . import review_views
+from . import evidence_views, review_views
 from .draft_inputs import SaleDraftInput, SaleDraftPatch, sale_commercial_fields, sale_draft_edit_fields
 from .models import Sale, SaleStatus
 from .services import create_sale, sale_review_version, update_sale_draft
@@ -33,9 +33,13 @@ urlpatterns = [
     path("drafts/", draft_collection, name="sale-draft-collection"),
     path("drafts/<int:pk>/", draft_detail, name="sale-draft-detail"),
     path("drafts/<int:pk>/submit/", review_views.submit, name="sale-submit-for-review"),
+    path("drafts/<int:pk>/evidence/", evidence_views.attach_evidence, name="sale-attach-evidence"),
+    path("drafts/<int:pk>/evidence/<int:evidence_id>/", evidence_views.download_evidence, name="sale-download-evidence"),
     path("submitted/", review_views.submitted_sales, name="submitted-sales"),
     path("submitted/<int:pk>/assign-review/", review_views.assign_review, name="sale-assign-review"),
     path("reviews/", review_views.assigned_sales, name="sales-assigned-for-review"),
     path("reviews/<int:pk>/", review_views.assigned_sale_detail, name="sales-assigned-review-detail"),
     path("reviews/<int:pk>/return/", review_views.return_for_correction, name="sales-return-for-correction"),
+    path("reviews/<int:pk>/evidence/<int:evidence_id>/", evidence_views.download_assigned_evidence,
+         name="sale-review-download-evidence"),
 ]

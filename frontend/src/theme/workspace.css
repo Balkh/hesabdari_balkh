@@ -407,6 +407,52 @@ body { margin: 0; background: var(--canvas); }
 .review-return-note h4, .review-return-note p { margin: 0; overflow-wrap: anywhere; }
 .review-return-note-heading p { color: var(--muted); font-size: .875rem; }
 .review-return-note > p { white-space: pre-wrap; }
+.sale-evidence {
+  display: grid;
+  gap: .75rem;
+  padding: .9rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+.sale-evidence[data-pending="true"] { border-inline-start: .25rem solid var(--warning); }
+.draft-editor > .sale-evidence { margin-block-end: 1rem; }
+.sale-evidence-heading, .sale-evidence-files li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: .45rem 1rem;
+}
+.sale-evidence-heading h4, .sale-evidence-files, .sale-evidence-hint { margin: 0; }
+.sale-evidence-files { padding: 0; list-style: none; }
+.sale-evidence-files li { padding-block: .55rem; border-block-start: 1px solid var(--border); }
+.sale-evidence-name { display: grid; gap: .15rem; min-inline-size: 0; overflow-wrap: anywhere; }
+.sale-evidence-name > bdi { font-weight: 650; }
+.sale-evidence-files a { color: var(--primary-strong); text-underline-offset: .18em; }
+.sale-evidence-name small, .sale-evidence-hint { color: var(--muted); font-size: .85rem; }
+.sale-evidence-form { display: flex; flex-wrap: wrap; align-items: end; gap: .65rem .8rem; }
+.sale-evidence-form label { display: grid; gap: .3rem; flex: 1 1 12rem; min-inline-size: 0; }
+.sale-evidence-form label:has(input) { flex-basis: 17rem; }
+.sale-evidence-file-control { position: relative; display: flex; align-items: center; gap: .55rem; min-inline-size: 0; }
+.sale-evidence-file-control:focus-within { outline: 2px solid var(--focus); outline-offset: 2px; }
+.sale-evidence-file-control input {
+  position: absolute;
+  inset: 0;
+  inline-size: 100%;
+  block-size: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.sale-evidence-file-button {
+  flex: none;
+  padding-inline-end: .55rem;
+  border-inline-end: 1px solid var(--border);
+  color: var(--primary-strong);
+  font-weight: 700;
+}
+.sale-evidence-file-control bdi { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.sale-evidence-hint { flex: 1 1 100%; }
 
 @media (max-width: 65rem) {
   .review-layout { grid-template-columns: minmax(0, 1fr); }

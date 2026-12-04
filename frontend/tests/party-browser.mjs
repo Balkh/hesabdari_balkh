@@ -2,7 +2,7 @@
 // Uses the hosted runner's installed Chrome and Node's native WebSocket.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -79,6 +79,26 @@ async function waitText(text) {
 async function screenshot(name) {
   const r = await call('Page.captureScreenshot', { format: 'png' });
   await writeFile(join(evidence, name + '.png'), Buffer.from(r.data, 'base64'));
+}
+function fixtureInvoice(documentNumber) {
+  const stream = "BT /F1 16 Tf 20 100 Td (Balkh test invoice " + documentNumber + ") Tj ET\n";
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 350 150] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    '<< /Length ' + stream.length + ' >>\nstream\n' + stream + 'endstream',
+  ];
+  let pdf = '%PDF-1.4\n';
+  const offsets = objects.map((body, index) => {
+    const offset = pdf.length;
+    pdf += (index + 1) + ' 0 obj\n' + body + '\nendobj\n';
+    return offset;
+  });
+  const xref = pdf.length;
+  pdf += 'xref\n0 6\n0000000000 65535 f \n';
+  for (const offset of offsets) pdf += String(offset).padStart(10, '0') + ' 00000 n \n';
+  return Buffer.from(pdf + 'trailer\n<< /Root 1 0 R /Size 6 >>\nstartxref\n' + xref + '\n%%EOF\n');
 }
 async function login(username) {
   await fill('input[name="username"]', username);
@@ -380,6 +400,30 @@ try {
   assert.match(submittedNumber, /^SI-/);
   await waitText('Submission record');
   assert.equal(await evaluate('document.querySelector(".review-total dd").textContent.trim()'), '73.70 AFN');
+  await waitText('Sales invoice pending');
+  const invoiceName = 'فاکتور فروش نمونه.pdf';
+  const invoicePath = join(profile, invoiceName);
+  const invoiceBytes = fixtureInvoice(submittedNumber);
+  await writeFile(invoicePath, invoiceBytes);
+  const { root } = await call('DOM.getDocument');
+  const { nodeId } = await call('DOM.querySelector', { nodeId: root.nodeId, selector: 'input[type="file"][name="file"]' });
+  assert.ok(nodeId);
+  await call('DOM.setFileInputFiles', { nodeId, files: [invoicePath] });
+  await clickText('دری');
+  await call('Emulation.setDeviceMetricsOverride', { width: 360, height: 800, deviceScaleFactor: 1, mobile: false });
+  await waitText('انتخاب فایل');
+  await waitText(invoiceName);
+  await until(() => evaluate('document.documentElement.scrollWidth <= innerWidth'), 'invoice upload fits narrow RTL screens');
+  await evaluate('document.querySelector(\'input[type="file"]\').focus()');
+  assert.equal(await evaluate('getComputedStyle(document.querySelector(".sale-evidence-file-control")).outlineStyle'), 'solid');
+  await evaluate('document.querySelector(".sale-evidence").scrollIntoView({block:"center"})');
+  await screenshot('balkh-sale-upload-mobile-dari');
+  await call('Emulation.clearDeviceMetricsOverride');
+  await clickText('English');
+  await clickText('Attach evidence');
+  await waitText('Evidence attached to the submitted version.');
+  await waitText(invoiceName);
+  await waitText('Invoice attached');
   await evaluate('document.querySelector(".review-trace summary").click()');
   assert.match(await evaluate('document.querySelector(".review-trace details[open] code").textContent.trim()'), /^[0-9a-f]{64}$/);
   await clickText('Source form #2');
@@ -498,6 +542,19 @@ try {
   assert.equal(await evaluate('Boolean(document.querySelector(\'input[name="reviewer"]\'))'), false);
   await clickText('دری');
   await waitText('اسناد واگذارشده برای بررسی');
+  await waitText(invoiceName);
+  assert.equal(await evaluate('Boolean(document.querySelector(\'input[type="file"]\'))'), false);
+  const downloadDir = join(profile, 'fixture-downloads');
+  await mkdir(downloadDir);
+  await call('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloadDir });
+  await clickText('دانلود');
+  const downloaded = await until(() => readFile(join(downloadDir, invoiceName)), 'downloaded invoice');
+  assert.deepEqual(downloaded, invoiceBytes);
+  await call('Emulation.setDeviceMetricsOverride', { width: 360, height: 800, deviceScaleFactor: 1, mobile: false });
+  await until(() => evaluate('document.documentElement.scrollWidth <= innerWidth'), 'invoice evidence fits narrow RTL screens');
+  await evaluate('document.querySelector(".sale-evidence").scrollIntoView({block:"center"})');
+  await screenshot('balkh-sale-evidence-mobile-dari');
+  await call('Emulation.clearDeviceMetricsOverride');
   await evaluate('document.querySelector(".draft-editor").scrollIntoView({block:"start"})');
   await screenshot('balkh-assigned-review-dari');
   console.log('REAL SALE ASSIGNMENT PASS: Jalali and customer search, MFA-confirmed GM assignment, and independent reviewer queue.');
@@ -535,6 +592,10 @@ try {
   await until(() => evaluate('document.querySelector(".review-total dd")?.textContent.trim() === "76.50 AFN"'),
     'resubmitted sale reflects corrected total');
   await waitText(returnReason);
+  await waitText('در انتظار فاکتور فروش');
+  await waitText('مدارک نسخه‌ی برگشتی');
+  await waitText(invoiceName);
+  console.log('REAL SALE EVIDENCE PASS: invoice upload and verified byte-for-byte download, mobile RTL, and a fresh requirement after resubmission.');
   console.log('REAL SALE CORRECTION PASS: mobile RTL return, writer reason and correction, and a newly submitted version.');
 } catch (error) {
   if (ws?.readyState === WebSocket.OPEN) {

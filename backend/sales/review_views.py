@@ -1,7 +1,7 @@
 import logging
 
 from django.db import transaction
-from django.db.models import OuterRef, Subquery
+from django.db.models import Case, Exists, OuterRef, Subquery, Value, When
 from rest_framework import serializers, status
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import api_view, authentication_classes, parser_classes, permission_classes
@@ -19,7 +19,8 @@ from security.master_visibility import deny_scope, keeper_limited
 from security.operation_registry import BINDING_TARGET_SALE, OperationSpec, TARGET_URL_KWARG, erp_operations
 from security.permissions import HasErpOperation, IsAuthenticatedForERP, IsGMWithVerifiedMFA, RequireStrictRBAC
 from .draft_inputs import sale_commercial_fields
-from .models import Sale, SaleReviewAssignment, SaleReviewReturn, SaleStatus
+from .evidence import ATTACH_EVIDENCE_OPERATION, INVOICE_ATTACHED, INVOICE_REQUIRED, PENDING_EVIDENCE, evidence_details
+from .models import Sale, SaleEvidence, SaleReviewAssignment, SaleReviewReturn, SaleStatus
 from .services import (
     SALE_ASSIGN_REVIEW_PERMISSION, SALE_REVIEW_PERMISSION, SaleReviewConflict, SaleReviewForbidden,
     assign_sale_reviewer, current_sale_review_assignment, return_sale_for_correction, submit_sale_for_review,
@@ -71,7 +72,10 @@ def sale_submission_details(request, sale, *, include_source=True):
         "total_discount": str(sale.total_discount),
         "total": str(sale.total),
         "source_form": origin,
+        "evidence": evidence_details(sale, sale.submitted_version),
     }
+    if include_source and HasErpOperation.allows_projection_for_operation(request, ATTACH_EVIDENCE_OPERATION):
+        details["can_attach_evidence"] = True
     if include_source and HasErpOperation.allows_projection_for_operation(request, ASSIGN_OPERATION):
         if IsGMWithVerifiedMFA().has_permission(request, None):
             details["assign_review"] = {"current": _assignment_details(current_sale_review_assignment(sale))}
@@ -91,6 +95,7 @@ def sale_return_details(sale):
         "reviewer": returned.assignment.reviewer.get_username(),
         "returned_at": returned.returned_at,
         "reason": returned.reason,
+        "evidence": evidence_details(sale, returned.assignment.version),
     }
 
 
@@ -141,8 +146,13 @@ def assign_review(request, pk):
 
 
 def _queue_page(request, rows):
+    invoice = SaleEvidence.objects.filter(sale_id=OuterRef("pk"), version=OuterRef("submitted_version"),
+                                          kind=INVOICE_REQUIRED)
+    rows = rows.annotate(evidence_state=Case(
+        When(Exists(invoice), then=Value(INVOICE_ATTACHED)), default=Value(PENDING_EVIDENCE),
+    ))
     return document_register_page(request, rows, date_field="sale_date", party_field="customer",
-                                  order=("-submitted_at", "-pk"), extra_fields=("submitted_at",))
+                                  order=("-submitted_at", "-pk"), extra_fields=("submitted_at", "evidence_state"))
 
 
 @erp_operations(GET=OperationSpec(

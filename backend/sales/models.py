@@ -171,6 +171,28 @@ class SaleReviewReturn(SaleReviewHistory):
     submitted_snapshot = models.JSONField()
 
 
+class SaleEvidenceKind(models.TextChoices):
+    INVOICE = "INVOICE", "Sales invoice"
+    SUPPORTING = "SUPPORTING", "Other supporting evidence"
+
+
+class SaleEvidence(SaleReviewHistory):
+    sale = models.ForeignKey(Sale, on_delete=models.PROTECT, related_name="evidence_files")
+    version = models.CharField(max_length=64)
+    kind = models.CharField(max_length=12, choices=SaleEvidenceKind.choices)
+    filename = models.CharField(max_length=180)
+    size_bytes = models.PositiveIntegerField()
+    sha256 = models.CharField(max_length=64)
+    uploaded_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    uploaded_at = models.DateTimeField(auto_now_add=True)
+    content = models.BinaryField(editable=False)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["sale", "version", "kind", "sha256"], name="sale_evidence_unique_file"),
+        ]
+
+
 class SaleLine(models.Model):
     sale = models.ForeignKey(Sale, on_delete=models.CASCADE, related_name="lines")
     product = models.ForeignKey("products.Product", on_delete=models.PROTECT, related_name="sale_lines")

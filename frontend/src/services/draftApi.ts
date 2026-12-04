@@ -14,15 +14,25 @@ export type SavedForm = FormSummary & {
 export type DocumentSummary = {
   id: number; document_number: string; document_date: string; currency_code: string; status: "DRAFT" | "SUBMITTED" | "RETURNED";
   submitted_at?: string;
+  evidence_state?: SaleEvidenceState;
 };
+export const saleEvidenceLimits = { files: 10, bytes: 5 * 1024 * 1024 };
+export type SaleEvidenceKind = "INVOICE" | "SUPPORTING";
+export type SaleEvidenceState = "PENDING_EVIDENCE" | "INVOICE_ATTACHED";
+export type SaleEvidenceFile = {
+  id: number; kind: SaleEvidenceKind; filename: string; size_bytes: number; uploaded_at: string;
+};
+export type SaleEvidence = { version: string; state: SaleEvidenceState; files: SaleEvidenceFile[] };
 export type ReviewAssignment = { id: number; reviewer: string; assigned_at: string; reason: string };
-export type ReviewReturn = { version: string; reviewer: string; returned_at: string; reason: string };
+export type ReviewReturn = { version: string; reviewer: string; returned_at: string; reason: string; evidence: SaleEvidence };
 export type SaleSubmission = {
   submitted_at: string; submitted_by: string; version: string;
   subtotal: string; total_discount: string; total: string;
   source_form: { id: number; revision: number } | null;
   assignment?: ReviewAssignment;
   assign_review?: { current: ReviewAssignment | null };
+  evidence: SaleEvidence;
+  can_attach_evidence: boolean;
 };
 export type DraftDocument = DocumentSummary & {
   edit_fields?: Record<string, unknown>; review_fields?: Record<string, unknown>; review_version?: string;
@@ -67,10 +77,31 @@ function checkedDocument(data: unknown, expectedStatuses?: readonly DocumentSumm
   if (!positiveId(row.id) || (row.status !== "DRAFT" && row.status !== "SUBMITTED" && row.status !== "RETURNED") ||
       (expectedStatuses && !expectedStatuses.includes(row.status)) || typeof row.document_number !== "string" ||
       typeof row.document_date !== "string" || typeof row.currency_code !== "string" ||
-      (expectedStatuses?.includes("SUBMITTED") && typeof row.submitted_at !== "string")) invalidResponse();
+      (expectedStatuses?.includes("SUBMITTED") && typeof row.submitted_at !== "string") ||
+      (row.evidence_state !== undefined && !isEvidenceState(row.evidence_state))) invalidResponse();
   return { id: row.id, status: row.status, document_number: row.document_number,
     document_date: row.document_date, currency_code: row.currency_code,
+    evidence_state: row.evidence_state,
     submitted_at: typeof row.submitted_at === "string" ? row.submitted_at : undefined };
+}
+
+function isEvidenceState(value: unknown): value is SaleEvidenceState {
+  return value === "PENDING_EVIDENCE" || value === "INVOICE_ATTACHED";
+}
+
+function checkedEvidence(data: unknown, version: string): SaleEvidence {
+  const summary = responseRecord(data);
+  if (summary.version !== version || !isEvidenceState(summary.state) || !Array.isArray(summary.files) ||
+      summary.files.length > saleEvidenceLimits.files) invalidResponse();
+  const files = summary.files.map((value): SaleEvidenceFile => {
+    const row = responseRecord(value);
+    if (!positiveId(row.id) || (row.kind !== "INVOICE" && row.kind !== "SUPPORTING") ||
+        typeof row.filename !== "string" || !row.filename || row.filename.length > 360 ||
+        !positiveId(row.size_bytes) || row.size_bytes > saleEvidenceLimits.bytes || typeof row.uploaded_at !== "string" ||
+        !Number.isFinite(Date.parse(row.uploaded_at))) invalidResponse();
+    return { id: row.id, kind: row.kind, filename: row.filename, size_bytes: row.size_bytes, uploaded_at: row.uploaded_at };
+  });
+  return { version, state: summary.state, files };
 }
 
 function checkedReferences(data: unknown): Record<string, ReferenceOption> {
@@ -103,7 +134,8 @@ function checkedSubmission(data: unknown): SaleSubmission {
   const manage = row.assign_review === undefined ? undefined : responseRecord(row.assign_review);
   return { submitted_at: row.submitted_at, submitted_by: row.submitted_by, version: row.version,
     subtotal: row.subtotal, total_discount: row.total_discount, total: row.total, source_form: origin,
-    assignment, assign_review: manage && { current: manage.current === null ? null : checkedAssignment(manage.current) } };
+    assignment, assign_review: manage && { current: manage.current === null ? null : checkedAssignment(manage.current) },
+    evidence: checkedEvidence(row.evidence, row.version), can_attach_evidence: row.can_attach_evidence === true };
 }
 
 function checkedAssignment(data: unknown): ReviewAssignment {
@@ -120,7 +152,8 @@ function checkedReturn(data: unknown): ReviewReturn {
       typeof row.reviewer !== "string" || !row.reviewer || row.reviewer.length > 150 ||
       typeof row.reason !== "string" || !row.reason || row.reason.length > 500 ||
       typeof row.returned_at !== "string" || !Number.isFinite(Date.parse(row.returned_at))) invalidResponse();
-  return { version: row.version, reviewer: row.reviewer, returned_at: row.returned_at, reason: row.reason };
+  return { version: row.version, reviewer: row.reviewer, returned_at: row.returned_at, reason: row.reason,
+    evidence: checkedEvidence(row.evidence, row.version) };
 }
 
 export async function getDraftForms(domain: DraftDomain, query: Query, signal?: AbortSignal) {
@@ -138,7 +171,11 @@ export async function getDraftForm(domain: DraftDomain, id: number, signal?: Abo
 
 function documentPage(row: Record<string, unknown>, query: Query, statuses: readonly DocumentSummary["status"][]) {
   if (row.can_search_counterparty !== undefined && typeof row.can_search_counterparty !== "boolean") invalidResponse();
-  return { ...checkedPage(row, query, item => checkedDocument(item, statuses)),
+  return { ...checkedPage(row, query, item => {
+    const document = checkedDocument(item, statuses);
+    if (document.status === "SUBMITTED" && !document.evidence_state) invalidResponse();
+    return document;
+  }),
     canSearchCounterparty: row.can_search_counterparty === true };
 }
 
@@ -184,6 +221,7 @@ export async function getAssignedSale(id: number, signal?: AbortSignal): Promise
   const row = responseRecord(await request(objectPath(paths.sales + "reviews/", id), { signal }));
   const document = checkedDraftDetail(row, id, ["SUBMITTED"]);
   if (!document.submission?.assignment || document.submission.assign_review || document.submission.source_form ||
+      document.submission.can_attach_evidence ||
       document.returned_review) invalidResponse();
   return document;
 }
@@ -202,6 +240,21 @@ export async function returnSaleReview(id: number, payload: {
   const row = responseRecord(await post(objectPath(paths.sales + "reviews/", id) + "return/",
     payload, signal, "POST", key));
   if (row.id !== id) invalidResponse();
+}
+
+export async function attachSaleEvidence(id: number, version: string, kind: SaleEvidenceKind, file: File,
+  signal: AbortSignal) {
+  const form = new FormData();
+  form.set("version", version);
+  form.set("kind", kind);
+  form.set("file", file);
+  const row = responseRecord(await post(objectPath(paths.sales + "drafts/", id) + "evidence/", form, signal));
+  if (!positiveId(row.id)) invalidResponse();
+}
+
+export function saleEvidenceDownloadUrl(saleId: number, evidenceId: number, assignedOnly: boolean) {
+  const register = assignedOnly ? "reviews/" : "drafts/";
+  return "/api/v1" + objectPath(objectPath(paths.sales + register, saleId) + "evidence/", evidenceId);
 }
 
 export async function saveDraftForm(domain: DraftDomain, form: object, existing: { id: number; revision: number } | undefined,

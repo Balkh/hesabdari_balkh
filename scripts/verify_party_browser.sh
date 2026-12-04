@@ -140,6 +140,7 @@ PYPROBE
 node tests/party-browser.mjs
 cd "$ROOT/backend"
 "$PY" manage.py shell -c '
+import hashlib
 from parties.models import Party
 from categories.models import Category
 from uom.models import UnitOfMeasure
@@ -150,8 +151,9 @@ from inventory.models import StockMovement
 from party_ledger.models import PartyLedgerAttribution
 from documents.models import DraftForm
 from purchases.models import Purchase, PurchaseStatus
-from sales.models import Sale, SaleReviewAssignment, SaleReviewReturn, SaleStatus
+from sales.models import Sale, SaleEvidence, SaleReviewAssignment, SaleReviewReturn, SaleStatus
 from security.audit_chain import verify_audit_chain
+from security.models import AuditEvent
 party = Party.objects.get(name="Browser created")
 assert party.name_fa == "ویرایش مرورگر" and party.is_customer and party.is_supplier and party.is_active
 for model, name in [(Category, "Browser category"), (UnitOfMeasure, "Browser unit")]:
@@ -178,6 +180,12 @@ assert returned.submitted_by.username == "browser-accountant"
 assert returned.submitted_at < returned.returned_at < sale.submitted_at
 assert returned.reason == "قیمت واحد سند را با توافق مشتری برابر کنید."
 assert returned.submitted_snapshot["lines"][0]["unit_price"] == "24.5678"
+invoice = SaleEvidence.objects.get(sale=sale)
+assert invoice.kind == "INVOICE" and invoice.version == assignment.version
+assert invoice.filename == "فاکتور فروش نمونه.pdf"
+assert hashlib.sha256(bytes(invoice.content)).hexdigest() == invoice.sha256
+assert AuditEvent.objects.filter(entity="SaleEvidence", entity_id=str(invoice.pk), action="ACCESS_GRANTED",
+                                 user__username="browser-reviewer").exists()
 assert sale.lines.get().unit == product.primary_uom and str(sale.lines.get().unit_price) == "25.5000"
 assert DraftForm.objects.count() == 2
 assert DraftForm.objects.filter(purchase=purchase, completed_at__isnull=False).exists()

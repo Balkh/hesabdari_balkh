@@ -51,13 +51,14 @@ export async function post<T>(path: string, input: object, signal?: AbortSignal,
   method: "POST" | "PATCH" | "PUT" = "POST", idempotencyKey?: string): Promise<T> {
   await request("/security/csrf/", { signal });
   signal?.throwIfAborted();
+  const multipart = input instanceof FormData;
   return request<T>(path, {
     method, signal,
     headers: {
-      "Content-Type": "application/json", "X-CSRFToken": csrfToken(),
+      ...(multipart ? {} : { "Content-Type": "application/json" }), "X-CSRFToken": csrfToken(),
       ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}),
     },
-    body: JSON.stringify(input),
+    body: multipart ? input : JSON.stringify(input),
   });
 }
 

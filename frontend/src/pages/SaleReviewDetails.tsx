@@ -3,13 +3,15 @@ import { Button } from "../components";
 import { draftReferenceName } from "../components/DraftReferenceDialog";
 import { draftLabels } from "../i18n/drafts";
 import { translations, type Language } from "../i18n/translations";
-import type { DraftDocument, SaleSubmission } from "../services/draftApi";
+import type { DraftDocument, SaleEvidenceKind, SaleSubmission } from "../services/draftApi";
 import { fieldStyle, stackStyle } from "../theme/sharedStyles";
 import { displayDraftDate, type DraftValues } from "./draftForm";
+import { SaleEvidencePanel } from "./SaleEvidencePanel";
 
-export function SaleReviewDetails({ document, submission, values, language, onSource, onAssign, onReturn, busy }: {
+export function SaleReviewDetails({ document, submission, values, language, onSource, onAssign, onReturn, onAttach, busy }: {
   document: DraftDocument; submission: SaleSubmission; values: DraftValues; language: Language; onSource: () => void;
-  onAssign?: (reviewer: string, reason: string) => void; onReturn?: (reason: string) => void; busy?: boolean;
+  onAssign?: (reviewer: string, reason: string) => void; onReturn?: (reason: string) => void;
+  onAttach?: (kind: SaleEvidenceKind, file: File) => void; busy: boolean;
 }) {
   const t = translations[language], d = draftLabels[language];
   const lineHeading = useId();
@@ -35,6 +37,8 @@ export function SaleReviewDetails({ document, submission, values, language, onSo
       <div><dt>{d.totalDiscount}</dt><dd><bdi>{submission.total_discount}</bdi></dd></div>
       <div className="review-total"><dt>{d.total}</dt><dd><bdi dir="ltr">{submission.total} <small>{document.currency_code}</small></bdi></dd></div>
     </dl>
+    <SaleEvidencePanel key={submission.evidence.files[0]?.id} saleId={document.id} evidence={submission.evidence} language={language}
+      assignedOnly={!!submission.assignment} onAttach={onAttach} busy={busy} />
     <div className="review-layout">
       <div className="review-commercial">
         <dl className="review-facts">
