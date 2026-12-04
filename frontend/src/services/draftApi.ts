@@ -9,8 +9,13 @@ export type FormSummary = {
 export type SavedForm = FormSummary & {
   form: Record<string, unknown>; can_edit: boolean; can_complete: boolean; references: Record<string, ReferenceOption>;
 };
-export type DocumentSummary = { id: number; document_number: string; document_date: string; currency_code: string };
-export type DraftDocument = DocumentSummary & { edit_fields?: Record<string, unknown>; references: Record<string, ReferenceOption> };
+export type DocumentSummary = {
+  id: number; document_number: string; document_date: string; currency_code: string; status: "DRAFT" | "SUBMITTED";
+};
+export type DraftDocument = DocumentSummary & {
+  edit_fields?: Record<string, unknown>; review_fields?: Record<string, unknown>; review_version?: string;
+  references: Record<string, ReferenceOption>;
+};
 
 const paths = { purchases: "/purchases/", sales: "/sales/" };
 
@@ -42,11 +47,13 @@ function checkedForm(data: unknown): FormSummary {
   };
 }
 
-function checkedDocument(data: unknown): DocumentSummary {
+function checkedDocument(data: unknown, expectedStatus?: DocumentSummary["status"]): DocumentSummary {
   const row = responseRecord(data);
-  if (!positiveId(row.id) || row.status !== "DRAFT" || typeof row.document_number !== "string" ||
+  if (!positiveId(row.id) || (row.status !== "DRAFT" && row.status !== "SUBMITTED") ||
+      (expectedStatus && row.status !== expectedStatus) || typeof row.document_number !== "string" ||
       typeof row.document_date !== "string" || typeof row.currency_code !== "string") invalidResponse();
-  return { id: row.id, document_number: row.document_number, document_date: row.document_date, currency_code: row.currency_code };
+  return { id: row.id, status: row.status, document_number: row.document_number,
+    document_date: row.document_date, currency_code: row.currency_code };
 }
 
 function checkedReferences(data: unknown): Record<string, ReferenceOption> {
@@ -77,14 +84,23 @@ export async function getDraftForm(domain: DraftDomain, id: number, signal?: Abo
 
 export async function getDraftDocuments(domain: DraftDomain, query: Query, signal?: AbortSignal) {
   const row = responseRecord(await request(paths[domain] + "drafts/" + queryString(query), { signal }));
-  return checkedPage(row, query, checkedDocument);
+  return checkedPage(row, query, item => checkedDocument(item, "DRAFT"));
+}
+
+export async function getSubmittedSales(query: Query, signal?: AbortSignal) {
+  const row = responseRecord(await request(paths.sales + "submitted/" + queryString(query), { signal }));
+  return checkedPage(row, query, item => checkedDocument(item, "SUBMITTED"));
 }
 
 export async function getDraftDocument(domain: DraftDomain, id: number, signal?: AbortSignal): Promise<DraftDocument> {
   const row = responseRecord(await request(objectPath(paths[domain] + "drafts/", id), { signal }));
-  const summary = checkedDocument(row);
-  if (summary.id !== id) invalidResponse();
-  return { ...summary, edit_fields: row.edit_fields === undefined ? undefined : responseRecord(row.edit_fields),
+  const summary = checkedDocument(row, domain === "purchases" ? "DRAFT" : undefined);
+  const version = row.review_version;
+  if (summary.id !== id || (version !== undefined &&
+      (summary.status !== "DRAFT" || typeof version !== "string" || !/^[0-9a-f]{64}$/.test(version)))) invalidResponse();
+  return { ...summary, review_version: version,
+    edit_fields: row.edit_fields === undefined ? undefined : responseRecord(row.edit_fields),
+    review_fields: row.review_fields === undefined ? undefined : responseRecord(row.review_fields),
     references: checkedReferences(row.reference_labels) };
 }
 
@@ -107,6 +123,12 @@ export async function completeDraftForm(domain: DraftDomain, id: number, revisio
 
 export async function editDraftDocument(domain: DraftDomain, id: number, changes: object, key: string, signal: AbortSignal) {
   const row = responseRecord(await post(objectPath(paths[domain] + "drafts/", id), changes, signal, "PATCH", key));
+  if (row.id !== id) invalidResponse();
+}
+
+export async function submitSaleDraft(id: number, version: string, key: string, signal: AbortSignal) {
+  const row = responseRecord(await post(objectPath(paths.sales + "drafts/", id) + "submit/",
+    { version }, signal, "POST", key));
   if (row.id !== id) invalidResponse();
 }
 

@@ -2,10 +2,11 @@
 import hashlib
 import json
 import re
+from contextlib import nullcontext
 from decimal import DecimalException
 
 from django.core.serializers.json import DjangoJSONEncoder
-from django.db import DataError
+from django.db import DataError, transaction
 from django.db.models import F
 from rest_framework import status
 from rest_framework.authentication import SessionAuthentication
@@ -60,7 +61,8 @@ def save_draft_once(request, input_class, service, *, operation, success_status,
 
 
 def draft_document_views(*, domain, model, draft_status, target_kind, date_field, detail_fields,
-                         create, create_input, update=None, update_input=None, edit_fields=None):
+                         create, create_input, update=None, update_input=None, edit_fields=None,
+                         submitted_status=None, review_version=None, review_fields=None):
     permission_key = f"{domain}.document.view"
     identity_fields = ("id", "document_number", "document_date", "status", "currency_code")
 
@@ -71,8 +73,8 @@ def draft_document_views(*, domain, model, draft_status, target_kind, date_field
     def drafts():
         return model.objects.filter(status=draft_status)
 
-    def draft_projection():
-        return drafts().annotate(
+    def draft_projection(rows):
+        return rows.annotate(
             document_date=F(date_field), currency_code=F("currency__code"),
         )
 
@@ -103,7 +105,7 @@ def draft_document_views(*, domain, model, draft_status, target_kind, date_field
                 operation=create_operation, success_status=status.HTTP_201_CREATED,
             )
         require_non_keeper(request, "KEEPER_DRAFT_DOCUMENT_VIEW_RESTRICTED")
-        rows = draft_projection().order_by("-document_date", "-pk")
+        rows = draft_projection(drafts()).order_by("-document_date", "-pk")
         query = BoundedSearchQuery(data=request.query_params)
         query.is_valid(raise_exception=True)
         params = query.validated_data
@@ -148,15 +150,32 @@ def draft_document_views(*, domain, model, draft_status, target_kind, date_field
                 operation=edit_operation, success_status=status.HTTP_200_OK,
             )
         require_non_keeper(request, "KEEPER_DRAFT_DOCUMENT_VIEW_RESTRICTED")
-        row = draft_projection().filter(pk=pk).values(*identity_fields, *detail_fields).first()
-        if row is None:
-            raise PermissionDenied("You do not have permission to perform this operation.")
-        if edit_fields is not None and HasErpOperation.allows_additional_method(request, "PATCH"):
-            draft = drafts().select_related("currency").filter(pk=pk).first()
-            editable = edit_fields(draft) if draft is not None else None
+        readable = drafts() if submitted_status is None else model.objects.filter(status__in=(draft_status, submitted_status))
+        may_edit = edit_fields is not None and HasErpOperation.allows_additional_method(request, "PATCH")
+        may_submit = review_version is not None and HasErpOperation.allows_projection_for_operation(
+            request, f"{domain}.document.review.submit",
+        )
+        # The token and commercial fields must describe the same version.
+        with transaction.atomic() if may_submit else nullcontext():
+            available = draft_projection(readable).select_related("currency")
+            if may_submit:
+                available = available.select_for_update(of=("self",))
+            draft = available.filter(pk=pk).first()
+            if draft is None:
+                raise PermissionDenied("You do not have permission to perform this operation.")
+            row = {field: getattr(draft, field) for field in (*identity_fields, *detail_fields)}
+            editable = edit_fields(draft) if may_edit and draft.status == draft_status else None
+            version = review_version(draft) if may_submit and draft.status == draft_status else None
             if editable is not None:
                 row["edit_fields"] = editable
                 row["reference_labels"] = draft_reference_labels(request, editable)
+            elif review_fields is not None and (version or (draft.status == submitted_status and (may_edit or may_submit))):
+                snapshot = review_fields(draft)
+                if snapshot is not None:
+                    row["review_fields"] = snapshot
+                    row["reference_labels"] = draft_reference_labels(request, snapshot)
+            if version and ("edit_fields" in row or "review_fields" in row):
+                row["review_version"] = version
         return Response(row)
 
     return collection, detail

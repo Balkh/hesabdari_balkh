@@ -7,7 +7,7 @@ from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
-from accounting.models import JournalEntry
+from accounting.models import JournalEntry, PostedImmutabilityError
 from categories.services import create_category
 from core.models import IdempotencyRecord
 from currencies.models import Currency
@@ -18,8 +18,8 @@ from party_ledger.models import PartyLedgerAttribution
 from products.services import create_product
 from purchases.models import Purchase, PurchaseStatus
 from purchases.services import create_purchase
-from sales.models import PaymentMode, Sale, SaleStatus, SalesChannel
-from sales.services import create_sale
+from sales.models import PaymentMode, Sale, SaleLine, SaleStatus, SalesChannel
+from sales.services import SalesValidationError, create_sale, finalize_sale
 from security.audit_chain import verify_audit_chain
 from security.models import AuditChainHead, AuditEvent, Permission, Role, UserPermissionOverride, UserRoleAssignment
 from security.session_service import register_login_session
@@ -96,7 +96,8 @@ class DraftDocumentApiTests(TestCase):
         before = tuple(model.objects.count() for model in financial_models)
         for domain, draft, terminal, detail_fields in (
             ("purchases", self.purchase, self.posted, {"delivery_mode", "edit_fields", "reference_labels"}),
-            ("sales", self.sale, self.finalized, {"sale_type", "channel", "payment_mode", "edit_fields", "reference_labels"}),
+            ("sales", self.sale, self.finalized,
+             {"sale_type", "channel", "payment_mode", "edit_fields", "reference_labels", "review_version"}),
         ):
             with self.subTest(domain=domain):
                 url = f"/api/v1/{domain}/drafts/"
@@ -126,6 +127,115 @@ class DraftDocumentApiTests(TestCase):
                 self.assertEqual(draft.status, "DRAFT")
         self.assertEqual(tuple(model.objects.count() for model in financial_models), before)
         self.assertTrue(verify_audit_chain()["valid"])
+
+    def test_sale_submission_freezes_the_audited_version_and_lists_it_for_review(self):
+        client, user = self.session("sale-submit", "ACCOUNTANT")
+        draft_route = f"/api/v1/sales/drafts/{self.sale.pk}/"
+        queue = "/api/v1/sales/submitted/"
+        version = client.get(draft_route).data["review_version"]
+        self.assertRegex(version, r"^[0-9a-f]{64}$")
+        models = (JournalEntry, StockMovement, PartyLedgerAttribution)
+        before = tuple(model.objects.count() for model in models)
+        for key in ("submit-sale", "submit-sale", "submit-sale-again"):
+            response = client.post(draft_route + "submit/", {"version": version}, format="json", HTTP_IDEMPOTENCY_KEY=key)
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertEqual(response.data, {"id": self.sale.pk})
+        self.sale.refresh_from_db()
+        self.assertEqual((self.sale.status, self.sale.submitted_by, self.sale.submitted_version),
+                         (SaleStatus.SUBMITTED, user, version))
+        event = AuditEvent.objects.get(entity="Sale", entity_id=str(self.sale.pk), reason="Submitted for review")
+        self.assertEqual(event.user, user)
+        self.assertEqual(event.previous_state["status"], SaleStatus.DRAFT)
+        self.assertEqual(event.new_state["status"], SaleStatus.SUBMITTED)
+        self.assertEqual(event.new_state["submitted_version"], version)
+        self.assertEqual(event.previous_state["lines"], event.new_state["lines"])
+        self.assertEqual(client.get("/api/v1/sales/drafts/").data["results"], [])
+        response = client.get(queue, {"q": "read", "page_size": 1})
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["count"], 1)
+        self.assertEqual(response.data["results"], [{
+            "id": self.sale.pk, "document_number": self.sale.document_number, "document_date": self.sale.sale_date,
+            "status": SaleStatus.SUBMITTED, "currency_code": "AFN", "submitted_at": self.sale.submitted_at,
+        }])
+        self.assertEqual(client.get(queue, {"q": "final"}).data["results"], [])
+        self.assertEqual(client.get(queue, {"page_size": 101}).status_code, 400)
+        detail = client.get(draft_route)
+        self.assertEqual(detail.data["status"], SaleStatus.SUBMITTED)
+        self.assertEqual(detail.data["review_fields"]["lines"][0]["unit_price"], "12.3456")
+        self.assertNotIn("edit_fields", detail.data)
+        self.assertNotIn("review_version", detail.data)
+        self.assertEqual(client.patch(draft_route, {"channel": "RETAIL"}, format="json",
+                                      HTTP_IDEMPOTENCY_KEY="locked-sale").status_code, 403)
+        with self.assertRaises(SalesValidationError):
+            finalize_sale(sale=self.sale, user=user)
+        line = self.sale.lines.get()
+        for change in (
+            lambda: Sale.objects.filter(pk=self.sale.pk).update(channel="RETAIL"),
+            self.sale.delete, lambda: self.sale.save(update_fields=["channel"]),
+            lambda: self.sale.lines.update(unit_price=Decimal("1.00")),
+            self.sale.lines.all().delete, line.delete, line.save,
+            lambda: SaleLine.objects.bulk_create([SaleLine(sale=self.sale)]),
+        ):
+            with self.assertRaises(PostedImmutabilityError):
+                change()
+        self.assertEqual(tuple(model.objects.count() for model in models), before)
+        self.assertTrue(verify_audit_chain()["valid"])
+
+    def test_sale_submission_rejects_stale_versions_and_rolls_back_failed_audit(self):
+        client, _ = self.session("sale-submit-stale", "ACCOUNTANT")
+        draft = f"/api/v1/sales/drafts/{self.sale.pk}/"
+        route = draft + "submit/"
+        first_version = client.get(draft).data["review_version"]
+        edit = client.patch(draft, {"channel": "RETAIL"}, format="json", HTTP_IDEMPOTENCY_KEY="edit-prior-to-submit")
+        self.assertEqual(edit.status_code, 200, edit.data)
+        options = {"format": "json", "HTTP_IDEMPOTENCY_KEY": "review-retry"}
+        self.assertEqual(client.post(route, {"version": first_version}, **options).status_code, 409)
+        version = client.get(draft).data["review_version"]
+        self.assertNotEqual(version, first_version)
+        self.assertEqual(client.post(route, {"version": version, "status": "FINALIZED"}, **options).status_code, 400)
+        self.assertEqual(client.post(route, {"version": version + "\n"}, **options).status_code, 400)
+        self.assertEqual(client.post(route, {"version": version}, format="json").status_code, 400)
+        keys = IdempotencyRecord.objects.count()
+        with patch.object(AuditChainHead, "save", side_effect=RuntimeError("fixture audit rollback")):
+            self.assertEqual(client.post(route, {"version": version}, **options).status_code, 500)
+        self.sale.refresh_from_db()
+        self.assertEqual(self.sale.status, SaleStatus.DRAFT)
+        self.assertIsNone(self.sale.submitted_at)
+        self.assertEqual(IdempotencyRecord.objects.count(), keys)
+        self.assertEqual(client.post(route, {"version": version}, **options).status_code, 200)
+        self.assertTrue(verify_audit_chain()["valid"])
+
+    def test_sale_review_permissions_and_required_validation_are_independent_of_editing(self):
+        client, user = self.session("sale-review-only", "ACCOUNTANT")
+        draft = f"/api/v1/sales/drafts/{self.sale.pk}/"
+        route = draft + "submit/"
+        options = {"format": "json", "HTTP_IDEMPOTENCY_KEY": "review-validation"}
+        UserPermissionOverride.objects.create(
+            user=user, permission=Permission.objects.get(key="sales.document.edit_draft"), effect="DENY",
+        )
+        detail = client.get(draft)
+        version = detail.data["review_version"]
+        self.assertNotIn("edit_fields", detail.data)
+        self.assertIn("review_fields", detail.data)
+        csrf_client = APIClient(enforce_csrf_checks=True)
+        csrf_client.cookies = client.cookies
+        self.assertEqual(csrf_client.post(route, {"version": version}, **options).status_code, 403)
+        Sale.objects.filter(pk=self.sale.pk).update(total=Decimal("0.00"))
+        version = client.get(draft).data["review_version"]
+        self.assertEqual(client.post(route, {"version": version}, **options).status_code, 400)
+        UserPermissionOverride.objects.create(
+            user=user, permission=Permission.objects.get(key="sales.document.submit"), effect="DENY",
+        )
+        self.assertNotIn("review_version", client.get(draft).data)
+        self.assertNotIn("review_fields", client.get(draft).data)
+        self.assertEqual(client.post(route, {"version": version}, **options).status_code, 403)
+        self.assertEqual(client.get("/api/v1/sales/submitted/").status_code, 200)
+        keeper, user = self.session("sale-review-keeper", "WAREHOUSE_KEEPER")
+        UserRoleAssignment.objects.create(user=user, role=Role.objects.get(code="ACCOUNTANT"))
+        self.assertEqual(keeper.get("/api/v1/sales/submitted/").status_code, 403)
+        self.assertEqual(keeper.post(route, {"version": version}, **options).status_code, 403)
+        self.sale.refresh_from_db()
+        self.assertEqual(self.sale.status, SaleStatus.DRAFT)
 
     def test_ordered_pagination_and_strict_query(self):
         client, _ = self.session("draft-page", "ACCOUNTANT")

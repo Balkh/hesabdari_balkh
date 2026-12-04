@@ -43,6 +43,10 @@ class SaleDraftPatch(SaleDraftInput):
 def sale_draft_edit_fields(sale):
     if not can_edit_ordinary_sale_draft(sale):
         return None
+    return sale_commercial_fields(sale)
+
+
+def sale_commercial_fields(sale):
     lines = list(sale.lines.values(
         "id", "product_id", "unit_id", "quantity", "unit_price", "discount",
     )[:MAX_DRAFT_LINES + 1])

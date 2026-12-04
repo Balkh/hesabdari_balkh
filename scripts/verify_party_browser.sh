@@ -144,7 +144,8 @@ assert purchase.status == PurchaseStatus.DRAFT and purchase.supplier.name == "Br
 assert purchase.warehouse == warehouse and purchase.description == "Reviewed purchase draft"
 assert str(purchase.lines.get().unit_price) == "12.3456"
 sale = Sale.objects.get()
-assert sale.status == SaleStatus.DRAFT and sale.customer == party
+assert sale.status == SaleStatus.SUBMITTED and sale.customer == party
+assert sale.submitted_by.username == "browser-accountant" and sale.submitted_at and len(sale.submitted_version) == 64
 assert sale.lines.get().unit == product.primary_uom and str(sale.lines.get().unit_price) == "24.5678"
 assert DraftForm.objects.count() == 2
 assert DraftForm.objects.filter(purchase=purchase, completed_at__isnull=False).exists()

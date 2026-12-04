@@ -16,6 +16,7 @@ from customer_custody.services import create_ownership_entitlement, custody_bala
 from party_ledger.services import attribute_journal_line
 from parties.services import resolve_party
 from products.services import resolve_product
+from security.audit_chain import canonical_json_bytes
 from uom.models import UnitOfMeasure
 from warehouses.services import resolve_warehouse
 from security.models import AuditAction
@@ -36,6 +37,10 @@ COGS_ACCOUNT = "5100"
 
 
 class SalesValidationError(ValueError):
+    pass
+
+
+class SaleReviewConflict(RuntimeError):
     pass
 
 
@@ -174,6 +179,14 @@ def _sale_line_values(row):
     }
 
 
+def _review_version(sale, snapshot):
+    return hashlib.sha256(canonical_json_bytes({
+        "sale_id": sale.pk,
+        "document_number": sale.document_number,
+        "snapshot": snapshot,
+    })).hexdigest()
+
+
 def _check_audit_snapshot(check):
     return {
         "status": check.status, "sale_id": check.sale_id, "sale_line_id": check.sale_line_id,
@@ -244,6 +257,58 @@ def can_edit_ordinary_sale_draft(sale):
             | models.Q(transit_allocation__isnull=False)
         ).exists()
     )
+
+
+def sale_review_version(sale):
+    if can_edit_ordinary_sale_draft(sale):
+        return _review_version(sale, _sale_audit_snapshot(sale))
+    return None
+
+
+@transaction.atomic
+def submit_sale_for_review(sale, *, version, user):
+    actor = _actor(user)
+    if actor is None:
+        raise SalesValidationError("An authenticated submitter is required.")
+    current = Sale.objects.select_for_update().get(pk=getattr(sale, "pk", sale))
+    if current.status == SaleStatus.SUBMITTED and current.submitted_version == version:
+        return current
+    if not can_edit_ordinary_sale_draft(current):
+        raise SaleReviewConflict("Only ordinary sales still in draft can enter review.")
+    before = _sale_audit_snapshot(current)
+    if version != _review_version(current, before):
+        raise SaleReviewConflict("The draft changed. Reload it before submitting for review.")
+
+    _customer(current.customer)
+    day = _date(current.sale_date)
+    currency = _currency(current.currency.code)
+    _rate(currency, current.exchange_rate, current.rate_date, day)
+    SalesChannel(current.channel)
+    PaymentMode(current.payment_mode)
+    original_lines = before["lines"]
+    rows = _line_rows([{
+        "product": line["product_id"], "unit": line["unit_id"], "quantity": line["quantity"],
+        "unit_price": line["unit_price"], "discount": line["discount"],
+    } for line in original_lines])
+    if any(line["line_total"] != row["gross"] or line["net_total"] != row["net"]
+           for line, row in zip(original_lines, rows, strict=True)):
+        raise SalesValidationError("Sale line amounts are inconsistent.")
+    if any(getattr(current, field) != amount for field, amount in _sale_totals(rows).items()):
+        raise SalesValidationError("Sale totals are inconsistent.")
+
+    current.status = SaleStatus.SUBMITTED
+    current.submitted_by = actor
+    current.submitted_at = timezone.now()
+    current.submitted_version = version
+    current.save(update_fields=["status", "submitted_by", "submitted_at", "submitted_version"])
+    after = {**before, "status": current.status, "submitted_by_id": actor.pk,
+             "submitted_at": current.submitted_at, "submitted_version": version}
+    record_audit_event(
+        user=actor, action=AuditAction.UPDATE, entity="Sale", entity_id=current.pk,
+        reference=current.document_number, reason="Submitted for review",
+        previous_state=before, new_state=after,
+    )
+    return current
 
 
 _UNCHANGED_RATE = object()

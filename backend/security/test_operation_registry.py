@@ -95,7 +95,7 @@ class OperationSpecValidationTests(SimpleTestCase):
         self.assertEqual(operation.target_source, TARGET_URL_KWARG)
         self.assertEqual(operation.target_kwarg, "user_id")
 
-    def test_mounted_route_inventory_has_sixty_eight_unique_operations(self):
+    def test_mounted_route_inventory_has_seventy_unique_operations(self):
         expected = {
             "security.me.retrieve",
             "security.auth.logout_own",
@@ -131,6 +131,8 @@ class OperationSpecValidationTests(SimpleTestCase):
             "sales.document.drafts.retrieve",
             "sales.document.drafts.create",
             "sales.document.drafts.edit",
+            "sales.document.review.submit",
+            "sales.document.review.list",
             "sales.document.draft_forms.list",
             "sales.document.draft_forms.create",
             "sales.document.draft_forms.retrieve",
@@ -167,7 +169,7 @@ class OperationSpecValidationTests(SimpleTestCase):
             "products.product.object.set_active",
         }
         self.assertEqual(set(OPERATION_SPECS), expected)
-        self.assertEqual(len(OPERATION_SPECS), 68)
+        self.assertEqual(len(OPERATION_SPECS), 70)
 
     def test_shared_permission_key_can_have_distinct_collection_and_object_operations(self):
         collection = OPERATION_SPECS["purchases.landedcost.collection.list"]

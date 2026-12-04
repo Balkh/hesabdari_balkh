@@ -347,7 +347,20 @@ try {
   await screenshot('sale-draft-fa-mobile');
   await call('Emulation.clearDeviceMetricsOverride');
   await clickText('English');
-  console.log('REAL DRAFT BROWSER PASS: partial resume, scoped references, purchase and sale draft creation and edits.');
+  await clickText('Submit for review');
+  await waitText('Sale submitted for review.');
+  await until(() => evaluate('Array.from(document.querySelectorAll("button[aria-pressed=true]")).some(' +
+    'button => button.textContent.trim() === "Submitted for review")'), 'the review queue is active');
+  await waitText('24.5678');
+  const submittedNumber = await evaluate('document.querySelector("h3").textContent.trim()');
+  assert.match(submittedNumber, /^SI-/);
+  assert.equal(await evaluate('Array.from(document.querySelectorAll("button")).some(' +
+    'button => ["Save document changes", "Submit for review"].includes(button.textContent.trim()))'), false);
+  await clickText('Cancel');
+  await clickText('Open document');
+  await waitText('24.5678');
+  assert.equal(await evaluate('document.querySelector("h3").textContent.trim()'), submittedNumber);
+  console.log('REAL DRAFT BROWSER PASS: partial resume, scoped references, draft creation and edits, and locked sale submission.');
   await clickText('Sign out');
   await waitText('Sign in');
   assert.equal(await evaluate('document.body.innerText.includes("Browser created")'), false);

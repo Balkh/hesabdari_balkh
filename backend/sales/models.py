@@ -23,7 +23,46 @@ class SaleType(models.TextChoices):
 
 class SaleStatus(models.TextChoices):
     DRAFT = "DRAFT", "Draft"
+    SUBMITTED = "SUBMITTED", "Submitted for review"
     FINALIZED = "FINALIZED", "Finalized"
+
+
+_SALE_LOCKED_STATES = (SaleStatus.SUBMITTED, SaleStatus.FINALIZED)
+
+
+class SaleQuerySet(models.QuerySet):
+    def update(self, **kwargs):
+        if "status" in kwargs or self.filter(status__in=_SALE_LOCKED_STATES).exists():
+            raise PostedImmutabilityError("Sale workflow state and locked sales require the domain service")
+        return super().update(**kwargs)
+
+    def delete(self):
+        if self.filter(status__in=_SALE_LOCKED_STATES).exists():
+            raise PostedImmutabilityError("Submitted or finalized sales cannot be deleted")
+        return super().delete()
+
+
+class SaleLineQuerySet(models.QuerySet):
+    def bulk_create(self, objs, *args, **kwargs):
+        objs = list(objs)
+        parents = models.Q(pk__in={obj.sale_id for obj in objs}) | models.Q(lines__pk__in={obj.pk for obj in objs})
+        if Sale.objects.filter(parents, status__in=_SALE_LOCKED_STATES).exists():
+            raise PostedImmutabilityError("Lines cannot be added to submitted or finalized sales")
+        return super().bulk_create(objs, *args, **kwargs)
+
+    def update(self, **kwargs):
+        target = kwargs.get("sale_id", kwargs.get("sale"))
+        if (self.filter(sale__status__in=_SALE_LOCKED_STATES).exists()
+                or (target is not None and Sale.objects.filter(
+                    pk=getattr(target, "pk", target), status__in=_SALE_LOCKED_STATES,
+                ).exists())):
+            raise PostedImmutabilityError("Lines of submitted or finalized sales cannot be changed")
+        return super().update(**kwargs)
+
+    def delete(self):
+        if self.filter(sale__status__in=_SALE_LOCKED_STATES).exists():
+            raise PostedImmutabilityError("Lines of submitted or finalized sales cannot be deleted")
+        return super().delete()
 
 
 class CheckStatus(models.TextChoices):
@@ -47,20 +86,35 @@ class Sale(models.Model):
     status = models.CharField(max_length=10, choices=SaleStatus.choices, default=SaleStatus.DRAFT)
     journal_entry = models.ForeignKey("accounting.JournalEntry", null=True, blank=True, on_delete=models.PROTECT, related_name="sales")
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="sales_created")
+    submitted_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="sales_submitted")
+    submitted_at = models.DateTimeField(null=True, blank=True)
+    submitted_version = models.CharField(max_length=64, blank=True, default="")
     finalized_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
+    objects = SaleQuerySet.as_manager()
+
     class Meta:
         ordering = ["sale_date", "document_number"]
+        constraints = [
+            models.CheckConstraint(
+                condition=~models.Q(status=SaleStatus.SUBMITTED) | (
+                    models.Q(submitted_by__isnull=False, submitted_at__isnull=False,
+                             journal_entry__isnull=True, finalized_at__isnull=True)
+                    & ~models.Q(submitted_version="")
+                ),
+                name="submitted_sale_requires_review_snapshot",
+            ),
+        ]
 
     def save(self, *args, **kwargs):
-        if self.pk is not None and Sale.objects.filter(pk=self.pk, status=SaleStatus.FINALIZED).exists():
-            raise PostedImmutabilityError("Finalized sales are immutable")
+        if self.pk is not None and Sale.objects.filter(pk=self.pk, status__in=_SALE_LOCKED_STATES).exists():
+            raise PostedImmutabilityError("Submitted or finalized sales are immutable")
         return super().save(*args, **kwargs)
 
     def delete(self, *args, **kwargs):
-        if self.pk is not None and Sale.objects.filter(pk=self.pk, status=SaleStatus.FINALIZED).exists():
-            raise PostedImmutabilityError("Finalized sales cannot be deleted")
+        if self.pk is not None and Sale.objects.filter(pk=self.pk, status__in=_SALE_LOCKED_STATES).exists():
+            raise PostedImmutabilityError("Submitted or finalized sales cannot be deleted")
         return super().delete(*args, **kwargs)
 
 
@@ -75,18 +129,23 @@ class SaleLine(models.Model):
     net_total = models.DecimalField(max_digits=20, decimal_places=2)
     transit_lot = models.ForeignKey("goods_in_transit.GoodsInTransitLot", null=True, blank=True, on_delete=models.PROTECT, related_name="sale_lines")
 
+    objects = SaleLineQuerySet.as_manager()
+
     class Meta:
         ordering = ["id"]
         constraints = [models.CheckConstraint(condition=models.Q(quantity__gt=0), name="sale_line_qty_gt0")]
 
     def save(self, *args, **kwargs):
-        if self.sale_id and Sale.objects.filter(pk=self.sale_id, status=SaleStatus.FINALIZED).exists():
-            raise PostedImmutabilityError("Finalized sale lines are immutable")
+        parents = models.Q(pk=self.sale_id)
+        if self.pk is not None:
+            parents |= models.Q(lines__pk=self.pk)
+        if Sale.objects.filter(parents, status__in=_SALE_LOCKED_STATES).exists():
+            raise PostedImmutabilityError("Lines of submitted or finalized sales are immutable")
         return super().save(*args, **kwargs)
 
     def delete(self, *args, **kwargs):
-        if self.sale_id and Sale.objects.filter(pk=self.sale_id, status=SaleStatus.FINALIZED).exists():
-            raise PostedImmutabilityError("Finalized sale lines cannot be deleted")
+        if self.pk and SaleLine.objects.filter(pk=self.pk, sale__status__in=_SALE_LOCKED_STATES).exists():
+            raise PostedImmutabilityError("Lines of submitted or finalized sales cannot be deleted")
         return super().delete(*args, **kwargs)
 
 

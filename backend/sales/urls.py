@@ -5,9 +5,10 @@ from documents.draft_form_views import draft_form_views
 from documents.models import DraftFormKind
 from security.operation_registry import BINDING_TARGET_SALE
 
-from .draft_inputs import SaleDraftInput, SaleDraftPatch, sale_draft_edit_fields
+from . import review_views
+from .draft_inputs import SaleDraftInput, SaleDraftPatch, sale_commercial_fields, sale_draft_edit_fields
 from .models import Sale, SaleStatus
-from .services import create_sale, update_sale_draft
+from .services import create_sale, sale_review_version, update_sale_draft
 
 draft_collection, draft_detail = draft_document_views(
     domain="sales", model=Sale, draft_status=SaleStatus.DRAFT,
@@ -15,6 +16,7 @@ draft_collection, draft_detail = draft_document_views(
     detail_fields=("sale_type", "channel", "payment_mode"),
     create=create_sale, create_input=SaleDraftInput,
     update=update_sale_draft, update_input=SaleDraftPatch, edit_fields=sale_draft_edit_fields,
+    submitted_status=SaleStatus.SUBMITTED, review_version=sale_review_version, review_fields=sale_commercial_fields,
 )
 
 form_collection, form_detail, form_complete, form_currencies = draft_form_views(
@@ -28,4 +30,6 @@ urlpatterns = [
     path("draft-forms/<int:pk>/complete/", form_complete, name="sale-draft-form-complete"),
     path("drafts/", draft_collection, name="sale-draft-collection"),
     path("drafts/<int:pk>/", draft_detail, name="sale-draft-detail"),
+    path("drafts/<int:pk>/submit/", review_views.submit, name="sale-submit-for-review"),
+    path("submitted/", review_views.submitted_sales, name="submitted-sales"),
 ]
