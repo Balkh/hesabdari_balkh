@@ -24,13 +24,19 @@ class SaleType(models.TextChoices):
 class SaleStatus(models.TextChoices):
     DRAFT = "DRAFT", "Draft"
     SUBMITTED = "SUBMITTED", "Submitted for review"
+    RETURNED = "RETURNED", "Returned for correction"
     FINALIZED = "FINALIZED", "Finalized"
 
 
+EDITABLE_SALE_STATUSES = (SaleStatus.DRAFT, SaleStatus.RETURNED)
 _SALE_LOCKED_STATES = (SaleStatus.SUBMITTED, SaleStatus.FINALIZED)
 
 
 class SaleQuerySet(models.QuerySet):
+    def _return_submitted_version(self, *, pk, version):
+        submitted = self.filter(pk=pk, status=SaleStatus.SUBMITTED, submitted_version=version)
+        return super(SaleQuerySet, submitted).update(status=SaleStatus.RETURNED)
+
     def update(self, **kwargs):
         if "status" in kwargs or self.filter(status__in=_SALE_LOCKED_STATES).exists():
             raise PostedImmutabilityError("Sale workflow state and locked sales require the domain service")
@@ -98,7 +104,7 @@ class Sale(models.Model):
         ordering = ["sale_date", "document_number"]
         constraints = [
             models.CheckConstraint(
-                condition=~models.Q(status=SaleStatus.SUBMITTED) | (
+                condition=~models.Q(status__in=(SaleStatus.SUBMITTED, SaleStatus.RETURNED)) | (
                     models.Q(submitted_by__isnull=False, submitted_at__isnull=False,
                              journal_entry__isnull=True, finalized_at__isnull=True)
                     & ~models.Q(submitted_version="")
@@ -118,18 +124,33 @@ class Sale(models.Model):
         return super().delete(*args, **kwargs)
 
 
-class SaleReviewAssignmentQuerySet(models.QuerySet):
+class SaleReviewHistoryQuerySet(models.QuerySet):
     def bulk_create(self, objs, *args, **kwargs):
-        raise PostedImmutabilityError("Create sale review assignments through the domain service")
+        raise PostedImmutabilityError("Create sale review history through the domain service")
 
     def update(self, **kwargs):
-        raise PostedImmutabilityError("Sale review assignments are immutable")
+        raise PostedImmutabilityError("Sale review history is immutable")
 
     def delete(self):
-        raise PostedImmutabilityError("Sale review assignments cannot be deleted")
+        raise PostedImmutabilityError("Sale review history cannot be deleted")
 
 
-class SaleReviewAssignment(models.Model):
+class SaleReviewHistory(models.Model):
+    objects = SaleReviewHistoryQuerySet.as_manager()
+
+    class Meta:
+        abstract = True
+
+    def save(self, *args, **kwargs):
+        if self.pk is not None:
+            raise PostedImmutabilityError("Sale review history is immutable")
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise PostedImmutabilityError("Sale review history cannot be deleted")
+
+
+class SaleReviewAssignment(SaleReviewHistory):
     sale = models.ForeignKey(Sale, on_delete=models.PROTECT, related_name="review_assignments")
     version = models.CharField(max_length=64)
     reviewer = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="assigned_sale_reviews")
@@ -137,19 +158,17 @@ class SaleReviewAssignment(models.Model):
     assigned_at = models.DateTimeField(auto_now_add=True)
     reason = models.CharField(max_length=500)
 
-    objects = SaleReviewAssignmentQuerySet.as_manager()
-
     class Meta:
         ordering = ["-id"]
         indexes = [models.Index(fields=["sale", "version", "-id"], name="sale_review_version_latest")]
 
-    def save(self, *args, **kwargs):
-        if self.pk is not None:
-            raise PostedImmutabilityError("Sale review assignments are immutable")
-        return super().save(*args, **kwargs)
-
-    def delete(self, *args, **kwargs):
-        raise PostedImmutabilityError("Sale review assignments cannot be deleted")
+class SaleReviewReturn(SaleReviewHistory):
+    assignment = models.OneToOneField(SaleReviewAssignment, on_delete=models.PROTECT, related_name="returned_review")
+    submitted_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    submitted_at = models.DateTimeField()
+    returned_at = models.DateTimeField(auto_now_add=True)
+    reason = models.CharField(max_length=500)
+    submitted_snapshot = models.JSONField()
 
 
 class SaleLine(models.Model):

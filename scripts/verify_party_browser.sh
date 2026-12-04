@@ -150,7 +150,7 @@ from inventory.models import StockMovement
 from party_ledger.models import PartyLedgerAttribution
 from documents.models import DraftForm
 from purchases.models import Purchase, PurchaseStatus
-from sales.models import Sale, SaleReviewAssignment, SaleStatus
+from sales.models import Sale, SaleReviewAssignment, SaleReviewReturn, SaleStatus
 from security.audit_chain import verify_audit_chain
 party = Party.objects.get(name="Browser created")
 assert party.name_fa == "ویرایش مرورگر" and party.is_customer and party.is_supplier and party.is_active
@@ -171,9 +171,14 @@ sale = Sale.objects.get()
 assert sale.status == SaleStatus.SUBMITTED and sale.customer == party
 assert sale.submitted_by.username == "browser-accountant" and sale.submitted_at and len(sale.submitted_version) == 64
 assignment = SaleReviewAssignment.objects.get(sale=sale)
-assert assignment.version == sale.submitted_version and assignment.assigned_by.username == "browser-gm"
+assert assignment.version != sale.submitted_version and assignment.assigned_by.username == "browser-gm"
 assert assignment.reviewer.username == "browser-reviewer"
-assert sale.lines.get().unit == product.primary_uom and str(sale.lines.get().unit_price) == "24.5678"
+returned = SaleReviewReturn.objects.get(assignment=assignment)
+assert returned.submitted_by.username == "browser-accountant"
+assert returned.submitted_at < returned.returned_at < sale.submitted_at
+assert returned.reason == "قیمت واحد سند را با توافق مشتری برابر کنید."
+assert returned.submitted_snapshot["lines"][0]["unit_price"] == "24.5678"
+assert sale.lines.get().unit == product.primary_uom and str(sale.lines.get().unit_price) == "25.5000"
 assert DraftForm.objects.count() == 2
 assert DraftForm.objects.filter(purchase=purchase, completed_at__isnull=False).exists()
 source = DraftForm.objects.get(sale=sale, completed_at__isnull=False)

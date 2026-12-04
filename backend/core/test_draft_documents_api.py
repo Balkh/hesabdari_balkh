@@ -19,7 +19,7 @@ from party_ledger.models import PartyLedgerAttribution
 from products.services import create_product
 from purchases.models import Purchase, PurchaseStatus
 from purchases.services import create_purchase
-from sales.models import PaymentMode, Sale, SaleLine, SaleReviewAssignment, SaleStatus, SalesChannel
+from sales.models import PaymentMode, Sale, SaleLine, SaleReviewAssignment, SaleReviewReturn, SaleStatus, SalesChannel
 from sales.services import SalesValidationError, create_sale, finalize_sale
 from security.audit_chain import verify_audit_chain
 from security.models import AuditChainHead, AuditEvent, GMRoleSlot, Permission, Role, RolePermission, UserPermissionOverride, UserRoleAssignment
@@ -76,6 +76,25 @@ class DraftDocumentApiTests(TestCase):
         if register:
             register_login_session(user, client.session.session_key)
         return client, user
+
+    def gm_session(self, username):
+        user = get_user_model().objects.create_user(username=username)
+        slot = GMRoleSlot.objects.get(code="GM")
+        slot.assignment = UserRoleAssignment.objects.create(user=user, role=Role.objects.get(code="GM"))
+        slot.save(update_fields=["assignment", "updated_at"])
+        client = APIClient()
+        client.force_login(user)
+        return client, user, register_login_session(user, client.session.session_key)
+
+    def reviewer_session(self, username):
+        user = get_user_model().objects.create_user(username=username)
+        client = APIClient()
+        client.force_login(user)
+        register_login_session(user, client.session.session_key)
+        grant = UserPermissionOverride.objects.create(
+            user=user, permission=Permission.objects.get(key="sales.document.review"), effect="ALLOW",
+        )
+        return client, user, grant
 
     def purchase_input(self):
         return {
@@ -235,27 +254,12 @@ class DraftDocumentApiTests(TestCase):
         version = writer.get(route).data["review_version"]
         self.assertEqual(writer.post(route + "submit/", {"version": version}, format="json",
                                      HTTP_IDEMPOTENCY_KEY="assignment-submit").status_code, 200)
-        gm_user = get_user_model().objects.create_user(username="assignment-gm")
-        gm_role = UserRoleAssignment.objects.create(user=gm_user, role=Role.objects.get(code="GM"))
-        slot = GMRoleSlot.objects.get(code="GM")
-        slot.assignment = gm_role
-        slot.save(update_fields=["assignment", "updated_at"])
-        gm = APIClient()
-        gm.force_login(gm_user)
-        gm_session = register_login_session(gm_user, gm.session.session_key)
+        gm, gm_user, gm_session = self.gm_session("assignment-gm")
 
         permission = Permission.objects.get(key="sales.document.review")
         self.assertFalse(RolePermission.objects.filter(permission=permission, role__code="ACCOUNTANT").exists())
-        reviewers = []
-        for name in ("first-sales-reviewer", "second-sales-reviewer"):
-            reviewer = get_user_model().objects.create_user(username=name)
-            client = APIClient()
-            client.force_login(reviewer)
-            register_login_session(reviewer, client.session.session_key)
-            grant = UserPermissionOverride.objects.create(user=reviewer, permission=permission, effect="ALLOW")
-            reviewers.append((client, reviewer, grant))
-        first, first_user, _ = reviewers[0]
-        second, second_user, second_grant = reviewers[1]
+        first, first_user, _ = self.reviewer_session("first-sales-reviewer")
+        second, second_user, second_grant = self.reviewer_session("second-sales-reviewer")
         data = {"version": version, "previous_assignment_id": None, "reviewer_username": first_user.username,
                 "reason": "Review the submitted terms"}
         options = {"format": "json", "HTTP_IDEMPOTENCY_KEY": "assign-first"}
@@ -301,6 +305,102 @@ class DraftDocumentApiTests(TestCase):
         self.assertTrue(AuditEvent.objects.filter(reason="SALE_REVIEW_ASSIGNMENT_REQUIRED", user=first_user).exists())
         self.sale.refresh_from_db()
         self.assertEqual((self.sale.status, self.sale.submitted_version), (SaleStatus.SUBMITTED, version))
+        self.assertFalse(JournalEntry.objects.exists() or StockMovement.objects.exists() or PartyLedgerAttribution.objects.exists())
+        self.assertTrue(verify_audit_chain()["valid"])
+
+    def test_assigned_reviewer_can_return_a_version_and_writer_can_correct_and_resubmit(self):
+        writer, writer_user = self.session("correction-writer", "ACCOUNTANT")
+        previous, previous_user, _ = self.reviewer_session("previous-correction-reviewer")
+        reviewer, reviewer_user, grant = self.reviewer_session("active-correction-reviewer")
+        gm, _, session = self.gm_session("correction-gm")
+        session.mfa_verified_at = timezone.now()
+        session.save(update_fields=["mfa_verified_at"])
+        route = f"/api/v1/sales/drafts/{self.sale.pk}/"
+        assigned = "/api/v1/sales/reviews/"
+        review_url = f"{assigned}{self.sale.pk}/"
+        return_url = review_url + "return/"
+        assign_url = f"/api/v1/sales/submitted/{self.sale.pk}/assign-review/"
+        version = writer.get(route).data["review_version"]
+
+        def post(client, url, data, key):
+            return client.post(url, data, format="json", HTTP_IDEMPOTENCY_KEY=key)
+
+        submitted = post(writer, route + "submit/", {"version": version}, "initial-submission")
+        self.assertEqual(submitted.status_code, 200, submitted.data)
+        self.sale.refresh_from_db()
+        original_time = self.sale.submitted_at
+        assignment = {"version": version, "reason": "Verify the price", "previous_assignment_id": None}
+        old = post(gm, assign_url, {**assignment, "reviewer_username": previous_user.username}, "first-return-fixture")
+        self.assertEqual(old.status_code, 200, old.data)
+        new = post(gm, assign_url, {
+            **assignment, "previous_assignment_id": old.data["id"], "reviewer_username": reviewer_user.username,
+        }, "second-return-fixture")
+        self.assertEqual(new.status_code, 200, new.data)
+        reason = "قیمت واحد را با توافق مشتری برابر کنید."
+        payload = {"version": version, "assignment_id": new.data["id"], "reason": reason}
+        for client in (previous, writer, gm):
+            self.assertEqual(post(client, return_url, payload, "unassigned-return").status_code, 403)
+        self.assertEqual(post(reviewer, return_url, {**payload, "reason": " "}, "empty-return").status_code, 400)
+        self.assertEqual(post(reviewer, return_url, {**payload, "version": "0" * 64}, "stale-version").status_code, 409)
+        self.assertEqual(post(reviewer, return_url, {**payload, "assignment_id": old.data["id"]}, "stale-assignment").status_code, 409)
+        grant.effect = "DENY"
+        grant.save(update_fields=["effect"])
+        self.assertEqual(post(reviewer, return_url, payload, "revoked-return").status_code, 403)
+        grant.effect = "ALLOW"
+        grant.save(update_fields=["effect"])
+
+        with patch.object(AuditChainHead, "save", side_effect=RuntimeError("fixture audit rollback")):
+            self.assertEqual(post(reviewer, return_url, payload, "return-once").status_code, 500)
+        self.sale.refresh_from_db()
+        self.assertEqual(self.sale.status, SaleStatus.SUBMITTED)
+        self.assertFalse(SaleReviewReturn.objects.exists())
+
+        for _ in range(2):
+            response = post(reviewer, return_url, payload, "return-once")
+            self.assertEqual((response.status_code, response.data), (200, {"id": self.sale.pk}))
+        self.assertEqual(post(reviewer, return_url, {**payload, "reason": "Different reason"}, "return-once").status_code, 409)
+        self.assertEqual(post(reviewer, return_url, payload, "another-return").status_code, 403)
+        self.assertEqual(reviewer.get(review_url).status_code, 403)
+        self.assertEqual(reviewer.get(route).status_code, 403)
+        self.assertEqual(reviewer.get(assigned).data["count"], 0)
+        self.assertEqual(writer.get("/api/v1/sales/submitted/").data["count"], 0)
+        row, = writer.get("/api/v1/sales/drafts/").data["results"]
+        self.assertEqual((row["id"], row["status"]), (self.sale.pk, SaleStatus.RETURNED))
+        correction = writer.get(route).data
+        self.assertEqual(correction["returned_review"]["reason"], reason)
+        self.assertEqual(correction["returned_review"]["version"], version)
+        self.assertNotEqual(correction["review_version"], version)
+        self.assertNotIn("submission", correction)
+        record = SaleReviewReturn.objects.get()
+        self.assertEqual((record.submitted_by, record.submitted_at, record.assignment.version),
+                         (writer_user, original_time, version))
+        self.assertEqual(record.submitted_snapshot["total"], "24.69")
+        with self.assertRaises(PostedImmutabilityError):
+            SaleReviewReturn.objects.filter(pk=record.pk).update(reason="overwrite")
+        with self.assertRaises(SalesValidationError):
+            finalize_sale(sale=self.sale, user=writer_user)
+
+        changed_line = {**self.sale_input()["lines"][0], "id": self.sale.lines.get().pk, "unit_price": "15.0000"}
+        options = {"format": "json", "HTTP_IDEMPOTENCY_KEY": "save-correction"}
+        self.assertEqual(writer.patch(route, {"lines": [changed_line]}, **options).status_code, 400)
+        edited = writer.patch(route, {"lines": [changed_line], "correction_version": version}, **options)
+        self.assertEqual(edited.status_code, 200, edited.data)
+        corrected = writer.get(route).data
+        new_version = corrected["review_version"]
+        self.assertNotEqual(new_version, correction["review_version"])
+        self.assertEqual(post(writer, route + "submit/", {"version": version}, "old-submit").status_code, 409)
+        self.assertEqual(post(writer, route + "submit/", {"version": new_version}, "resubmit").status_code, 200)
+        new_detail = writer.get(route).data
+        self.assertEqual(new_detail["submission"]["total"], "30.00")
+        self.assertEqual(new_detail["returned_review"]["version"], version)
+        self.assertEqual(reviewer.get(assigned).data["count"], 0)
+        self.assertEqual(reviewer.get(review_url).status_code, 403)
+        self.assertEqual(gm.get(route).data["submission"]["assign_review"], {"current": None})
+        self.assertEqual(AuditEvent.objects.get(entity="Sale", reason=reason).user, reviewer_user)
+        event = AuditEvent.objects.get(entity="Sale", reason="Resubmitted for review")
+        self.assertEqual((event.previous_state["submitted_version"], event.new_state["submitted_version"]), (version, new_version))
+        record.refresh_from_db()
+        self.assertEqual(record.submitted_snapshot["total"], "24.69")
         self.assertFalse(JournalEntry.objects.exists() or StockMovement.objects.exists() or PartyLedgerAttribution.objects.exists())
         self.assertTrue(verify_audit_chain()["valid"])
 

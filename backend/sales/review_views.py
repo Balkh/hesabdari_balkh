@@ -19,15 +19,16 @@ from security.master_visibility import deny_scope, keeper_limited
 from security.operation_registry import BINDING_TARGET_SALE, OperationSpec, TARGET_URL_KWARG, erp_operations
 from security.permissions import HasErpOperation, IsAuthenticatedForERP, IsGMWithVerifiedMFA, RequireStrictRBAC
 from .draft_inputs import sale_commercial_fields
-from .models import Sale, SaleReviewAssignment, SaleStatus
+from .models import Sale, SaleReviewAssignment, SaleReviewReturn, SaleStatus
 from .services import (
-    SALE_ASSIGN_REVIEW_PERMISSION, SALE_REVIEW_PERMISSION, SaleReviewConflict,
-    assign_sale_reviewer, current_sale_review_assignment, submit_sale_for_review,
+    SALE_ASSIGN_REVIEW_PERMISSION, SALE_REVIEW_PERMISSION, SaleReviewConflict, SaleReviewForbidden,
+    assign_sale_reviewer, current_sale_review_assignment, return_sale_for_correction, submit_sale_for_review,
 )
 
 
 SUBMIT_OPERATION = "sales.document.review.submit"
 ASSIGN_OPERATION = "sales.document.review.assign"
+RETURN_OPERATION = "sales.document.review.return"
 logger = logging.getLogger("core.requests")
 
 
@@ -38,6 +39,11 @@ class SubmissionInput(DraftInput):
 class ReviewAssignmentInput(SubmissionInput):
     reviewer_username = serializers.CharField(max_length=150)
     previous_assignment_id = serializers.IntegerField(min_value=1, max_value=2**63 - 1, allow_null=True)
+    reason = serializers.CharField(max_length=500)
+
+
+class ReviewReturnInput(SubmissionInput):
+    assignment_id = serializers.IntegerField(min_value=1, max_value=2**63 - 1)
     reason = serializers.CharField(max_length=500)
 
 
@@ -70,6 +76,22 @@ def sale_submission_details(request, sale, *, include_source=True):
         if IsGMWithVerifiedMFA().has_permission(request, None):
             details["assign_review"] = {"current": _assignment_details(current_sale_review_assignment(sale))}
     return details
+
+
+def sale_return_details(sale):
+    if not sale.submitted_version:
+        return None
+    returned = SaleReviewReturn.objects.filter(assignment__sale=sale).select_related(
+        "assignment__reviewer",
+    ).order_by("-id").first()
+    if returned is None:
+        return None
+    return {
+        "version": returned.assignment.version,
+        "reviewer": returned.assignment.reviewer.get_username(),
+        "returned_at": returned.returned_at,
+        "reason": returned.reason,
+    }
 
 
 @erp_operations(POST=OperationSpec(
@@ -183,3 +205,27 @@ def assigned_sale_detail(request, pk):
                 "reference_labels": draft_reference_labels(request, fields), "submission": submission,
             })
     deny_scope(request, "SALE_REVIEW_ASSIGNMENT_REQUIRED")
+
+
+@erp_operations(POST=OperationSpec(
+    operation_id=RETURN_OPERATION, permission_key=SALE_REVIEW_PERMISSION,
+    binding_kind="OBJECT", target_kind=BINDING_TARGET_SALE,
+    target_source=TARGET_URL_KWARG, target_kwarg="pk",
+))
+@api_view(["POST"])
+@authentication_classes([SessionAuthentication])
+@parser_classes([JSONParser])
+@permission_classes([IsAuthenticatedForERP, RequireStrictRBAC, HasErpOperation])
+def return_for_correction(request, pk):
+    if keeper_limited(request.user):
+        deny_scope(request, "KEEPER_SALE_REVIEW_RESTRICTED")
+    try:
+        return save_draft_once(
+            request, ReviewReturnInput, lambda values: return_sale_for_correction(pk, user=request.user, **values),
+            pk=pk, operation=RETURN_OPERATION, success_status=status.HTTP_200_OK,
+        )
+    except SaleReviewForbidden:
+        deny_scope(request, "SALE_REVIEW_ASSIGNMENT_REQUIRED")
+    except SaleReviewConflict as exc:
+        return Response({"error": {"code": "sale_review_conflict", "message": str(exc)}},
+                        status=status.HTTP_409_CONFLICT)

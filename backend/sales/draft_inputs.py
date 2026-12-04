@@ -28,9 +28,11 @@ class RemovedSaleDraftLine(DraftInput):
 class SaleDraftPatch(SaleDraftInput):
     lines = RetainedSaleDraftLine(many=True, allow_empty=False, max_length=MAX_DRAFT_LINES)
     removed_lines = RemovedSaleDraftLine(many=True, required=False, max_length=MAX_DRAFT_LINES)
+    correction_version = serializers.RegexField(regex=r"\A[0-9a-f]{64}\Z", trim_whitespace=False,
+                                                max_length=64, required=False)
 
     def validate(self, attrs):
-        if not attrs:
+        if not attrs.keys() - {"correction_version"}:
             raise serializers.ValidationError("At least one editable field is required.")
         required = {"product", "unit", "quantity", "unit_price"}
         if any(required.difference(line) for line in attrs.get("lines", ())):

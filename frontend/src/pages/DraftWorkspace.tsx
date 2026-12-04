@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import { ApiRequestError, invalidResponse } from "../services/api";
 import {
   assignSaleReview, completeDraftForm, editDraftDocument, getAssignedSale, getAssignedSales,
-  getDraftDocument, getDraftDocuments, getDraftForm, getDraftForms, getSubmittedSales, saveDraftForm, submitSaleDraft,
+  getDraftDocument, getDraftDocuments, getDraftForm, getDraftForms, getSubmittedSales, returnSaleReview, saveDraftForm, submitSaleDraft,
 } from "../services/draftApi";
 import type { DocumentFilters, DraftDomain, DraftDocument, SavedForm } from "../services/draftApi";
 import { translations, type Language } from "../i18n/translations";
@@ -28,12 +28,21 @@ type Editor =
       values: DraftValues; baseline: Payload; originOf?: OriginOf }
   | { kind: "document"; document: DraftDocument; values: DraftValues | null; baseline: Payload };
 type Notice = "saved" | "completed" | "edited" | "submittedSuccess" | "invalid" | "conflict" | "denied" | "unavailable" |
-  "uncertain" | "noChange" | "assignmentSaved" | "assignmentInvalid" | "invalidFilters" | "counterpartyDenied";
+  "uncertain" | "noChange" | "assignmentSaved" | "assignmentInvalid" | "invalidFilters" | "counterpartyDenied" |
+  "returnSaved" | "returnInvalid" | "resubmittedSuccess" | "reviewConflict";
 
 function RegisterCell({ label, kind, children }: { label: string; kind?: "identity" | "action"; children: ReactNode }) {
   return <td role="cell" className="register-cell" data-kind={kind} style={cellStyle}>
     <span className="register-cell-label" aria-hidden="true">{label}</span>{children}
   </td>;
+}
+
+function DocumentState({ status, language }: { status: DraftDocument["status"]; language: Language }) {
+  const d = draftLabels[language];
+  const tone = status === "SUBMITTED" ? "done" : status === "RETURNED" ? "returned" : "draft";
+  return <span className="document-state" data-tone={tone}>
+    {status === "SUBMITTED" ? d.submitted : status === "RETURNED" ? d.returned : translations[language].draft}
+  </span>;
 }
 
 export function DraftRoute({ domain, language, access, assignedOnly = false }: {
@@ -177,7 +186,9 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
       if (controller.signal.aborted) return;
       if (denied(error)) { closeEditor(); setNotice("denied"); refreshList(); }
       else if (error instanceof ApiRequestError && error.status === 400) setNotice(invalid);
-      else if (error instanceof ApiRequestError && error.status === 409) setNotice("conflict");
+      else if (error instanceof ApiRequestError && error.status === 409) {
+        setNotice(error.code === "sale_review_conflict" ? "reviewConflict" : "conflict");
+      }
       else setNotice("uncertain");
     } finally {
       mutationRequest.current = null;
@@ -211,9 +222,10 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
     if (!panel.document.edit_fields || !ready || !panel.baseline) { setNotice("invalid"); return; }
     const changes = draftChanges(domain, panel.baseline, payload);
     if (!Object.keys(changes).length) { setNotice("noChange"); return; }
-    const id = panel.document.id;
-    void mutate(JSON.stringify(["document", id, changes]), async (key, signal) => {
-      await editDraftDocument(domain, id, changes, key, signal);
+    const { id, returned_review: correction } = panel.document;
+    const edit = correction ? { ...changes, correction_version: correction.version } : changes;
+    void mutate(JSON.stringify(["document", id, edit]), async (key, signal) => {
+      await editDraftDocument(domain, id, edit, key, signal);
       if (signal.aborted) return;
       setEditor({ kind: "document", document: panel.document, values: null, baseline: null });
       setNotice("edited");
@@ -245,14 +257,14 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
 
   function submitForReview() {
     if (panel?.kind !== "document" || domain !== "sales" || dirty || !ready) return;
-    const { id, review_version: version } = panel.document;
+    const { id, review_version: version, status } = panel.document;
     if (!version) return;
     void mutate(JSON.stringify(["review", id, version]), async (key, signal) => {
       await submitSaleDraft(id, version, key, signal);
       if (signal.aborted) return;
       closeEditor();
       selectTab("submitted");
-      setNotice("submittedSuccess");
+      setNotice(status === "RETURNED" ? "resubmittedSuccess" : "submittedSuccess");
       try {
         const result = await getDraftDocument("sales", id, signal);
         if (!signal.aborted) setEditor(documentPanel(result));
@@ -279,15 +291,31 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
     }, "assignmentInvalid");
   }
 
+  function returnForCorrection(reason: string) {
+    if (panel?.kind !== "document" || !assignedOnly) return;
+    const { id, submission } = panel.document;
+    if (!submission?.assignment) return;
+    const payload = { version: submission.version, assignment_id: submission.assignment.id, reason };
+    void mutate(JSON.stringify(["return-review", id, payload]), async (key, signal) => {
+      await returnSaleReview(id, payload, key, signal);
+      if (signal.aborted) return;
+      closeEditor();
+      refreshList();
+      setNotice("returnSaved");
+    }, "returnInvalid");
+  }
+
   const canSave = panel?.kind === "form" ? !panel.originOf && (panel.saved?.can_edit ?? true) : !!panel?.document.edit_fields && !!panel.values;
   const noticeText = notice === "denied" ? t.denied : notice === "unavailable" ? t.unavailable :
     notice === "uncertain" ? t.partyUncertain : notice === "noChange" ? t.partyNoChange : notice && d[notice];
   const success = notice === "saved" || notice === "completed" || notice === "edited" ||
-    notice === "submittedSuccess" || notice === "noChange" || notice === "assignmentSaved";
+    notice === "submittedSuccess" || notice === "resubmittedSuccess" || notice === "noChange" ||
+    notice === "assignmentSaved" || notice === "returnSaved";
   const document = panel?.kind === "document" ? panel.document : undefined;
   const saved = panel?.kind === "form" ? panel.saved : undefined;
   const originOf = panel?.kind === "form" ? panel.originOf : undefined;
   const submission = document?.submission;
+  const returned = document?.returned_review;
   const stages = [
     { id: "forms", label: d.forms }, { id: "documents", label: d.documents },
     ...(domain === "sales" ? [{ id: "submitted", label: d.submitted } as const] : []),
@@ -343,7 +371,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
             <table role="table" aria-label={stages.find(stage => stage.id === tab)?.label} style={tableStyle}>
             <thead role="rowgroup"><tr role="row">{(list.kind === "forms" ? [d.form, d.updated, t.status, t.details] :
               [t.number, dateLabel, t.currency,
-                ...(list.kind === "submitted" ? [d.submittedOn] : []), t.details])
+                ...(list.kind === "submitted" ? [d.submittedOn] : domain === "sales" ? [t.status] : []), t.details])
               .map(label => <th key={label} role="columnheader" style={cellStyle} scope="col">{label}</th>)}</tr></thead>
             <tbody role="rowgroup">{list.kind === "forms" ? list.value.results.map(row => <tr key={row.id} role="row">
               <RegisterCell label={d.form} kind="identity"><bdi className="register-id">#{row.id}</bdi></RegisterCell>
@@ -358,6 +386,8 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
               <RegisterCell label={t.currency}><bdi>{row.currency_code}</bdi></RegisterCell>
               {list.kind === "submitted" && <RegisterCell label={d.submittedOn}>
                 <bdi>{displayDraftDate(row.submitted_at ?? "", language)}</bdi></RegisterCell>}
+              {list.kind === "documents" && domain === "sales" && <RegisterCell label={t.status}>
+                <DocumentState status={row.status} language={language} /></RegisterCell>}
               <RegisterCell label={t.details} kind="action"><Button variant="secondary" style={noWrapStyle} disabled={busy}
                 onClick={() => void open("document", row.id)} aria-label={d.openDocument + " " + row.document_number}>{d.openDocument}</Button></RegisterCell>
             </tr>)}</tbody>
@@ -386,13 +416,22 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
         </div>
       </div>
       {document && <p className="editor-document-meta">
-        <span className="document-state" data-tone={document.status === "SUBMITTED" ? "done" : "draft"}>
-          {document.status === "SUBMITTED" ? d.submitted : t.draft}</span>
+        <DocumentState status={document.status} language={language} />
         <bdi>{displayDraftDate(document.document_date, language)}</bdi><bdi>{document.currency_code}</bdi>
       </p>}
+      {returned && <aside className="review-return-note" aria-label={d.lastReturn}>
+        <div className="review-return-note-heading">
+          <h4>{d.lastReturn}</h4>
+          <p><bdi>{returned.reviewer}</bdi> · <time dateTime={returned.returned_at}>
+            <bdi>{displayDraftDate(returned.returned_at, language)}</bdi>
+          </time></p>
+        </div>
+        <p dir="auto">{returned.reason}</p>
+      </aside>}
       {panel.values && (document && submission ?
-        <SaleReviewDetails document={document} submission={submission} values={panel.values} language={language}
-          onAssign={assignedOnly ? undefined : assignReviewer} busy={busy} onSource={() => {
+        <SaleReviewDetails key={submission.version} document={document} submission={submission} values={panel.values} language={language}
+          onAssign={assignedOnly ? undefined : assignReviewer} onReturn={assignedOnly ? returnForCorrection : undefined}
+          busy={busy} onSource={() => {
           const form = submission.source_form;
           if (form) void open("form", form.id, { saleId: document.id, revision: form.revision });
         }} /> : <DraftEditor domain={domain} language={language} values={panel.values} onChange={updateEditor}
@@ -402,7 +441,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
           {!originOf && saved?.can_complete && <Button type="button" variant="secondary" disabled={busy || dirty || !ready}
             onClick={complete}>{d.completeForm}</Button>}
           {document?.review_version && <Button type="button" variant="secondary" disabled={busy || dirty || !ready}
-            onClick={submitForReview}>{d.submitSale}</Button>}
+            onClick={submitForReview}>{document.status === "RETURNED" ? d.resubmitSale : d.submitSale}</Button>}
         </>} />)}
       {panel.kind === "form" && canSave && (!saved || (saved.can_complete && (dirty || !ready))) &&
         <p style={helpStyle}>{d.saveBeforeComplete}</p>}

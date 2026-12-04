@@ -62,15 +62,15 @@ def save_draft_once(request, input_class, service, *, operation, success_status,
 
 def draft_document_views(*, domain, model, draft_status, target_kind, date_field, party_field, detail_fields,
                          create, create_input, update=None, update_input=None, edit_fields=None,
-                         submitted_status=None, review_version=None, review_fields=None, submitted_details=None):
+                         submitted_status=None, review_version=None, review_fields=None, submitted_details=None,
+                         correction_status=None, return_details=None):
     permission_key = f"{domain}.document.view"
+    editable_statuses = (draft_status, correction_status) if correction_status else (draft_status,)
+    readable_statuses = (*editable_statuses, submitted_status) if submitted_status else editable_statuses
 
     def require_non_keeper(request, reason):
         if keeper_limited(request.user):
             deny_scope(request, reason)
-
-    def drafts():
-        return model.objects.filter(status=draft_status)
 
     def draft_projection(rows):
         return rows.annotate(
@@ -104,7 +104,8 @@ def draft_document_views(*, domain, model, draft_status, target_kind, date_field
                 operation=create_operation, success_status=status.HTTP_201_CREATED,
             )
         require_non_keeper(request, "KEEPER_DRAFT_DOCUMENT_VIEW_RESTRICTED")
-        return document_register_page(request, drafts(), date_field=date_field, party_field=party_field,
+        return document_register_page(request, model.objects.filter(status__in=editable_statuses),
+                                      date_field=date_field, party_field=party_field,
                                       order=(f"-{date_field}", "-pk"))
 
     target = {"binding_kind": "OBJECT", "target_kind": target_kind,
@@ -127,7 +128,7 @@ def draft_document_views(*, domain, model, draft_status, target_kind, date_field
             require_non_keeper(request, "KEEPER_DRAFT_DOCUMENT_MUTATION_RESTRICTED")
 
             def edit(values):
-                draft = drafts().select_for_update().filter(pk=pk).first()
+                draft = model.objects.select_for_update().filter(pk=pk, status__in=editable_statuses).first()
                 if draft is None:
                     raise PermissionDenied("You do not have permission to perform this operation.")
                 return update(draft, user=request.user, **values)
@@ -137,22 +138,22 @@ def draft_document_views(*, domain, model, draft_status, target_kind, date_field
                 operation=edit_operation, success_status=status.HTTP_200_OK,
             )
         require_non_keeper(request, "KEEPER_DRAFT_DOCUMENT_VIEW_RESTRICTED")
-        readable = drafts() if submitted_status is None else model.objects.filter(status__in=(draft_status, submitted_status))
         may_edit = edit_fields is not None and HasErpOperation.allows_additional_method(request, "PATCH")
         may_submit = review_version is not None and HasErpOperation.allows_projection_for_operation(
             request, f"{domain}.document.review.submit",
         )
-        # The token and commercial fields must describe the same version.
-        with transaction.atomic() if may_submit else nullcontext():
-            available = draft_projection(readable).select_related("currency")
-            if may_submit:
+        # The editable fields and correction or submission token must describe the same version.
+        lock_document = may_submit or (return_details is not None and may_edit)
+        with transaction.atomic() if lock_document else nullcontext():
+            available = draft_projection(model.objects.filter(status__in=readable_statuses)).select_related("currency")
+            if lock_document:
                 available = available.select_for_update(of=("self",))
             draft = available.filter(pk=pk).first()
             if draft is None:
                 raise PermissionDenied("You do not have permission to perform this operation.")
             row = {field: getattr(draft, field) for field in (*REGISTER_FIELDS, *detail_fields)}
-            editable = edit_fields(draft) if may_edit and draft.status == draft_status else None
-            version = review_version(draft) if may_submit and draft.status == draft_status else None
+            editable = edit_fields(draft) if may_edit and draft.status in editable_statuses else None
+            version = review_version(draft) if may_submit and draft.status in editable_statuses else None
             may_inspect_submission = draft.status == submitted_status and (may_edit or may_submit)
             if editable is not None:
                 row["edit_fields"] = editable
@@ -166,6 +167,10 @@ def draft_document_views(*, domain, model, draft_status, target_kind, date_field
                         row["submission"] = submitted_details(request, draft)
             if version and ("edit_fields" in row or "review_fields" in row):
                 row["review_version"] = version
+            if return_details is not None and (editable is not None or version or may_inspect_submission):
+                returned = return_details(draft)
+                if returned is not None:
+                    row["returned_review"] = returned
         return Response(row)
 
     return collection, detail

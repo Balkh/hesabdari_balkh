@@ -1,5 +1,6 @@
 from datetime import date
 import hashlib
+import json
 from decimal import Decimal
 
 from django.contrib.auth import get_user_model
@@ -27,9 +28,9 @@ from security.models import AuditAction
 from security.services import record_audit_event
 
 from .models import (
-    COGSAdjustment, CheckStatus, NegativeCOGSObligation,
+    COGSAdjustment, CheckStatus, EDITABLE_SALE_STATUSES, NegativeCOGSObligation,
     NegativeCOGSReceiptAllocation,
-    PaymentMode, Sale, SaleLine, SaleLineWarehouseAllocation, SaleReviewAssignment, SaleStatus,
+    PaymentMode, Sale, SaleLine, SaleLineWarehouseAllocation, SaleReviewAssignment, SaleReviewReturn, SaleStatus,
     SalesChannel, SaleType, WarehouseCheck, WarehouseCheckReversal,
 )
 
@@ -45,6 +46,10 @@ class SalesValidationError(ValueError):
 
 
 class SaleReviewConflict(RuntimeError):
+    pass
+
+
+class SaleReviewForbidden(RuntimeError):
     pass
 
 
@@ -188,11 +193,15 @@ def _sale_line_values(row):
 
 
 def _review_version(sale, snapshot):
-    return hashlib.sha256(canonical_json_bytes({
+    payload = {
         "sale_id": sale.pk,
         "document_number": sale.document_number,
         "snapshot": snapshot,
-    })).hexdigest()
+    }
+    if sale.status == SaleStatus.RETURNED:
+        # Each correction cycle receives a fresh version, even with identical terms.
+        payload["previous_submitted_version"] = sale.submitted_version
+    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
 
 
 def _check_audit_snapshot(check):
@@ -254,7 +263,7 @@ def create_sale(*, customer, sale_date, currency, channel, payment_mode,
 
 def can_edit_ordinary_sale_draft(sale):
     return (
-        sale.status == SaleStatus.DRAFT
+        sale.status in EDITABLE_SALE_STATUSES
         and sale.sale_type == SaleType.AVAILABLE
         and sale.journal_entry_id is None
         and sale.finalized_at is None
@@ -304,6 +313,7 @@ def submit_sale_for_review(sale, *, version, user):
     if any(getattr(current, field) != amount for field, amount in _sale_totals(rows).items()):
         raise SalesValidationError("Sale totals are inconsistent.")
 
+    previous_version = current.submitted_version
     current.status = SaleStatus.SUBMITTED
     current.submitted_by = actor
     current.submitted_at = timezone.now()
@@ -311,9 +321,12 @@ def submit_sale_for_review(sale, *, version, user):
     current.save(update_fields=["status", "submitted_by", "submitted_at", "submitted_version"])
     after = {**before, "status": current.status, "submitted_by_id": actor.pk,
              "submitted_at": current.submitted_at, "submitted_version": version}
+    if previous_version:
+        before["submitted_version"] = previous_version
     record_audit_event(
         user=actor, action=AuditAction.UPDATE, entity="Sale", entity_id=current.pk,
-        reference=current.document_number, reason="Submitted for review",
+        reference=current.document_number,
+        reason="Resubmitted for review" if previous_version else "Submitted for review",
         previous_state=before, new_state=after,
     )
     return current
@@ -353,18 +366,50 @@ def assign_sale_reviewer(sale, *, version, previous_assignment_id, reviewer_user
     return assignment
 
 
+@transaction.atomic
+def return_sale_for_correction(sale, *, version, assignment_id, reason, user):
+    actor = _actor(user)
+    if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 500:
+        raise SalesValidationError("Enter a return reason of up to 500 characters.")
+    reason = reason.strip()
+    current = Sale.objects.select_for_update().filter(pk=getattr(sale, "pk", sale), status=SaleStatus.SUBMITTED).first()
+    assignment = current_sale_review_assignment(current) if current is not None else None
+    if (actor is None or assignment is None or assignment.reviewer_id != actor.pk
+            or keeper_limited(actor) or not has_live_unscoped_grant(actor, SALE_REVIEW_PERMISSION)):
+        raise SaleReviewForbidden("Only the active assigned reviewer can return a sale.")
+    if current.submitted_version != version or assignment.pk != assignment_id:
+        raise SaleReviewConflict("The review changed. Reload the assigned sale before returning it.")
+
+    returned = SaleReviewReturn.objects.create(
+        assignment=assignment, submitted_by_id=current.submitted_by_id, submitted_at=current.submitted_at,
+        reason=reason, submitted_snapshot=json.loads(canonical_json_bytes(_sale_audit_snapshot(current))),
+    )
+    if not Sale.objects.all()._return_submitted_version(pk=current.pk, version=version):
+        raise SaleReviewConflict("The review changed. Reload the assigned sale before returning it.")
+    before = {"status": current.status, "assignment_id": assignment.pk, "submitted_version": version}
+    record_audit_event(
+        user=actor, action=AuditAction.UPDATE, entity="Sale", entity_id=current.pk,
+        reference=current.document_number, reason=reason, previous_state=before,
+        new_state={**before, "status": SaleStatus.RETURNED, "review_return_id": returned.pk},
+    )
+    current.status = SaleStatus.RETURNED
+    return current
+
+
 _UNCHANGED_RATE = object()
 
 
 @transaction.atomic
 def update_sale_draft(sale, *, customer=None, sale_date=None, currency=None, channel=None,
                       payment_mode=None, rate=_UNCHANGED_RATE, rate_date=_UNCHANGED_RATE,
-                      lines=None, removed_lines=(), user=None):
+                      lines=None, removed_lines=(), correction_version=None, user=None):
     """Recalculate an ordinary draft while preserving identities of retained lines."""
     actor = _actor(user)
     current = Sale.objects.select_for_update().get(pk=getattr(sale, "pk", sale))
     if not can_edit_ordinary_sale_draft(current):
         raise SalesValidationError("Only ordinary drafts without linked stock operations can be edited here.")
+    if (current.submitted_version if current.status == SaleStatus.RETURNED else None) != correction_version:
+        raise SalesValidationError("Reload the sale before saving a correction.")
 
     before = _sale_audit_snapshot(current)
     customer = current.customer if customer is None else _customer(customer)

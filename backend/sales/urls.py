@@ -18,6 +18,7 @@ draft_collection, draft_detail = draft_document_views(
     update=update_sale_draft, update_input=SaleDraftPatch, edit_fields=sale_draft_edit_fields,
     submitted_status=SaleStatus.SUBMITTED, review_version=sale_review_version, review_fields=sale_commercial_fields,
     submitted_details=review_views.sale_submission_details,
+    correction_status=SaleStatus.RETURNED, return_details=review_views.sale_return_details,
 )
 
 form_collection, form_detail, form_complete, form_currencies = draft_form_views(
@@ -36,4 +37,5 @@ urlpatterns = [
     path("submitted/<int:pk>/assign-review/", review_views.assign_review, name="sale-assign-review"),
     path("reviews/", review_views.assigned_sales, name="sales-assigned-for-review"),
     path("reviews/<int:pk>/", review_views.assigned_sale_detail, name="sales-assigned-review-detail"),
+    path("reviews/<int:pk>/return/", review_views.return_for_correction, name="sales-return-for-correction"),
 ]

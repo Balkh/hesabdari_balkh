@@ -501,6 +501,41 @@ try {
   await evaluate('document.querySelector(".draft-editor").scrollIntoView({block:"start"})');
   await screenshot('balkh-assigned-review-dari');
   console.log('REAL SALE ASSIGNMENT PASS: Jalali and customer search, MFA-confirmed GM assignment, and independent reviewer queue.');
+
+  const returnReason = 'قیمت واحد سند را با توافق مشتری برابر کنید.';
+  await evaluate('document.querySelector(".review-return-action summary").click()');
+  await fill('textarea[name="return_reason"]', returnReason);
+  await call('Emulation.setDeviceMetricsOverride', { width: 360, height: 800, deviceScaleFactor: 1, mobile: false });
+  await until(() => evaluate('document.documentElement.scrollWidth <= innerWidth'), 'return form fits narrow RTL screens');
+  await evaluate('document.querySelector(".review-return-action").scrollIntoView({block:"center"})');
+  await screenshot('balkh-return-sale-mobile-dari');
+  await clickText('ثبت دلیل و بازگرداندن');
+  await waitText('سند برای اصلاح بازگردانده شد.');
+  await until(() => evaluate('!document.querySelector(".draft-editor") && !document.querySelector("tbody tr")'),
+    'returned sale leaves the assigned queue');
+  await call('Emulation.clearDeviceMetricsOverride');
+  await clickText('English');
+  await clickText('Sign out');
+  await login('browser-accountant');
+  await clickText('Sales');
+  await clickText('Draft documents');
+  await waitText('Returned for correction');
+  await clickText('Open document');
+  await waitText(returnReason);
+  await fill('input[data-line-field="unit_price"]', '25.5000');
+  await clickText('Save document changes');
+  await waitText('Document changes saved.');
+  await until(() => evaluate('document.querySelector(\'input[data-line-field="unit_price"]\')?.value === "25.5000"'),
+    'saved correction reloaded');
+  await clickText('دری');
+  await evaluate('document.querySelector(".draft-editor").scrollIntoView({block:"start"})');
+  await screenshot('balkh-returned-sale-dari');
+  await clickText('ارسال دوباره برای بررسی');
+  await waitText('نسخه‌ی اصلاح‌شده برای بررسی ارسال شد.');
+  await until(() => evaluate('document.querySelector(".review-total dd")?.textContent.trim() === "76.50 AFN"'),
+    'resubmitted sale reflects corrected total');
+  await waitText(returnReason);
+  console.log('REAL SALE CORRECTION PASS: mobile RTL return, writer reason and correction, and a newly submitted version.');
 } catch (error) {
   if (ws?.readyState === WebSocket.OPEN) {
     await screenshot('failure').catch(() => {});
