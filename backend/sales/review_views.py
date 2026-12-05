@@ -11,7 +11,7 @@ from rest_framework.response import Response
 
 from core.document_register import document_register_page
 from core.draft_documents_api import save_draft_once
-from core.draft_inputs import DraftInput
+from core.draft_inputs import DraftInput, SubmissionInput
 from core.draft_reference_labels import draft_reference_labels
 from documents.draft_forms import visible_draft_forms
 from documents.models import DraftFormKind
@@ -43,10 +43,6 @@ POSTED_JOURNAL_PROJECTION = OperationSpec(
     target_source=TARGET_URL_KWARG, target_kwarg="pk",
 )
 logger = logging.getLogger("core.requests")
-
-
-class SubmissionInput(DraftInput):
-    version = serializers.RegexField(regex=r"\A[0-9a-f]{64}\Z", trim_whitespace=False, max_length=64)
 
 
 class ReviewAssignmentInput(SubmissionInput):

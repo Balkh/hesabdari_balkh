@@ -26,8 +26,8 @@ from inventory.stock import stock_for
 from parties.services import create_party
 from party_ledger.models import PartyLedgerAttribution
 from products.services import create_product
-from purchases.models import Purchase, PurchaseStatus
-from purchases.services import create_purchase
+from purchases.models import Purchase, PurchaseDeliveryMode, PurchaseLine, PurchaseStatus
+from purchases.services import PurchaseValidationError, create_purchase, post_purchase
 from sales.evidence import MAX_EVIDENCE_BYTES
 from sales.models import (
     PaymentMode, Sale, SaleApprovalRevocation, SaleCommercialApproval, SaleEvidence, SaleLine,
@@ -136,7 +136,7 @@ class DraftDocumentApiTests(TestCase):
         financial_models = (JournalEntry, StockMovement, PartyLedgerAttribution)
         before = tuple(model.objects.count() for model in financial_models)
         for domain, draft, terminal, detail_fields in (
-            ("purchases", self.purchase, self.posted, {"delivery_mode", "edit_fields", "reference_labels"}),
+            ("purchases", self.purchase, self.posted, {"delivery_mode", "edit_fields", "reference_labels", "review_version"}),
             ("sales", self.sale, self.finalized,
              {"sale_type", "channel", "payment_mode", "edit_fields", "reference_labels", "review_version"}),
         ):
@@ -168,6 +168,74 @@ class DraftDocumentApiTests(TestCase):
                 draft.refresh_from_db()
                 self.assertEqual(draft.status, "DRAFT")
         self.assertEqual(tuple(model.objects.count() for model in financial_models), before)
+        self.assertTrue(verify_audit_chain()["valid"])
+
+    def test_purchase_submission_freezes_the_current_terms_without_financial_effects(self):
+        client, actor = self.session("purchase-submit", "ACCOUNTANT")
+        keeper, keeper_user = self.session("purchase-submit-keeper", "WAREHOUSE_KEEPER")
+        draft = f"/api/v1/purchases/drafts/{self.purchase.pk}/"
+        queue = "/api/v1/purchases/submitted/"
+        submit_permission = Permission.objects.get(key="purchases.document.submit")
+        version = client.get(draft).data["review_version"]
+
+        def submit(browser, token, key, route=draft):
+            return browser.post(route + "submit/", {"version": token}, format="json", HTTP_IDEMPOTENCY_KEY=key)
+
+        UserPermissionOverride.objects.create(user=keeper_user, permission=submit_permission, effect="ALLOW")
+        self.assertEqual(submit(keeper, version, "purchase-keeper").status_code, 403)
+        self.assertEqual(keeper.get(queue).status_code, 403)
+        self.assertEqual(client.get(queue).data["count"], 0)
+        Purchase.objects.filter(pk=self.purchase.pk).update(description="Current supplier terms")
+        self.assertEqual(submit(client, version, "purchase-stale").status_code, 409)
+        version = client.get(draft).data["review_version"]
+        line = self.purchase.lines.get()
+        PurchaseLine.objects.filter(pk=line.pk).update(line_total=Decimal("0.00"))
+        self.assertEqual(submit(client, client.get(draft).data["review_version"], "purchase-totals").status_code, 400)
+        PurchaseLine.objects.filter(pk=line.pk).update(line_total=line.line_total)
+
+        other = f"/api/v1/purchases/drafts/{self.next_purchase.pk}/"
+        Purchase.objects.filter(pk=self.next_purchase.pk).update(delivery_mode=PurchaseDeliveryMode.IN_TRANSIT)
+        self.assertNotIn("review_version", client.get(other).data)
+        self.assertEqual(submit(client, version, "purchase-transit", route=other).status_code, 409)
+
+        with patch("purchases.review.record_audit_event", side_effect=RuntimeError("fixture purchase submission rollback")):
+            self.assertEqual(submit(client, version, "purchase-submit").status_code, 500)
+        self.purchase.refresh_from_db()
+        self.assertEqual(self.purchase.status, PurchaseStatus.DRAFT)
+        counts = tuple(model.objects.count() for model in (JournalEntry, StockMovement, PartyLedgerAttribution))
+        for key in ("purchase-submit", "purchase-submit", "purchase-repeat"):
+            response = submit(client, version, key)
+            self.assertEqual((response.status_code, response.data), (200, {"id": self.purchase.pk}))
+        denied = UserPermissionOverride.objects.create(
+            user=actor, permission=Permission.objects.get(key="purchases.document.view"), effect="DENY",
+        )
+        self.assertEqual(submit(client, version, "purchase-submit").status_code, 403)
+        denied.delete()
+
+        self.purchase.refresh_from_db()
+        self.assertEqual((self.purchase.status, self.purchase.submitted_version, self.purchase.submitted_by),
+                         (PurchaseStatus.SUBMITTED, version, actor))
+        audit = AuditEvent.objects.get(entity="Purchase", entity_id=str(self.purchase.pk), reason="Submitted for review")
+        self.assertEqual(audit.new_state["description"], "Current supplier terms")
+        self.assertEqual(audit.previous_state["lines"], audit.new_state["lines"])
+        self.assertEqual(client.get(queue, {"counterparty": self.supplier.name}).data["results"], [{
+            "id": self.purchase.pk, "document_number": self.purchase.document_number,
+            "document_date": self.purchase.purchase_date, "status": PurchaseStatus.SUBMITTED, "currency_code": "AFN",
+            "submitted_at": self.purchase.submitted_at, "evidence_state": "PENDING_EVIDENCE",
+        }])
+        details = client.get(draft).data
+        self.assertNotIn("edit_fields", details)
+        self.assertEqual(details["review_fields"]["description"], "Current supplier terms")
+        self.assertEqual(details["submission"]["version"], version)
+        self.assertEqual(client.patch(draft, {"description": "Overwrite"}, format="json",
+                                      HTTP_IDEMPOTENCY_KEY="purchase-locked").status_code, 403)
+        with self.assertRaises(PostedImmutabilityError):
+            self.purchase.lines.update(quantity=9)
+        with self.assertRaises(PostedImmutabilityError):
+            self.purchase.delete()
+        with self.assertRaises(PurchaseValidationError):
+            post_purchase(purchase=self.purchase, user=actor)
+        self.assertEqual(tuple(model.objects.count() for model in (JournalEntry, StockMovement, PartyLedgerAttribution)), counts)
         self.assertTrue(verify_audit_chain()["valid"])
 
     def test_sale_submission_freezes_the_audited_version_and_lists_it_for_review(self):

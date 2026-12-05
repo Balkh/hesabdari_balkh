@@ -357,6 +357,20 @@ try {
   await waitText('Browser warehouse');
   await evaluate('document.querySelector("h3").scrollIntoView()');
   await screenshot('purchase-draft-en');
+  await clickText('دری');
+  await call('Emulation.setDeviceMetricsOverride', { width: 360, height: 800, deviceScaleFactor: 1, mobile: false });
+  await clickText('ارسال خرید برای بررسی');
+  await waitText('سند خرید برای بررسی ارسال شد.');
+  await waitText('در انتظار مدرک');
+  await waitText('سابقه ارسال');
+  assert.equal(await evaluate('document.querySelector(\'textarea[name="description"]\').closest("fieldset").disabled'), true);
+  await until(() => evaluate('document.documentElement.scrollWidth <= innerWidth'), 'submitted purchase fits narrow RTL screens');
+  await evaluate('document.querySelector(".review-trace").scrollIntoView({block:"center"})');
+  await screenshot('purchase-submitted-mobile-dari');
+  await call('Emulation.clearDeviceMetricsOverride');
+  await clickText('English');
+  await waitText('Submission record');
+  console.log('REAL PURCHASE SUBMISSION PASS: persisted exact draft, read-only review and pending evidence on mobile.');
 
   await clickText('Sales');
   await clickText('New form');

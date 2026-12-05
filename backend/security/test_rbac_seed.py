@@ -36,7 +36,7 @@ class MigratedCatalogStateTests(TestCase):
     """State produced by migration 0003 on the test database."""
 
     def test_catalog_fully_seeded(self):
-        self.assertEqual(Permission.objects.count(), 166)
+        self.assertEqual(Permission.objects.count(), 167)
         self.assertTrue(
             Permission.objects.filter(key="inventory.movement.view").exists()
         )
@@ -115,7 +115,7 @@ class SeedIdempotencyTests(TestCase):
             Role.objects.count(),
             RolePermission.objects.count(),
         )
-        self.assertEqual(before, (166, 3, 271))
+        self.assertEqual(before, (167, 3, 273))
         for _ in range(2):
             seed_rbac_catalog(
                 role_model=Role,

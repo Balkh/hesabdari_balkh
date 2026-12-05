@@ -42,6 +42,10 @@ class DraftInput(serializers.Serializer):
         return super().to_internal_value(data)
 
 
+class SubmissionInput(DraftInput):
+    version = serializers.RegexField(regex=r"\A[0-9a-f]{64}\Z", trim_whitespace=False, max_length=64)
+
+
 class DraftDocumentInput(DraftInput):
     currency = serializers.CharField(min_length=3, max_length=3)
     rate = serializers.DecimalField(max_digits=20, decimal_places=4, required=False, allow_null=True)

@@ -5,9 +5,10 @@ from documents.draft_form_views import draft_form_views
 from documents.models import DraftFormKind
 from security.operation_registry import BINDING_TARGET_PURCHASE
 
-from . import landed_cost_views
+from . import landed_cost_views, review_views
 from .draft_inputs import PurchaseDraftInput, PurchaseDraftPatch, edit_purchase_draft, purchase_draft_edit_fields
 from .models import Purchase, PurchaseStatus
+from .review import purchase_review_version
 from .services import create_purchase
 
 draft_collection, draft_detail = draft_document_views(
@@ -15,6 +16,8 @@ draft_collection, draft_detail = draft_document_views(
     target_kind=BINDING_TARGET_PURCHASE, date_field="purchase_date", party_field="supplier",
     detail_fields=("delivery_mode",), create=create_purchase, create_input=PurchaseDraftInput,
     update=edit_purchase_draft, update_input=PurchaseDraftPatch, edit_fields=purchase_draft_edit_fields,
+    submitted_statuses=(PurchaseStatus.SUBMITTED,), review_version=purchase_review_version,
+    review_fields=purchase_draft_edit_fields, submitted_details=review_views.purchase_submission_details,
 )
 
 form_collection, form_detail, form_complete, form_currencies = draft_form_views(
@@ -28,6 +31,8 @@ urlpatterns = [
     path("draft-forms/<int:pk>/complete/", form_complete, name="purchase-draft-form-complete"),
     path("drafts/", draft_collection, name="purchase-draft-collection"),
     path("drafts/<int:pk>/", draft_detail, name="purchase-draft-detail"),
+    path("drafts/<int:pk>/submit/", review_views.submit, name="purchase-submit-for-review"),
+    path("submitted/", review_views.submitted_purchases, name="submitted-purchases"),
     path("landed-costs/", landed_cost_views.landed_cost_collection, name="landed-cost-collection"),
     path("landed-costs/<int:pk>/", landed_cost_views.landed_cost_detail, name="landed-cost-detail"),
     path("landed-costs/<int:pk>/post/", landed_cost_views.landed_cost_post, name="landed-cost-post"),

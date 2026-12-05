@@ -8,7 +8,11 @@ from accounting.models import PostedImmutabilityError
 
 class PurchaseStatus(models.TextChoices):
     DRAFT = "DRAFT", "Draft"
+    SUBMITTED = "SUBMITTED", "Submitted for review"
     POSTED = "POSTED", "Posted"
+
+
+_LOCKED_PURCHASE_STATUSES = (PurchaseStatus.SUBMITTED, PurchaseStatus.POSTED)
 
 
 class PurchaseDeliveryMode(models.TextChoices):
@@ -17,52 +21,58 @@ class PurchaseDeliveryMode(models.TextChoices):
 
 
 class PurchaseQuerySet(models.QuerySet):
-    def _contains_posted(self):
-        return self.filter(status=PurchaseStatus.POSTED).exists()
+    def _contains_locked(self):
+        return self.filter(status__in=_LOCKED_PURCHASE_STATUSES).exists()
 
     def update(self, **kwargs):
-        if self._contains_posted() or "status" in kwargs:
+        if self._contains_locked() or "status" in kwargs:
             raise PostedImmutabilityError(
-                "Posted purchases cannot be changed through bulk ORM updates"
+                "Locked purchases cannot be changed through bulk ORM updates"
             )
         return super().update(**kwargs)
 
     def delete(self):
-        if self._contains_posted():
+        if self._contains_locked():
             raise PostedImmutabilityError(
-                "Posted purchases cannot be deleted through bulk ORM deletion"
+                "Locked purchases cannot be deleted through bulk ORM deletion"
             )
         return super().delete()
 
 
 class PurchaseLineQuerySet(models.QuerySet):
-    def _contains_posted_parent(self):
-        return self.filter(purchase__status=PurchaseStatus.POSTED).exists()
+    def _contains_locked_parent(self):
+        return self.filter(purchase__status__in=_LOCKED_PURCHASE_STATUSES).exists()
 
-    def _targets_posted_parent(self, kwargs):
+    def _targets_locked_parent(self, kwargs):
         target = kwargs.get("purchase_id", kwargs.get("purchase"))
         if target is None:
             return False
         target_id = getattr(target, "pk", target)
         return Purchase.objects.filter(
-            pk=target_id, status=PurchaseStatus.POSTED
+            pk=target_id, status__in=_LOCKED_PURCHASE_STATUSES,
         ).exists()
 
     def update(self, **kwargs):
-        if self._contains_posted_parent() or self._targets_posted_parent(kwargs):
+        if self._contains_locked_parent() or self._targets_locked_parent(kwargs):
             raise PostedImmutabilityError(
-                "Lines belonging to posted purchases cannot be changed "
+                "Lines belonging to locked purchases cannot be changed "
                 "through bulk ORM updates"
             )
         return super().update(**kwargs)
 
     def delete(self):
-        if self._contains_posted_parent():
+        if self._contains_locked_parent():
             raise PostedImmutabilityError(
-                "Lines belonging to posted purchases cannot be deleted "
+                "Lines belonging to locked purchases cannot be deleted "
                 "through bulk ORM deletion"
             )
         return super().delete()
+
+    def bulk_create(self, objs, *args, **kwargs):
+        lines = list(objs)
+        if Purchase.objects.filter(pk__in={line.purchase_id for line in lines}, status__in=_LOCKED_PURCHASE_STATUSES).exists():
+            raise PostedImmutabilityError("Lines cannot be added to locked purchases")
+        return super().bulk_create(lines, *args, **kwargs)
 
 
 class Purchase(models.Model):
@@ -81,6 +91,9 @@ class Purchase(models.Model):
     total = models.DecimalField(max_digits=20, decimal_places=2, default=Decimal("0.00"))
     status = models.CharField(max_length=10, choices=PurchaseStatus.choices, default=PurchaseStatus.DRAFT)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="purchases_created")
+    submitted_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
+    submitted_at = models.DateTimeField(null=True, blank=True)
+    submitted_version = models.CharField(max_length=64, blank=True, default="")
     posted_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -88,17 +101,24 @@ class Purchase(models.Model):
 
     class Meta:
         ordering = ["purchase_date", "document_number"]
+        constraints = [models.CheckConstraint(
+            condition=(~models.Q(status=PurchaseStatus.SUBMITTED) | (
+                models.Q(submitted_at__isnull=False, submitted_by__isnull=False, posted_at__isnull=True)
+                & ~models.Q(submitted_version="")
+            )),
+            name="submitted_purchase_requires_version",
+        )]
 
     def save(self, *args, **kwargs):
         if self.pk is not None:
             previous = Purchase.objects.filter(pk=self.pk).values_list("status", flat=True).first()
-            if previous == PurchaseStatus.POSTED:
-                raise PostedImmutabilityError("Posted purchases are immutable")
+            if previous in _LOCKED_PURCHASE_STATUSES:
+                raise PostedImmutabilityError("Locked purchases are immutable")
         return super().save(*args, **kwargs)
 
     def delete(self, *args, **kwargs):
-        if self.pk is not None and Purchase.objects.filter(pk=self.pk, status=PurchaseStatus.POSTED).exists():
-            raise PostedImmutabilityError("Posted purchases cannot be deleted")
+        if self.pk is not None and Purchase.objects.filter(pk=self.pk, status__in=_LOCKED_PURCHASE_STATUSES).exists():
+            raise PostedImmutabilityError("Locked purchases cannot be deleted")
         return super().delete(*args, **kwargs)
 
 
@@ -128,15 +148,16 @@ class PurchaseLine(models.Model):
         ]
 
     def save(self, *args, **kwargs):
-        if self.purchase_id is not None:
-            status = Purchase.objects.filter(pk=self.purchase_id).values_list("status", flat=True).first()
-            if status == PurchaseStatus.POSTED:
-                raise PostedImmutabilityError("Posted purchase lines are immutable")
+        parents = models.Q(pk=self.purchase_id)
+        if self.pk is not None:
+            parents |= models.Q(lines__pk=self.pk)
+        if Purchase.objects.filter(parents, status__in=_LOCKED_PURCHASE_STATUSES).exists():
+            raise PostedImmutabilityError("Locked purchase lines are immutable")
         return super().save(*args, **kwargs)
 
     def delete(self, *args, **kwargs):
-        if self.purchase_id and Purchase.objects.filter(pk=self.purchase_id, status=PurchaseStatus.POSTED).exists():
-            raise PostedImmutabilityError("Posted purchase lines cannot be deleted")
+        if self.pk and PurchaseLine.objects.filter(pk=self.pk, purchase__status__in=_LOCKED_PURCHASE_STATUSES).exists():
+            raise PostedImmutabilityError("Locked purchase lines cannot be deleted")
         return super().delete(*args, **kwargs)
 
 

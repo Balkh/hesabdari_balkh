@@ -55,9 +55,14 @@ export type SaleSubmission = {
   can_post: boolean;
   posting?: SalePosting;
 };
+export type PurchaseSubmission = {
+  submitted_at: string; submitted_by: string; version: string;
+  subtotal: string; discount: string; freight: string; total: string; evidence_state: SaleEvidenceState;
+};
 export type DraftDocument = DocumentSummary & {
   edit_fields?: Record<string, unknown>; review_fields?: Record<string, unknown>; review_version?: string;
-  submission?: SaleSubmission; returned_review?: ReviewReturn; references: Record<string, ReferenceOption>;
+  submission?: SaleSubmission; purchase_submission?: PurchaseSubmission;
+  returned_review?: ReviewReturn; references: Record<string, ReferenceOption>;
 };
 
 const paths = { purchases: "/purchases/", sales: "/sales/" };
@@ -146,9 +151,23 @@ function checkedReferences(data: unknown): Record<string, ReferenceOption> {
   return labels;
 }
 
+function money(value: unknown): value is string {
+  return typeof value === "string" && /^-?[0-9]{1,18}\.[0-9]{2}$/.test(value);
+}
+
+function checkedPurchaseSubmission(data: unknown): PurchaseSubmission {
+  const row = responseRecord(data);
+  if (typeof row.submitted_at !== "string" || !Number.isFinite(Date.parse(row.submitted_at)) ||
+      typeof row.submitted_by !== "string" || !row.submitted_by || row.submitted_by.length > 150 ||
+      typeof row.version !== "string" || !/^[0-9a-f]{64}$/.test(row.version) ||
+      !money(row.subtotal) || !money(row.discount) || !money(row.freight) || !money(row.total) ||
+      !isEvidenceState(row.evidence_state)) invalidResponse();
+  return { submitted_at: row.submitted_at, submitted_by: row.submitted_by, version: row.version,
+    subtotal: row.subtotal, discount: row.discount, freight: row.freight, total: row.total, evidence_state: row.evidence_state };
+}
+
 function checkedSubmission(data: unknown): SaleSubmission {
   const row = responseRecord(data);
-  const money = (value: unknown): value is string => typeof value === "string" && /^-?[0-9]{1,18}\.[0-9]{2}$/.test(value);
   if (typeof row.submitted_at !== "string" || !Number.isFinite(Date.parse(row.submitted_at)) ||
       typeof row.submitted_by !== "string" || !row.submitted_by || row.submitted_by.length > 150 ||
       typeof row.version !== "string" || row.version.length !== 64 || !/^[0-9a-f]{64}$/.test(row.version) ||
@@ -253,8 +272,8 @@ export async function getDraftDocuments(domain: DraftDomain, query: DocumentQuer
   return documentPage(row, query, domain === "sales" ? ["DRAFT", "RETURNED"] : ["DRAFT"]);
 }
 
-export async function getSubmittedSales(query: DocumentQuery, signal?: AbortSignal) {
-  const row = responseRecord(await request(paths.sales + "submitted/" + queryString(query), { signal }));
+export async function getSubmittedDocuments(domain: DraftDomain, query: DocumentQuery, signal?: AbortSignal) {
+  const row = responseRecord(await request(paths[domain] + "submitted/" + queryString(query), { signal }));
   return documentPage(row, query, ["SUBMITTED"]);
 }
 
@@ -273,7 +292,8 @@ export async function getAssignedSales(query: DocumentQuery, signal?: AbortSigna
   return documentPage(row, query, ["SUBMITTED"]);
 }
 
-function checkedDraftDetail(row: Record<string, unknown>, id: number, expected?: readonly DocumentSummary["status"][]): DraftDocument {
+function checkedDraftDetail(row: Record<string, unknown>, domain: DraftDomain, id: number,
+  expected?: readonly DocumentSummary["status"][]): DraftDocument {
   const summary = checkedDocument(row, expected);
   const version = row.review_version;
   const inWorkflow = summary.status === "SUBMITTED" || summary.status === "APPROVED" || summary.status === "FINALIZED";
@@ -284,7 +304,8 @@ function checkedDraftDetail(row: Record<string, unknown>, id: number, expected?:
   const returned = row.returned_review === undefined ? undefined : checkedReturn(row.returned_review);
   if ((summary.status === "DRAFT" && returned) ||
       (summary.status === "RETURNED" && (row.edit_fields !== undefined || version) && !returned)) invalidResponse();
-  const submission = row.submission === undefined ? undefined : checkedSubmission(row.submission);
+  const submission = domain === "sales" && row.submission !== undefined ? checkedSubmission(row.submission) : undefined;
+  const purchaseSubmission = domain === "purchases" && row.submission !== undefined ? checkedPurchaseSubmission(row.submission) : undefined;
   if (submission) {
     const afterApproval = summary.status === "APPROVED" || summary.status === "FINALIZED";
     if (afterApproval !== Boolean(submission.approval) ||
@@ -295,19 +316,21 @@ function checkedDraftDetail(row: Record<string, unknown>, id: number, expected?:
   return { ...summary, review_version: version,
     edit_fields: row.edit_fields === undefined ? undefined : responseRecord(row.edit_fields),
     review_fields: row.review_fields === undefined ? undefined : responseRecord(row.review_fields),
-    submission,
+    submission, purchase_submission: purchaseSubmission,
     returned_review: returned,
     references: checkedReferences(row.reference_labels) };
 }
 
 export async function getDraftDocument(domain: DraftDomain, id: number, signal?: AbortSignal): Promise<DraftDocument> {
   const row = responseRecord(await request(objectPath(paths[domain] + "drafts/", id), { signal }));
-  return checkedDraftDetail(row, id, domain === "purchases" ? ["DRAFT"] : undefined);
+  const document = checkedDraftDetail(row, domain, id);
+  if (domain === "purchases" && document.status !== "DRAFT" && document.status !== "SUBMITTED") invalidResponse();
+  return document;
 }
 
 export async function getAssignedSale(id: number, signal?: AbortSignal): Promise<DraftDocument> {
   const row = responseRecord(await request(objectPath(paths.sales + "reviews/", id), { signal }));
-  const document = checkedDraftDetail(row, id, ["SUBMITTED"]);
+  const document = checkedDraftDetail(row, "sales", id, ["SUBMITTED"]);
   if (!document.submission?.assignment || document.submission.assign_review || document.submission.source_form ||
       document.submission.can_attach_evidence || document.submission.can_approve ||
       document.returned_review) invalidResponse();
@@ -431,8 +454,8 @@ export async function editDraftDocument(domain: DraftDomain, id: number, changes
   if (row.id !== id) invalidResponse();
 }
 
-export async function submitSaleDraft(id: number, version: string, key: string, signal: AbortSignal) {
-  const row = responseRecord(await post(objectPath(paths.sales + "drafts/", id) + "submit/",
+export async function submitDraftForReview(domain: DraftDomain, id: number, version: string, key: string, signal: AbortSignal) {
+  const row = responseRecord(await post(objectPath(paths[domain] + "drafts/", id) + "submit/",
     { version }, signal, "POST", key));
   if (row.id !== id) invalidResponse();
 }

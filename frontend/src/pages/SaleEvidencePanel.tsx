@@ -8,10 +8,10 @@ import {
 import { fieldStyle } from "../theme/sharedStyles";
 import { displayDraftDate } from "./draftForm";
 
-export function EvidenceStatus({ state, language }: { state: SaleEvidenceState; language: Language }) {
+export function EvidenceStatus({ state, language, pendingLabel }: { state: SaleEvidenceState; language: Language; pendingLabel?: string }) {
   const d = draftLabels[language];
   return <span className="document-state" data-tone={state === "PENDING_EVIDENCE" ? "draft" : "done"}>
-    {state === "PENDING_EVIDENCE" ? d.pendingEvidence : d.invoiceAttached}
+    {state === "PENDING_EVIDENCE" ? pendingLabel ?? d.pendingEvidence : d.invoiceAttached}
   </span>;
 }
 

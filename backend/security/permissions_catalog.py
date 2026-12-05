@@ -1155,6 +1155,16 @@ SECURITY_PERMISSION_CATALOG: Tuple[Dict[str, object], ...] = (
         "status": 'SERVICE',
     },
     {
+        "key": 'purchases.document.submit',
+        "domain": 'purchases',
+        "resource": 'document',
+        "action": 'submit',
+        "description": 'Submit an ordinary purchase draft version for review',
+        "is_sensitive": False,
+        "scope_policy": 'NONE',
+        "status": 'ENDPOINT',
+    },
+    {
         "key": 'purchases.supplierrefund.export',
         "domain": 'purchases',
         "resource": 'supplierrefund',
@@ -1855,6 +1865,7 @@ GM_SEED_PERMISSION_KEYS: Tuple[str, ...] = (
     'purchases.document.export',
     'purchases.document.post',
     'purchases.document.reverse',
+    'purchases.document.submit',
     'purchases.document.view',
     'purchases.landedcost.create',
     'purchases.landedcost.delete_draft',
@@ -1995,6 +2006,7 @@ ACCOUNTANT_SEED_PERMISSION_KEYS: Tuple[str, ...] = (
     'purchases.document.export',
     'purchases.document.post',
     'purchases.document.reverse',
+    'purchases.document.submit',
     'purchases.document.view',
     'purchases.landedcost.create',
     'purchases.landedcost.post',
@@ -2062,7 +2074,7 @@ ROLE_SEEDS: Tuple[Tuple[str, str, str, str, Tuple[str, ...]], ...] = (
         'Accountant',
         'حسابدار',
         'Broad operational role (Accountant / Operations, §9C); high-impact permissions remain individually grantable/restrictable by GM.',
-        ('accounting.journal.view', 'accounting.report.export', 'accounting.report.view', 'allocations.allocation.create', 'allocations.allocation.export', 'allocations.allocation.reverse', 'allocations.allocation.view', 'cash.cashaccount.export', 'cash.cashaccount.view', 'catalog.category.create', 'catalog.category.deactivate', 'catalog.category.edit', 'catalog.category.export', 'catalog.category.view', 'catalog.uom.create', 'catalog.uom.deactivate', 'catalog.uom.edit', 'catalog.uom.export', 'catalog.uom.view', 'currencies.rate.export', 'currencies.rate.view', 'exchange.house.create', 'exchange.house.deactivate', 'exchange.house.edit', 'exchange.house.export', 'exchange.house.view', 'exchange.settlement.create', 'exchange.settlement.export', 'exchange.settlement.view', 'fiscal.period.view', 'inventory.adjustment.create', 'inventory.adjustment.export', 'inventory.adjustment.post', 'inventory.adjustment.reverse', 'inventory.adjustment.view', 'inventory.count.create', 'inventory.count.export', 'inventory.count.view', 'inventory.movement.create', 'inventory.movement.export', 'inventory.movement.reverse', 'inventory.movement.view', 'parties.party.create', 'parties.party.deactivate', 'parties.party.edit', 'parties.party.export', 'parties.party.view', 'payments.payment.create', 'payments.payment.export', 'payments.payment.post', 'payments.payment.reverse', 'payments.payment.view', 'payments.receipt.create', 'payments.receipt.export', 'payments.receipt.post', 'payments.receipt.reverse', 'payments.receipt.view', 'products.product.create', 'products.product.deactivate', 'products.product.edit', 'products.product.export', 'products.product.view', 'purchases.document.cancel', 'purchases.document.create', 'purchases.document.delete_draft', 'purchases.document.edit_draft', 'purchases.document.export', 'purchases.document.post', 'purchases.document.reverse', 'purchases.document.view', 'purchases.landedcost.create', 'purchases.landedcost.post', 'purchases.landedcost.view', 'purchases.supplierrefund.create', 'purchases.supplierrefund.export', 'purchases.supplierrefund.reverse', 'purchases.supplierrefund.view', 'reporting.dashboard.view', 'sales.document.cancel', 'sales.document.create', 'sales.document.delete_draft', 'sales.document.edit_draft', 'sales.document.export', 'sales.document.post', 'sales.document.reverse', 'sales.document.submit', 'sales.document.view', 'sales.return.create', 'sales.return.export', 'sales.return.reverse', 'sales.return.view', 'security.account.view_own', 'security.mfa.enroll_own', 'supplier_advances.advance.create', 'supplier_advances.advance.export', 'supplier_advances.advance.reverse', 'supplier_advances.advance.view', 'treasury.operation.export', 'treasury.operation.prepare', 'treasury.operation.view', 'warehouses.warehouse.export', 'warehouses.warehouse.view'),
+        ('accounting.journal.view', 'accounting.report.export', 'accounting.report.view', 'allocations.allocation.create', 'allocations.allocation.export', 'allocations.allocation.reverse', 'allocations.allocation.view', 'cash.cashaccount.export', 'cash.cashaccount.view', 'catalog.category.create', 'catalog.category.deactivate', 'catalog.category.edit', 'catalog.category.export', 'catalog.category.view', 'catalog.uom.create', 'catalog.uom.deactivate', 'catalog.uom.edit', 'catalog.uom.export', 'catalog.uom.view', 'currencies.rate.export', 'currencies.rate.view', 'exchange.house.create', 'exchange.house.deactivate', 'exchange.house.edit', 'exchange.house.export', 'exchange.house.view', 'exchange.settlement.create', 'exchange.settlement.export', 'exchange.settlement.view', 'fiscal.period.view', 'inventory.adjustment.create', 'inventory.adjustment.export', 'inventory.adjustment.post', 'inventory.adjustment.reverse', 'inventory.adjustment.view', 'inventory.count.create', 'inventory.count.export', 'inventory.count.view', 'inventory.movement.create', 'inventory.movement.export', 'inventory.movement.reverse', 'inventory.movement.view', 'parties.party.create', 'parties.party.deactivate', 'parties.party.edit', 'parties.party.export', 'parties.party.view', 'payments.payment.create', 'payments.payment.export', 'payments.payment.post', 'payments.payment.reverse', 'payments.payment.view', 'payments.receipt.create', 'payments.receipt.export', 'payments.receipt.post', 'payments.receipt.reverse', 'payments.receipt.view', 'products.product.create', 'products.product.deactivate', 'products.product.edit', 'products.product.export', 'products.product.view', 'purchases.document.cancel', 'purchases.document.create', 'purchases.document.delete_draft', 'purchases.document.edit_draft', 'purchases.document.export', 'purchases.document.post', 'purchases.document.reverse', 'purchases.document.submit', 'purchases.document.view', 'purchases.landedcost.create', 'purchases.landedcost.post', 'purchases.landedcost.view', 'purchases.supplierrefund.create', 'purchases.supplierrefund.export', 'purchases.supplierrefund.reverse', 'purchases.supplierrefund.view', 'reporting.dashboard.view', 'sales.document.cancel', 'sales.document.create', 'sales.document.delete_draft', 'sales.document.edit_draft', 'sales.document.export', 'sales.document.post', 'sales.document.reverse', 'sales.document.submit', 'sales.document.view', 'sales.return.create', 'sales.return.export', 'sales.return.reverse', 'sales.return.view', 'security.account.view_own', 'security.mfa.enroll_own', 'supplier_advances.advance.create', 'supplier_advances.advance.export', 'supplier_advances.advance.reverse', 'supplier_advances.advance.view', 'treasury.operation.export', 'treasury.operation.prepare', 'treasury.operation.view', 'warehouses.warehouse.export', 'warehouses.warehouse.view'),
     ),
     (
         'WAREHOUSE_KEEPER',
@@ -2075,20 +2087,20 @@ ROLE_SEEDS: Tuple[Tuple[str, str, str, str, Tuple[str, ...]], ...] = (
 
 # §15.4 exact totals enforced by validate_catalog().
 EXPECTED_CATALOG_TOTALS = {
-    "keys": 166,
+    "keys": 167,
     "domains": 20,
-    "scope_NONE": 144,
+    "scope_NONE": 145,
     "scope_WAREHOUSE_REQUIRED": 11,
     "scope_OBJECT_REQUIRED": 2,
     "scope_UNRESOLVED": 9,
-    "status_ENDPOINT": 16,
+    "status_ENDPOINT": 17,
     "status_SERVICE": 53,
     "status_MATRIX": 88,
     "status_RESERVED": 9,
     "status_UNRESOLVED": 0,
     "sensitive": 31,
-    "seed_GM": 157,
-    "seed_ACCOUNTANT": 102,
+    "seed_GM": 158,
+    "seed_ACCOUNTANT": 103,
     "seed_WAREHOUSE_KEEPER": 12,
 }
 

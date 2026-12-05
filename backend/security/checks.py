@@ -28,6 +28,7 @@ _ADDITIVE_PERMISSION_SEEDS = {
     ("security", "0019_sale_review_permissions"): {"sales.document.assign_review", "sales.document.review"},
     ("security", "0021_sale_warehouse_check_permission"): {"sales.warehousecheck.issue"},
     ("security", "0022_sale_warehouse_handover_permission"): {"sales.warehousecheck.confirm_handover"},
+    ("security", "0023_purchase_submission_permission"): {"purchases.document.submit"},
 }
 
 

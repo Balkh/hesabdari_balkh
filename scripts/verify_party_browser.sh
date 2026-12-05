@@ -204,7 +204,9 @@ assert product.is_active and product.category.name == "Browser category" and pro
 warehouse = Warehouse.objects.get(name="Browser warehouse")
 assert warehouse.name_fa == "گدام آزمایشی" and warehouse.is_active
 purchase = Purchase.objects.get()
-assert purchase.status == PurchaseStatus.DRAFT and purchase.supplier.name == "Browser seed"
+assert purchase.status == PurchaseStatus.SUBMITTED and purchase.supplier.name == "Browser seed"
+assert purchase.submitted_by.username == "browser-accountant" and purchase.submitted_at and len(purchase.submitted_version) == 64
+assert AuditEvent.objects.filter(entity="Purchase", entity_id=str(purchase.pk), reason="Submitted for review").count() == 1
 assert purchase.warehouse == warehouse and purchase.description == "Reviewed purchase draft"
 assert str(purchase.lines.get().unit_price) == "12.3456"
 sale = Sale.objects.get()
