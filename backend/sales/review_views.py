@@ -1,7 +1,8 @@
 import logging
 
 from django.db import transaction
-from django.db.models import Case, Exists, F, OuterRef, Subquery, Value, When
+from django.db.models import Case, Exists, F, OuterRef, Subquery, Sum, Value, When
+from django.db.models.functions import Coalesce
 from rest_framework import serializers, status
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import api_view, authentication_classes, parser_classes, permission_classes
@@ -21,7 +22,10 @@ from security.permissions import HasErpOperation, IsAuthenticatedForERP, IsGMWit
 from .approval import APPROVE_OPERATION, REVOKE_APPROVAL_OPERATION
 from .draft_inputs import sale_commercial_fields
 from .evidence import ATTACH_EVIDENCE_OPERATION, INVOICE_ATTACHED, INVOICE_REQUIRED, PENDING_EVIDENCE, evidence_details
-from .models import Sale, SaleApprovalRevocation, SaleEvidence, SaleLineWarehouseAllocation, SaleReviewAssignment, SaleReviewReturn, SaleStatus
+from .models import (
+    CheckStatus, Sale, SaleApprovalRevocation, SaleEvidence, SaleLineWarehouseAllocation,
+    SaleReviewAssignment, SaleReviewReturn, SaleStatus, WarehouseCheck,
+)
 from .posting import POST_OPERATION
 from .services import (
     SALE_ASSIGN_REVIEW_PERMISSION, SALE_REVIEW_PERMISSION, SaleReviewConflict, SaleReviewForbidden,
@@ -109,11 +113,16 @@ def sale_submission_details(request, sale, *, include_source=True):
             if HasErpOperation.allows_object_projection(request, POSTED_JOURNAL_PROJECTION):
                 posting["journal_number"] = sale.journal_entry.number
             if HasErpOperation.allows_projection_for_operation(request, "warehouses.warehouse.collection.list"):
+                checks = WarehouseCheck.objects.filter(
+                    sale=sale, sale_line_id=OuterRef("sale_line_id"), warehouse_id=OuterRef("warehouse_id"),
+                    status=CheckStatus.FINALIZED, reversal__isnull=True,
+                ).order_by().values("sale_line_id", "warehouse_id").annotate(total=Sum("quantity")).values("total")
                 posting["allocations"] = list(SaleLineWarehouseAllocation.objects.filter(
                     sale_line__sale=sale,
                 ).order_by("sale_line_id", "warehouse_id").values(
                     "sale_line_id", "warehouse_id", "quantity",
                     warehouse_name=F("warehouse__name"), warehouse_name_fa=F("warehouse__name_fa"),
+                    checked_quantity=Coalesce(Subquery(checks), Value(0)),
                 ))
             details["posting"] = posting
     return details

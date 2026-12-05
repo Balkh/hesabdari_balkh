@@ -93,21 +93,42 @@ export function SalePostingReceipt({ language, lines, references, posting }: Pic
   const d = draftLabels[language];
   const heading = useId();
   const number = new Intl.NumberFormat(language === "fa" ? "fa-AF" : "en");
+  const allocations = posting.allocations ?? [];
   const lineLabels = new Map(lines.map((line, index) => [line.id, productLabel(line, index, references, language)]));
-  return <section className="sale-posting posting-receipt" aria-labelledby={heading}>
-    <h4 id={heading}>{d.salePosting}</h4>
-    <dl className="commercial-approval-facts">
-      <div><dt>{d.postedOn}</dt><dd><time dateTime={posting.posted_at}>
-        <bdi>{displayDraftDate(posting.posted_at, language)}</bdi>
-      </time></dd></div>
-      {posting.journal_number && <div><dt>{d.postingJournal}</dt><dd><bdi>{posting.journal_number}</bdi></dd></div>}
-    </dl>
-    {posting.allocations && <ul className="posting-receipt-allocations">
-      {posting.allocations.map(allocation => <li key={`${allocation.sale_line_id}:${allocation.warehouse_id}`}>
-        <bdi>{lineLabels.get(allocation.sale_line_id)}</bdi>
-        <bdi>{language === "fa" ? allocation.warehouse_name_fa || allocation.warehouse_name : allocation.warehouse_name}</bdi>
-        <bdi>{number.format(allocation.quantity)}</bdi>
-      </li>)}
-    </ul>}
-  </section>;
+  return <>
+    <section className="sale-posting posting-receipt" aria-labelledby={heading}>
+      <h4 id={heading}>{d.salePosting}</h4>
+      <dl className="commercial-approval-facts">
+        <div><dt>{d.postedOn}</dt><dd><time dateTime={posting.posted_at}>
+          <bdi>{displayDraftDate(posting.posted_at, language)}</bdi>
+        </time></dd></div>
+        {posting.journal_number && <div><dt>{d.postingJournal}</dt><dd><bdi>{posting.journal_number}</bdi></dd></div>}
+      </dl>
+    </section>
+    {allocations.length > 0 && <section className="sale-posting warehouse-execution" aria-labelledby={`${heading}-warehouse`}>
+      <h4 id={`${heading}-warehouse`}>{d.warehouseExecution}</h4>
+      {allocations.some(allocation => allocation.checked_quantity !== undefined) &&
+        <p className="posting-help">{d.warehouseExecutionHint}</p>}
+      <ul className="warehouse-execution-list" role="list">
+        {allocations.map(allocation => {
+          const checked = allocation.checked_quantity;
+          const warehouse = language === "fa" ? allocation.warehouse_name_fa || allocation.warehouse_name : allocation.warehouse_name;
+          return <li key={`${allocation.sale_line_id}:${allocation.warehouse_id}`}>
+            <div className="warehouse-execution-identity">
+              <strong><bdi>{lineLabels.get(allocation.sale_line_id)}</bdi></strong>
+              <bdi>{warehouse}</bdi>
+            </div>
+            <dl className="warehouse-execution-quantities">
+              <div><dt>{d.allocated}</dt><dd><bdi>{number.format(allocation.quantity)}</bdi></dd></div>
+              {checked !== undefined && <>
+                <div><dt>{d.checkedQuantity}</dt><dd><bdi>{number.format(checked)}</bdi></dd></div>
+                <div><dt>{d.remainingToCheck}</dt><dd><bdi>{number.format(allocation.quantity - checked)}</bdi></dd></div>
+              </>}
+            </dl>
+            {checked !== undefined && <progress max={allocation.quantity} value={checked} aria-hidden="true" />}
+          </li>;
+        })}
+      </ul>
+    </section>}
+  </>;
 }

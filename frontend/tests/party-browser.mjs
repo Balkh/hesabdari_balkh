@@ -681,7 +681,16 @@ try {
   await until(() => evaluate('Boolean(document.querySelector(".posting-receipt"))'), 'posted financial receipt');
   await evaluate('document.querySelector(".posting-receipt").scrollIntoView({block:"center"})');
   await screenshot('balkh-sale-posted-mobile-dari');
+  await waitText('وضعیت چک خروج گدام');
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.warehouse-execution progress'),
+    progress => [progress.max, progress.value]).sort((a, b) => a[0] - b[0])`), [[1, 0], [2, 0]]);
+  await until(() => evaluate('document.documentElement.scrollWidth <= innerWidth'), 'warehouse checks fit narrow RTL screens');
+  await evaluate('document.querySelector(".warehouse-execution").scrollIntoView({block:"center"})');
+  await screenshot('balkh-warehouse-checks-mobile-dari');
   await call('Emulation.clearDeviceMetricsOverride');
+  await clickText('English');
+  await waitText('Warehouse check progress');
+  await waitText('Remaining to check');
   console.log('REAL FINANCIAL SALE POSTING PASS: accountant authorization, fiscal-period rejection, split allocation in RTL, and journal receipt.');
 } catch (error) {
   if (ws?.readyState === WebSocket.OPEN) {

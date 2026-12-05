@@ -34,7 +34,7 @@ export type CommercialApproval = { id: number; approved_at: string; approved_by:
 export type PostingAllocation = { line_id: number; warehouse_id: number; quantity: number };
 export const maxPostingAllocations = 10_000;
 type PostedAllocation = { sale_line_id: number; warehouse_id: number; quantity: number;
-  warehouse_name: string; warehouse_name_fa: string };
+  warehouse_name: string; warehouse_name_fa: string; checked_quantity?: number };
 export type SalePosting = { posted_at: string; journal_number?: string; allocations?: PostedAllocation[] };
 export type SaleSubmission = {
   submitted_at: string; submitted_by: string; version: string;
@@ -178,8 +178,12 @@ function checkedPosting(data: unknown): SalePosting {
     if (!positiveId(allocation.sale_line_id) || !positiveId(allocation.warehouse_id) ||
         !positiveId(allocation.quantity) || typeof allocation.warehouse_name !== "string" ||
         typeof allocation.warehouse_name_fa !== "string") invalidResponse();
+    const checked = allocation.checked_quantity;
+    if (checked !== undefined && (typeof checked !== "number" || !Number.isSafeInteger(checked) ||
+        checked < 0 || checked > allocation.quantity)) invalidResponse();
     return { sale_line_id: allocation.sale_line_id, warehouse_id: allocation.warehouse_id,
-      quantity: allocation.quantity, warehouse_name: allocation.warehouse_name, warehouse_name_fa: allocation.warehouse_name_fa };
+      quantity: allocation.quantity, warehouse_name: allocation.warehouse_name, warehouse_name_fa: allocation.warehouse_name_fa,
+      checked_quantity: checked };
   });
   return { posted_at: row.posted_at, journal_number: row.journal_number, allocations };
 }

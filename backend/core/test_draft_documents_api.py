@@ -33,7 +33,10 @@ from sales.models import (
     PaymentMode, Sale, SaleApprovalRevocation, SaleCommercialApproval, SaleEvidence, SaleLine,
     SaleLineWarehouseAllocation, SaleReviewAssignment, SaleReviewReturn, SaleStatus, SalesChannel,
 )
-from sales.services import SalesValidationError, create_sale, finalize_sale
+from sales.services import (
+    SalesValidationError, cancel_warehouse_check, create_sale, finalize_sale, finalize_warehouse_check,
+    prepare_warehouse_check,
+)
 from security.audit_chain import verify_audit_chain
 from security.models import AuditChainHead, AuditEvent, GMRoleSlot, Permission, Role, RolePermission, UserPermissionOverride, UserRoleAssignment
 from security.session_service import register_login_session
@@ -744,6 +747,7 @@ class DraftDocumentApiTests(TestCase):
         submission = accountant.get(draft_url).data["submission"]
         self.assertEqual(submission["posting"]["journal_number"], self.sale.journal_entry.number)
         self.assertEqual(len(submission["posting"]["allocations"]), 2)
+        self.assertEqual([row["checked_quantity"] for row in submission["posting"]["allocations"]], [0, 0])
         self.assertNotIn("can_post", submission)
         for permission_key, hidden_field in (
             ("accounting.journal.view", "journal_number"),
@@ -759,6 +763,24 @@ class DraftDocumentApiTests(TestCase):
                 expected = submission["posting"].copy()
                 del expected[hidden_field]
                 self.assertEqual(detail.data["submission"]["posting"], expected)
+
+        def check_progress():
+            detail = accountant.get(draft_url)
+            self.assertEqual(detail.status_code, 200, detail.data)
+            return {row["warehouse_id"]: row["checked_quantity"]
+                    for row in detail.data["submission"]["posting"]["allocations"]}
+
+        journal_count = JournalEntry.objects.count()
+        movement_count = StockMovement.objects.count()
+        check = prepare_warehouse_check(sale_line=line_id, warehouse=wh_b, quantity=1,
+                                        number="WC-POSTED-FIXTURE", user=actor)
+        self.assertEqual(check_progress(), {self.warehouse.pk: 0, wh_b.pk: 0})
+        finalize_warehouse_check(check=check, user=actor)
+        self.assertEqual(check_progress(), {self.warehouse.pk: 0, wh_b.pk: 1})
+        cancel_warehouse_check(check=check, reversal_date=self.sale.sale_date, reason="Goods still in custody",
+                               user=actor, idempotency_key="cancel-posted-fixture", confirm_not_delivered=True)
+        self.assertEqual(check_progress(), {self.warehouse.pk: 0, wh_b.pk: 0})
+        self.assertEqual((JournalEntry.objects.count(), StockMovement.objects.count()), (journal_count, movement_count))
         self.assertEqual(accountant.get(f"{draft_url}evidence/{invoice_id}/").content, png)
         revoke_url = f"/api/v1/sales/approved/{self.sale.pk}/revoke/"
         self.assertEqual(change(gm, revoke_url, {"version": version, "approval_id": approval.pk, "reason": "Test"},
