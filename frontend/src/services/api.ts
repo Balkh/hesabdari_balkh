@@ -14,15 +14,14 @@ export class ApiRequestError extends Error {
   }
 }
 
-function csrfToken(): string {
+function csrfToken(): string | undefined {
   const cookie = document.cookie.split(";").map(part => part.trim()).find(part => part.startsWith("csrftoken="));
-  if (!cookie) throw new ApiRequestError(0, "csrf_unavailable");
+  if (!cookie) return undefined;
   try {
     const value = decodeURIComponent(cookie.slice("csrftoken=".length));
-    if (!/^[A-Za-z0-9]{32}$/.test(value)) throw new Error("invalid CSRF cookie");
-    return value;
+    return /^[A-Za-z0-9]{32}$/.test(value) ? value : undefined;
   } catch {
-    throw new ApiRequestError(0, "csrf_unavailable");
+    return undefined;
   }
 }
 
@@ -49,13 +48,20 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
 
 export async function post<T>(path: string, input: object, signal?: AbortSignal,
   method: "POST" | "PATCH" | "PUT" = "POST", idempotencyKey?: string): Promise<T> {
-  await request("/security/csrf/", { signal });
   signal?.throwIfAborted();
+  // Read the browser's current cookie on each request so login rotations take effect.
+  let token = csrfToken();
+  if (!token) {
+    await request("/security/csrf/", { signal });
+    token = csrfToken();
+  }
+  signal?.throwIfAborted();
+  if (!token) throw new ApiRequestError(0, "csrf_unavailable");
   const multipart = input instanceof FormData;
   return request<T>(path, {
     method, signal,
     headers: {
-      ...(multipart ? {} : { "Content-Type": "application/json" }), "X-CSRFToken": csrfToken(),
+      ...(multipart ? {} : { "Content-Type": "application/json" }), "X-CSRFToken": token,
       ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}),
     },
     body: multipart ? input : JSON.stringify(input),

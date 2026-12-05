@@ -65,10 +65,17 @@ test('real API client sends same-origin CSRF requests and verifies admitted sess
   const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
   const requests = [];
   const token = 'A'.repeat(32);
+  const rotatedToken = 'C'.repeat(32);
   const user = { id: 7, username: 'fixture' };
-  let responder = (path) => path.endsWith('/csrf/') ? { csrf: 'cookie-set' } :
-    path.endsWith('/logout/') ? { status: 'logged_out' } : user;
-  Object.defineProperty(globalThis, 'document', { configurable: true, value: { cookie: 'csrftoken=' + token } });
+  let responder = (path) => {
+    if (path.endsWith('/csrf/')) {
+      document.cookie = 'csrftoken=' + token;
+      return { csrf: 'cookie-set' };
+    }
+    if (path.endsWith('/login/')) document.cookie = 'csrftoken=' + rotatedToken;
+    return path.endsWith('/logout/') ? { status: 'logged_out' } : user;
+  };
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: { cookie: '' } });
   globalThis.fetch = async (path, init) => {
     requests.push({ path, init });
     const result = responder(path);
@@ -84,7 +91,8 @@ test('real API client sends same-origin CSRF requests and verifies admitted sess
     assert.equal(JSON.parse(requests[1].init.body).totp_code, '123456');
     await logout();
     assert.equal(requests.at(-1).path, '/api/v1/security/auth/logout/');
-    assert.equal(requests.at(-1).init.headers['X-CSRFToken'], token);
+    assert.equal(requests.at(-1).init.headers['X-CSRFToken'], rotatedToken);
+    assert.equal(requests.filter(request => request.path.endsWith('/csrf/')).length, 1);
     const before = requests.length;
     await assert.rejects(login({ username: 'fixture', password: 'synthetic', totp_code: '123456', recovery_code: 'synthetic' }), { code: 'choose_one_mfa' });
     assert.equal(requests.length, before);
@@ -103,6 +111,11 @@ test('real API client sends same-origin CSRF requests and verifies admitted sess
     responder = () => ({});
     await assert.rejects(logout(), { code: 'csrf_unavailable' });
     assert.equal(requests.at(-1).path, '/api/v1/security/csrf/');
+    document.cookie = 'csrftoken=invalid';
+    responder = () => ({ status: 429, body: { error: { code: 'http_429' } } });
+    const throttled = requests.length;
+    await assert.rejects(logout(), { status: 429 });
+    assert.deepEqual(requests.slice(throttled).map(request => request.path), ['/api/v1/security/csrf/']);
     assert.ok(ApiRequestError.prototype instanceof Error);
   } finally {
     globalThis.fetch = originalFetch;
@@ -188,8 +201,9 @@ test('party transport validates projections, pagination, CSRF, mutations and den
     await assert.rejects(getParty(7), { code: 'invalid_response' });
     responder = path => path.endsWith('/csrf/') ? {} : { id: 7 };
     const input = { name: 'Alpha', name_fa: '', is_customer: true, is_supplier: false, phone: '', address: '', note: '' };
+    const beforeCreate = requests.length;
     assert.equal(await createParty(input, controller.signal), 7);
-    assert.equal(requests.at(-2).path, '/api/v1/security/csrf/');
+    assert.deepEqual(requests.slice(beforeCreate).map(request => request.path), ['/api/v1/parties/']);
     assert.equal(requests.at(-1).init.method, 'POST');
     assert.equal(requests.at(-1).init.headers['X-CSRFToken'], token);
     assert.equal(requests.at(-1).init.credentials, 'same-origin');
@@ -208,8 +222,7 @@ test('party transport validates projections, pagination, CSRF, mutations and den
     aborted.abort();
     const before = requests.length;
     await assert.rejects(createParty(input, aborted.signal), { name: 'AbortError' });
-    assert.equal(requests.length, before + 1);
-    assert.equal(requests.at(-1).path, '/api/v1/security/csrf/');
+    assert.equal(requests.length, before);
   } finally {
     globalThis.fetch = originalFetch;
     if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument);
