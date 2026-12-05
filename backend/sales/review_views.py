@@ -116,8 +116,8 @@ def sale_submission_details(request, sale, *, include_source=True):
                 allocations = SaleLineWarehouseAllocation.objects.filter(
                     sale_line__sale=sale,
                 ).order_by("sale_line_id", "warehouse_id")
-                posting["allocations"] = list(with_checked_quantity(allocations).values(
-                    "sale_line_id", "warehouse_id", "quantity", "checked_quantity",
+                posting["allocations"] = list(with_checked_quantity(allocations, include_delivered=True).values(
+                    "sale_line_id", "warehouse_id", "quantity", "checked_quantity", "delivered_quantity",
                     warehouse_name=F("warehouse__name"), warehouse_name_fa=F("warehouse__name_fa"),
                 ))
             details["posting"] = posting

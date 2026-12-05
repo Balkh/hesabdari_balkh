@@ -20,6 +20,9 @@ class DraftInput(serializers.Serializer):
             elif isinstance(field, serializers.IntegerField):
                 if type(value) is not int:
                     errors[key] = ["Expected a JSON integer."]
+            elif isinstance(field, serializers.BooleanField):
+                if type(value) is not bool:
+                    errors[key] = ["Expected a JSON boolean."]
             elif isinstance(field, serializers.ListSerializer):
                 if not isinstance(value, list):
                     errors[key] = ["Expected a JSON array."]

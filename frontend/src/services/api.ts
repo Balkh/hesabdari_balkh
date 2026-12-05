@@ -190,7 +190,8 @@ export type CatalogResource = "categories" | "uom" | "warehouses";
 export type CatalogIdentity = { id: number; name: string; name_fa: string; is_active: boolean };
 export type CatalogInput = Pick<CatalogIdentity, "name" | "name_fa">;
 export type CatalogQuery = Pick<PartyQuery, "q" | "active" | "page" | "page_size">;
-export type CatalogDetails = CatalogIdentity & { can_edit?: boolean; can_set_active?: boolean; can_issue_sale_checks?: boolean };
+export type CatalogDetails = CatalogIdentity & { can_edit?: boolean; can_set_active?: boolean;
+  can_issue_sale_checks?: boolean; can_confirm_sale_handovers?: boolean };
 export type CatalogPageResult = {
   count: number; page: number; page_size: number; results: CatalogIdentity[]; can_create: boolean;
 };
@@ -223,7 +224,7 @@ export async function getCatalogIdentity(resource: CatalogResource, id: number, 
   const data = partyRecord(await request(catalogPath(resource, id), { signal }));
   const row: CatalogDetails = checkedIdentity(data);
   if (row.id !== id) invalidPartyResponse();
-  for (const key of ["can_edit", "can_set_active", "can_issue_sale_checks"] as const) {
+  for (const key of ["can_edit", "can_set_active", "can_issue_sale_checks", "can_confirm_sale_handovers"] as const) {
     if (data[key] === undefined) continue;
     if (typeof data[key] !== "boolean") invalidPartyResponse();
     row[key] = data[key];

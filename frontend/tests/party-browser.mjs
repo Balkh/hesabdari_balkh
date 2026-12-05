@@ -712,6 +712,28 @@ try {
   await waitText('قلمی برای صدور چک در این گدام پیدا نشد.');
   await call('Emulation.clearDeviceMetricsOverride');
   console.log('REAL WAREHOUSE CHECK PASS: scoped Keeper queue, Dari quantity input, check issuance and updated availability.');
+  await clickText('English');
+  await clickText('Sign out');
+  await login('browser-gm');
+  await clickText('Warehouses');
+  await waitText('Keeper assigned warehouse');
+  await until(() => evaluate(`Boolean(document.querySelector('button[aria-label="Details: Keeper assigned warehouse"]'))`), 'GM warehouse details');
+  await evaluate(`document.querySelector('button[aria-label="Details: Keeper assigned warehouse"]').click()`);
+  await waitText('Warehouse checks awaiting handover');
+  await waitText(submittedNumber);
+  await clickText('دری');
+  await call('Emulation.setDeviceMetricsOverride', { width: 360, height: 800, deviceScaleFactor: 1, mobile: false });
+  await clickText('بررسی تحویل');
+  assert.equal(await evaluate('document.querySelector(".warehouse-execution-list form button[type=submit]").disabled'), true);
+  await evaluate('document.querySelector(".warehouse-execution-list form input[type=checkbox]").click()');
+  await evaluate('document.querySelector(".warehouse-execution-list form").scrollIntoView({block:"center"})');
+  await until(() => evaluate('document.documentElement.scrollWidth <= innerWidth'), 'handover confirmation fits narrow RTL screens');
+  await screenshot('balkh-warehouse-handover-mobile-dari');
+  await clickText('ثبت تحویل واقعی');
+  await waitText('تحویل واقعی ثبت شد');
+  await waitText('چکی در انتظار تأیید تحویل نیست.');
+  await call('Emulation.clearDeviceMetricsOverride');
+  console.log('REAL WAREHOUSE HANDOVER PASS: GM MFA, explicit confirmation, and pending queue update on mobile.');
 } catch (error) {
   if (ws?.readyState === WebSocket.OPEN) {
     await screenshot('failure').catch(() => {});

@@ -267,6 +267,7 @@ class WarehouseCheck(models.Model):
     sale_line = models.ForeignKey(SaleLine, on_delete=models.PROTECT, related_name="warehouse_checks")
     warehouse = models.ForeignKey("warehouses.Warehouse", on_delete=models.PROTECT, related_name="warehouse_checks")
     quantity = models.IntegerField()
+    requires_handover = models.BooleanField(default=False, editable=False)
     status = models.CharField(max_length=10, choices=CheckStatus.choices, default=CheckStatus.DRAFT)
     stock_movement = models.ForeignKey("inventory.StockMovement", null=True, blank=True, on_delete=models.PROTECT, related_name="warehouse_checks")
     cogs_journal = models.ForeignKey("accounting.JournalEntry", null=True, blank=True, on_delete=models.PROTECT, related_name="warehouse_check_cogs")
@@ -281,6 +282,14 @@ class WarehouseCheck(models.Model):
         if self.pk is not None and WarehouseCheck.objects.filter(pk=self.pk, status=CheckStatus.FINALIZED).exists():
             raise PostedImmutabilityError("Finalized Warehouse Checks are immutable")
         return super().save(*args, **kwargs)
+
+
+class WarehouseCheckHandover(SaleReviewHistory):
+    """Immutable confirmation that the quantity on an issued check was handed over."""
+
+    warehouse_check = models.OneToOneField(WarehouseCheck, on_delete=models.PROTECT, related_name="handover")
+    confirmed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    confirmed_at = models.DateTimeField(auto_now_add=True)
 
 
 class WarehouseCheckReversal(models.Model):

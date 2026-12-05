@@ -32,7 +32,9 @@ from sales.evidence import MAX_EVIDENCE_BYTES
 from sales.models import (
     PaymentMode, Sale, SaleApprovalRevocation, SaleCommercialApproval, SaleEvidence, SaleLine,
     SaleLineWarehouseAllocation, SaleReviewAssignment, SaleReviewReturn, SaleStatus, SalesChannel,
+    WarehouseCheck, WarehouseCheckHandover,
 )
+from sales.returns_services import ReturnValidationError, create_sales_return
 from sales.services import (
     SalesValidationError, cancel_warehouse_check, create_sale, finalize_sale, finalize_warehouse_check,
     prepare_warehouse_check,
@@ -821,6 +823,53 @@ class DraftDocumentApiTests(TestCase):
         self.assertEqual(check_progress(), {self.warehouse.pk: 1, wh_b.pk: 0})
         self.assertEqual(AuditEvent.objects.get(entity="WarehouseCheck", entity_id=str(created.data["id"]),
                                                 action="POST").user_id, keeper_user.pk)
+
+        issued = WarehouseCheck.objects.get(pk=created.data["id"])
+        handover_url = f"/api/v1/sales/warehouses/{self.warehouse.pk}/handovers/"
+        other_handover_url = f"/api/v1/sales/warehouses/{wh_b.pk}/handovers/"
+        handover = {"check_id": issued.pk, "confirmed": True}
+        permission = Permission.objects.get(key="sales.warehousecheck.confirm_handover")
+        UserPermissionOverride.objects.create(user=keeper_user, permission=permission, effect="ALLOW")
+        self.assertEqual(keeper.get(handover_url).status_code, 403)
+        self.assertEqual(change(keeper, handover_url, handover, "handover-keeper").status_code, 403)
+        gm_session.mfa_verified_at = None
+        gm_session.save(update_fields=["mfa_verified_at"])
+        self.assertEqual(change(gm, handover_url, handover, "handover-unverified").status_code, 403)
+        gm_session.mfa_verified_at = timezone.now()
+        gm_session.save(update_fields=["mfa_verified_at"])
+        self.assertTrue(gm.get(f"/api/v1/warehouses/{self.warehouse.pk}/").data["can_confirm_sale_handovers"])
+        self.assertEqual([row["id"] for row in gm.get(handover_url).data["results"]], [issued.pk])
+        self.assertEqual(change(gm, other_handover_url, handover, "handover-wrong-warehouse").status_code, 409)
+        self.assertEqual(change(gm, other_handover_url, {**handover, "check_id": check.pk},
+                                "handover-cancelled").status_code, 409)
+        for confirmation in (False, "true"):
+            self.assertEqual(change(gm, handover_url, {**handover, "confirmed": confirmation},
+                                    "handover-invalid").status_code, 400)
+        with self.assertRaisesMessage(ReturnValidationError, "exceeds actually released quantity"):
+            create_sales_return(sale_line=self.sale.lines.get(), warehouse=self.warehouse, quantity=1,
+                                return_date=self.sale.sale_date, reason="Awaiting actual delivery", user=actor)
+        custody_count = CustomerCustodyEvent.objects.count()
+        with patch("sales.warehouse_checks.record_audit_event", side_effect=RuntimeError("fixture handover audit rollback")):
+            self.assertEqual(change(gm, handover_url, handover, "handover-confirm").status_code, 500)
+        self.assertFalse(WarehouseCheckHandover.objects.exists())
+        confirmed = change(gm, handover_url, handover, "handover-confirm")
+        self.assertEqual(confirmed.status_code, 200, confirmed.data)
+        self.assertEqual(change(gm, handover_url, handover, "handover-repeat").data, confirmed.data)
+        event = WarehouseCheckHandover.objects.get(warehouse_check=issued)
+        self.assertEqual(event.confirmed_by_id, gm_user.pk)
+        self.assertEqual(AuditEvent.objects.filter(entity="WarehouseCheckHandover", entity_id=str(event.pk),
+                                                   action="CREATE").count(), 1)
+        self.assertEqual(gm.get(handover_url).data["count"], 0)
+        self.assertEqual(CustomerCustodyEvent.objects.count(), custody_count)
+        projection = accountant.get(draft_url).data["submission"]["posting"]["allocations"]
+        self.assertEqual({row["warehouse_id"]: row["delivered_quantity"] for row in projection},
+                         {self.warehouse.pk: 1, wh_b.pk: 0})
+        with self.assertRaisesMessage(SalesValidationError, "has a confirmed physical handover"):
+            cancel_warehouse_check(check=issued, reversal_date=self.sale.sale_date, reason="Incorrect cancellation",
+                                   user=actor, idempotency_key="cancel-delivered", confirm_not_delivered=True)
+        with self.assertRaises(PostedImmutabilityError):
+            WarehouseCheckHandover.objects.filter(pk=event.pk).update(confirmed_by=actor)
+
         scope.revoked_at = timezone.now()
         scope.save(update_fields=["revoked_at"])
         self.assertEqual(change(keeper, check_url, issue, "issue-once").status_code, 403)

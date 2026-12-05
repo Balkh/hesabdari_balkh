@@ -69,6 +69,10 @@ A POSTED document is locked and must not be directly edited, overwritten, or del
 
 The workflow must support partial execution where the document type permits it. Each completed portion must be traceable and idempotent. Remaining quantities/amounts must be derived without duplicating or overwriting completed events.
 
+### Ordinary sale warehouse handover
+
+The active General Manager with a verified MFA session confirms physical handover through the dedicated handover permission. Each confirmation records the actor and time for the full quantity on one issued warehouse check. Smaller checks support partial deliveries of the same sale. A confirmed handover closes the pre-delivery cancellation path. Returns against newly issued checks require confirmed handover in the source warehouse. Accounting and stock effects already recorded at invoice finalization remain traceable through the original allocation.
+
 ## 12. Related-document linkage
 
 Related documents must be linked through stable transaction/document identifiers so the complete business chain can be navigated and audited.

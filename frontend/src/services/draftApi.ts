@@ -34,12 +34,13 @@ export type CommercialApproval = { id: number; approved_at: string; approved_by:
 export type PostingAllocation = { line_id: number; warehouse_id: number; quantity: number };
 export const maxPostingAllocations = 10_000;
 type PostedAllocation = { sale_line_id: number; warehouse_id: number; quantity: number;
-  warehouse_name: string; warehouse_name_fa: string; checked_quantity?: number };
+  warehouse_name: string; warehouse_name_fa: string; checked_quantity?: number; delivered_quantity?: number };
 export type SalePosting = { posted_at: string; journal_number?: string; allocations?: PostedAllocation[] };
 export type WarehouseCheckAllocation = {
   id: number; document_number: string; product_code: string; product_name: string; product_name_fa: string;
   quantity: number; checked_quantity: number;
 };
+export type WarehouseHandoverCheck = Omit<WarehouseCheckAllocation, "checked_quantity"> & { number: string };
 export type SaleSubmission = {
   submitted_at: string; submitted_by: string; version: string;
   subtotal: string; total_discount: string; total: string;
@@ -185,9 +186,12 @@ function checkedPosting(data: unknown): SalePosting {
     const checked = allocation.checked_quantity;
     if (checked !== undefined && (typeof checked !== "number" || !Number.isSafeInteger(checked) ||
         checked < 0 || checked > allocation.quantity)) invalidResponse();
+    const delivered = allocation.delivered_quantity;
+    if (delivered !== undefined && (typeof delivered !== "number" || !Number.isSafeInteger(delivered) ||
+        delivered < 0 || checked === undefined || delivered > checked)) invalidResponse();
     return { sale_line_id: allocation.sale_line_id, warehouse_id: allocation.warehouse_id,
       quantity: allocation.quantity, warehouse_name: allocation.warehouse_name, warehouse_name_fa: allocation.warehouse_name_fa,
-      checked_quantity: checked };
+      checked_quantity: checked, delivered_quantity: delivered };
   });
   return { posted_at: row.posted_at, journal_number: row.journal_number, allocations };
 }
@@ -367,6 +371,27 @@ export async function issueWarehouseCheck(warehouseId: number, allocationId: num
   if (!positiveId(row.id) || row.quantity !== quantity || typeof row.number !== "string" || !row.number ||
       typeof row.issued_at !== "string" || !Number.isFinite(Date.parse(row.issued_at))) invalidResponse();
   return row.number;
+}
+
+export async function getWarehouseHandovers(warehouseId: number, query: Query, signal: AbortSignal) {
+  const path = objectPath(paths.sales + "warehouses/", warehouseId) + "handovers/";
+  const data = responseRecord(await request(path + queryString(query), { signal }));
+  return checkedPage(data, query, (value): WarehouseHandoverCheck => {
+    const row = responseRecord(value);
+    if (!positiveId(row.id) || !positiveId(row.quantity) || typeof row.number !== "string" || !row.number ||
+        typeof row.document_number !== "string" || typeof row.product_code !== "string" ||
+        typeof row.product_name !== "string" || typeof row.product_name_fa !== "string") invalidResponse();
+    return { id: row.id, number: row.number, document_number: row.document_number, product_code: row.product_code,
+      product_name: row.product_name, product_name_fa: row.product_name_fa, quantity: row.quantity };
+  });
+}
+
+export async function confirmWarehouseHandover(warehouseId: number, checkId: number, key: string, signal: AbortSignal) {
+  const path = objectPath(paths.sales + "warehouses/", warehouseId) + "handovers/";
+  const row = responseRecord(await post(path, { check_id: checkId, confirmed: true }, signal, "POST", key));
+  if (!positiveId(row.id) || typeof row.confirmed_at !== "string" || !Number.isFinite(Date.parse(row.confirmed_at))) {
+    invalidResponse();
+  }
 }
 
 export async function attachSaleEvidence(id: number, version: string, kind: SaleEvidenceKind, file: File,

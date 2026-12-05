@@ -31,7 +31,7 @@ from .models import (
     COGSAdjustment, CheckStatus, EDITABLE_SALE_STATUSES, NegativeCOGSObligation,
     NegativeCOGSReceiptAllocation,
     PaymentMode, Sale, SaleLine, SaleLineWarehouseAllocation, SaleReviewAssignment, SaleReviewReturn, SaleStatus,
-    SalesChannel, SaleType, WarehouseCheck, WarehouseCheckReversal,
+    SalesChannel, SaleType, WarehouseCheck, WarehouseCheckHandover, WarehouseCheckReversal,
 )
 
 
@@ -690,7 +690,7 @@ def remaining_quantity(line):
 
 
 @transaction.atomic
-def prepare_warehouse_check(*, sale_line, warehouse, quantity=None, number=None, user=None):
+def prepare_warehouse_check(*, sale_line, warehouse, quantity=None, number=None, user=None, requires_handover=False):
     actor = _actor(user)
     line = SaleLine.objects.select_for_update().get(pk=getattr(sale_line, "pk", sale_line))
     warehouse = resolve_warehouse(warehouse)
@@ -706,7 +706,7 @@ def prepare_warehouse_check(*, sale_line, warehouse, quantity=None, number=None,
     if not number:
         number = f"WC-{line.sale.document_number}-{line.pk}-{line.warehouse_checks.count()+1}"
     check = WarehouseCheck.objects.create(number=number, sale=line.sale, sale_line=line,
-                                          warehouse=warehouse, quantity=quantity)
+                                          warehouse=warehouse, quantity=quantity, requires_handover=requires_handover)
     record_audit_event(user=actor, action=AuditAction.CREATE, entity="WarehouseCheck",
                        entity_id=check.pk, reference=check.number,
                        new_state=_check_audit_snapshot(check))
@@ -927,6 +927,8 @@ def cancel_warehouse_check(*, check, reversal_date, reason, user=None,
             raise SalesValidationError("This Warehouse Check has already been cancelled")
         if locked.status != CheckStatus.FINALIZED:
             raise SalesValidationError("Only a finalized Warehouse Check can be cancelled")
+        if WarehouseCheckHandover.objects.filter(warehouse_check=locked).exists():
+            raise SalesValidationError("This Warehouse Check has a confirmed physical handover")
         # Serialize cancellation with check finalization and Sales Return creation.
         SaleLine.objects.select_for_update().get(pk=locked.sale_line_id)
 

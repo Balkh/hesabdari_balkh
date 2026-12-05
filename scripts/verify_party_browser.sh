@@ -189,7 +189,7 @@ from inventory.stock import stock_for
 from party_ledger.models import PartyLedgerAttribution
 from documents.models import DraftForm
 from purchases.models import Purchase, PurchaseStatus
-from sales.models import CheckStatus, Sale, SaleApprovalRevocation, SaleCommercialApproval, SaleEvidence, SaleLineWarehouseAllocation, SaleReviewAssignment, SaleReviewReturn, SaleStatus, WarehouseCheck
+from sales.models import CheckStatus, Sale, SaleApprovalRevocation, SaleCommercialApproval, SaleEvidence, SaleLineWarehouseAllocation, SaleReviewAssignment, SaleReviewReturn, SaleStatus, WarehouseCheck, WarehouseCheckHandover
 from security.audit_chain import verify_audit_chain
 from security.models import AuditEvent
 party = Party.objects.get(name="Browser created")
@@ -258,6 +258,10 @@ assert set(CustomerCustodyEvent.objects.values_list("warehouse_id", "event_type"
 }
 assert AuditEvent.objects.filter(entity="WarehouseCheck", entity_id=str(check.pk), action="POST",
                                  user__username="browser-keeper").count() == 1
+handover = WarehouseCheckHandover.objects.get(warehouse_check=check)
+assert handover.confirmed_by.username == "browser-gm" and handover.confirmed_at >= check.finalized_at
+assert AuditEvent.objects.filter(entity="WarehouseCheckHandover", entity_id=str(handover.pk), action="CREATE",
+                                 user__username="browser-gm").count() == 1
 assert AuditEvent.objects.filter(entity="Sale", action="POST", user__username="browser-accountant").count() == 1
 assert verify_audit_chain()["valid"]
 print("Browser persistence, exact posting effects and audit integrity: PASS")

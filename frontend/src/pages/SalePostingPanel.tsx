@@ -124,6 +124,8 @@ export function SalePostingReceipt({ language, lines, references, posting }: Pic
                 <div><dt>{d.checkedQuantity}</dt><dd><bdi>{number.format(checked)}</bdi></dd></div>
                 <div><dt>{d.remainingToCheck}</dt><dd><bdi>{number.format(allocation.quantity - checked)}</bdi></dd></div>
               </>}
+              {allocation.delivered_quantity !== undefined && <div><dt>{d.deliveredQuantity}</dt>
+                <dd><bdi>{number.format(allocation.delivered_quantity)}</bdi></dd></div>}
             </dl>
             {checked !== undefined && <progress max={allocation.quantity} value={checked} aria-hidden="true" />}
           </li>;
