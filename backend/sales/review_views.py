@@ -1,7 +1,7 @@
 import logging
 
 from django.db import transaction
-from django.db.models import Case, Exists, OuterRef, Subquery, Value, When
+from django.db.models import Case, Exists, F, OuterRef, Subquery, Value, When
 from rest_framework import serializers, status
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import api_view, authentication_classes, parser_classes, permission_classes
@@ -15,13 +15,15 @@ from core.draft_inputs import DraftInput
 from core.draft_reference_labels import draft_reference_labels
 from documents.draft_forms import visible_draft_forms
 from documents.models import DraftFormKind
+from security.authorization import has_live_unscoped_grant
 from security.master_visibility import deny_scope, keeper_limited
 from security.operation_registry import BINDING_TARGET_SALE, OperationSpec, TARGET_URL_KWARG, erp_operations
 from security.permissions import HasErpOperation, IsAuthenticatedForERP, IsGMWithVerifiedMFA, RequireStrictRBAC
 from .approval import APPROVE_OPERATION, REVOKE_APPROVAL_OPERATION
 from .draft_inputs import sale_commercial_fields
 from .evidence import ATTACH_EVIDENCE_OPERATION, INVOICE_ATTACHED, INVOICE_REQUIRED, PENDING_EVIDENCE, evidence_details
-from .models import Sale, SaleApprovalRevocation, SaleEvidence, SaleReviewAssignment, SaleReviewReturn, SaleStatus
+from .models import Sale, SaleApprovalRevocation, SaleEvidence, SaleLineWarehouseAllocation, SaleReviewAssignment, SaleReviewReturn, SaleStatus
+from .posting import POST_OPERATION
 from .services import (
     SALE_ASSIGN_REVIEW_PERMISSION, SALE_REVIEW_PERMISSION, SaleReviewConflict, SaleReviewForbidden,
     assign_sale_reviewer, current_sale_review_assignment, return_sale_for_correction, submit_sale_for_review,
@@ -83,7 +85,7 @@ def sale_submission_details(request, sale, *, include_source=True):
                 details["assign_review"] = {"current": _assignment_details(current_sale_review_assignment(sale))}
             if HasErpOperation.allows_projection_for_operation(request, APPROVE_OPERATION):
                 details["can_approve"] = True
-    if sale.status == SaleStatus.APPROVED:
+    if sale.status in (SaleStatus.APPROVED, SaleStatus.FINALIZED):
         approval = sale.commercial_approvals.select_related("approved_by").defer("submitted_snapshot").get(
             version=sale.submitted_version, revocation__isnull=True,
         )
@@ -91,9 +93,24 @@ def sale_submission_details(request, sale, *, include_source=True):
             "id": approval.pk, "approved_at": approval.approved_at,
             "approved_by": approval.approved_by.get_username(), "invoice_id": approval.invoice_id,
         }
-        if (include_source and HasErpOperation.allows_projection_for_operation(request, REVOKE_APPROVAL_OPERATION)
-                and IsGMWithVerifiedMFA().has_permission(request, None)):
-            details["can_revoke_approval"] = True
+        if sale.status == SaleStatus.APPROVED:
+            if (include_source and HasErpOperation.allows_projection_for_operation(request, REVOKE_APPROVAL_OPERATION)
+                    and IsGMWithVerifiedMFA().has_permission(request, None)):
+                details["can_revoke_approval"] = True
+            if include_source and HasErpOperation.allows_projection_for_operation(request, POST_OPERATION):
+                details["can_post"] = True
+        else:
+            posting = {"posted_at": sale.finalized_at}
+            if has_live_unscoped_grant(request.user, "accounting.journal.view"):
+                posting["journal_number"] = sale.journal_entry.number
+            if has_live_unscoped_grant(request.user, "warehouses.warehouse.view"):
+                posting["allocations"] = list(SaleLineWarehouseAllocation.objects.filter(
+                    sale_line__sale=sale,
+                ).order_by("sale_line_id", "warehouse_id").values(
+                    "sale_line_id", "warehouse_id", "quantity",
+                    warehouse_name=F("warehouse__name"), warehouse_name_fa=F("warehouse__name_fa"),
+                ))
+            details["posting"] = posting
     return details
 
 

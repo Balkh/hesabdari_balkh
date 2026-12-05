@@ -36,19 +36,24 @@ def _set_status(sale, status):
     sale.status = status
 
 
+def approved_terms(sale):
+    snapshot = {
+        **_sale_audit_snapshot(sale), "status": SaleStatus.SUBMITTED,
+        "submitted_by_id": sale.submitted_by_id, "submitted_at": sale.submitted_at,
+        "submitted_version": sale.submitted_version,
+    }
+    return json.loads(canonical_json_bytes(snapshot))
+
+
 @transaction.atomic
 def approve_sale_version(sale_id, *, version, invoice_id, invoice_check, actor):
     sale = _locked_version(sale_id, version=version, expected_status=SaleStatus.SUBMITTED, actor=actor)
     if invoice_check != INVOICE_MATCHED:
         raise SalesValidationError("Confirm that the selected invoice matches the submitted sale.")
     invoice = verified_sale_invoice(sale, invoice_id)
-    snapshot = {
-        **_sale_audit_snapshot(sale), "submitted_by_id": sale.submitted_by_id,
-        "submitted_at": sale.submitted_at, "submitted_version": version,
-    }
     approval = SaleCommercialApproval.objects.create(
         sale=sale, version=version, invoice=invoice, approved_by=actor,
-        submitted_snapshot=json.loads(canonical_json_bytes(snapshot)),
+        submitted_snapshot=approved_terms(sale),
     )
     _set_status(sale, SaleStatus.APPROVED)
     record_audit_event(

@@ -128,8 +128,8 @@ def attach_sale_evidence(sale_id, *, version, kind, upload, actor):
 @transaction.atomic
 def read_sale_evidence(sale_id, evidence_id, *, assigned_only, actor, download):
     sale = Sale.objects.select_for_update().filter(
-        pk=sale_id, status__in=(SaleStatus.SUBMITTED, SaleStatus.APPROVED, SaleStatus.RETURNED),
-    ).first()
+        pk=sale_id, status__in=(SaleStatus.SUBMITTED, SaleStatus.APPROVED, SaleStatus.RETURNED, SaleStatus.FINALIZED),
+    ).exclude(submitted_version="").first()
     if sale is None or keeper_limited(actor):
         raise SaleEvidenceForbidden()
     files = sale.evidence_files

@@ -473,6 +473,16 @@ def finalize_sale(*, sale, user=None, idempotency_key=None, allocations=None,
                   acknowledge_negative=False, temporary_unit_cost=None,
                   temporary_currency=None, temporary_rate=None,
                   temporary_rate_date=None):
+    return _finalize_sale(
+        sale=sale, user=user, idempotency_key=idempotency_key, allocations=allocations,
+        acknowledge_negative=acknowledge_negative, temporary_unit_cost=temporary_unit_cost,
+        temporary_currency=temporary_currency, temporary_rate=temporary_rate, temporary_rate_date=temporary_rate_date,
+    )
+
+
+def _finalize_sale(*, sale, user, allocations, approval=None, idempotency_key=None,
+                   acknowledge_negative=False, temporary_unit_cost=None, temporary_currency=None,
+                   temporary_rate=None, temporary_rate_date=None):
     """Finalize a Sale: revenue, invoice-time COGS for ordinary stock, ownership.
 
     Ordinary AVAILABLE (non-Transit) lines require explicit warehouse
@@ -486,10 +496,14 @@ def finalize_sale(*, sale, user=None, idempotency_key=None, allocations=None,
     actor = _actor(user)
     with transaction.atomic():
         sale = Sale.objects.select_for_update().select_related("customer", "currency").get(pk=getattr(sale, "pk", sale))
-        if sale.status == SaleStatus.FINALIZED:
-            return sale
-        if sale.status != SaleStatus.DRAFT:
-            raise SalesValidationError("Only draft Sales can be finalized")
+        if approval is None:
+            if sale.status == SaleStatus.FINALIZED:
+                return sale
+            if sale.status != SaleStatus.DRAFT:
+                raise SalesValidationError("Only draft Sales can be finalized")
+        elif (sale.status != SaleStatus.APPROVED or sale.pk != approval.sale_id
+              or sale.submitted_version != approval.version):
+            raise SaleReviewConflict("The approval or sale version changed.")
         before = _sale_audit_snapshot(sale)
         assert_posting_date_open(sale.sale_date)
         revenue = Account.objects.get(code=REVENUE_ACCOUNTS[sale.channel])
@@ -647,7 +661,12 @@ def finalize_sale(*, sale, user=None, idempotency_key=None, allocations=None,
         sale.status = SaleStatus.FINALIZED
         sale.finalized_at = timezone.now()
         sale.journal_entry = journal
-        sale.save(update_fields=["status", "finalized_at", "journal_entry"])
+        if approval is None:
+            sale.save(update_fields=["status", "finalized_at", "journal_entry"])
+        elif not Sale.objects.all()._post_approved_version(
+            pk=sale.pk, version=approval.version, journal_id=journal.pk, finalized_at=sale.finalized_at,
+        ):
+            raise SaleReviewConflict("The approval or sale version changed.")
         if sale.sale_type == SaleType.AVAILABLE:
             for line in SaleLine.objects.filter(sale=sale).order_by("id"):
                 entitlement = create_ownership_entitlement(
@@ -655,9 +674,11 @@ def finalize_sale(*, sale, user=None, idempotency_key=None, allocations=None,
                     user=actor,
                     idempotency_key=f"sale:{sale.pk}:line:{line.pk}:ownership",
                 )
-        record_audit_event(user=actor, action=AuditAction.POST, entity="Sale",
-                           entity_id=sale.pk, reference=sale.document_number,
-                           previous_state=before, new_state=_sale_audit_snapshot(sale))
+        after = _sale_audit_snapshot(sale)
+        if approval is not None:
+            after.update(approval_id=approval.pk, submitted_version=approval.version, invoice_id=approval.invoice_id)
+        record_audit_event(user=actor, action=AuditAction.POST, entity="Sale", entity_id=sale.pk,
+                           reference=sale.document_number, previous_state=before, new_state=after)
     return sale
 
 

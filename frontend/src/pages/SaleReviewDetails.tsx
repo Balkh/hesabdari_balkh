@@ -3,18 +3,20 @@ import { Button } from "../components";
 import { draftReferenceName } from "../components/DraftReferenceDialog";
 import { draftLabels } from "../i18n/drafts";
 import { translations, type Language } from "../i18n/translations";
-import type { DraftDocument, SaleEvidenceKind, SaleSubmission } from "../services/draftApi";
+import type { DraftDocument, PostingAllocation, SaleEvidenceKind, SaleSubmission } from "../services/draftApi";
 import { fieldStyle, stackStyle } from "../theme/sharedStyles";
 import { displayDraftDate, type DraftValues } from "./draftForm";
 import { SaleEvidencePanel } from "./SaleEvidencePanel";
 import { CommercialApprovalPanel } from "./CommercialApprovalPanel";
+import { SalePostingEditor, SalePostingReceipt } from "./SalePostingPanel";
 
 export function SaleReviewDetails({ document, submission, values, language, onSource, onAssign, onReturn, onAttach,
-  onApprove, onRevoke, busy }: {
+  onApprove, onRevoke, onPost, busy }: {
   document: DraftDocument; submission: SaleSubmission; values: DraftValues; language: Language; onSource: () => void;
   onAssign?: (reviewer: string, reason: string) => void; onReturn?: (reason: string) => void;
   onAttach?: (kind: SaleEvidenceKind, file: File) => void;
-  onApprove?: (invoiceId: number) => void; onRevoke?: (reason: string) => void; busy: boolean;
+  onApprove?: (invoiceId: number) => void; onRevoke?: (reason: string) => void;
+  onPost?: (allocations: PostingAllocation[]) => void; busy: boolean;
 }) {
   const t = translations[language], d = draftLabels[language];
   const lineHeading = useId();
@@ -113,5 +115,8 @@ export function SaleReviewDetails({ document, submission, values, language, onSo
     <CommercialApprovalPanel key={submission.approval ? `approved:${submission.approval.id}` :
       `choose-invoice:${submission.evidence.files[0]?.id ?? "empty"}`}
       saleId={document.id} submission={submission} language={language} busy={busy} onApprove={onApprove} onRevoke={onRevoke} />
+    {onPost && <SalePostingEditor language={language} lines={lines} references={document.references} busy={busy} onPost={onPost} />}
+    {submission.posting && <SalePostingReceipt language={language} lines={lines} references={document.references}
+      posting={submission.posting} />}
   </div>;
 }

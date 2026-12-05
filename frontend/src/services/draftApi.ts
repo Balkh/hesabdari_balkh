@@ -13,9 +13,10 @@ export type SavedForm = FormSummary & {
 };
 export type DocumentSummary = {
   id: number; document_number: string; document_date: string; currency_code: string;
-  status: "DRAFT" | "SUBMITTED" | "APPROVED" | "RETURNED";
+  status: "DRAFT" | "SUBMITTED" | "APPROVED" | "RETURNED" | "FINALIZED";
   submitted_at?: string;
   approved_at?: string;
+  finalized_at?: string;
   evidence_state?: SaleEvidenceState;
 };
 export const saleEvidenceLimits = { files: 10, bytes: 5 * 1024 * 1024 };
@@ -30,6 +31,11 @@ export type ReviewReturn = {
   version: string; reviewer: string; returned_at: string; reason: string; evidence: SaleEvidence; approval_revoked: boolean;
 };
 export type CommercialApproval = { id: number; approved_at: string; approved_by: string; invoice_id: number };
+export type PostingAllocation = { line_id: number; warehouse_id: number; quantity: number };
+export const maxPostingAllocations = 10_000;
+type PostedAllocation = { sale_line_id: number; warehouse_id: number; quantity: number;
+  warehouse_name: string; warehouse_name_fa: string };
+export type SalePosting = { posted_at: string; journal_number?: string; allocations?: PostedAllocation[] };
 export type SaleSubmission = {
   submitted_at: string; submitted_by: string; version: string;
   subtotal: string; total_discount: string; total: string;
@@ -41,6 +47,8 @@ export type SaleSubmission = {
   approval?: CommercialApproval;
   can_approve: boolean;
   can_revoke_approval: boolean;
+  can_post: boolean;
+  posting?: SalePosting;
 };
 export type DraftDocument = DocumentSummary & {
   edit_fields?: Record<string, unknown>; review_fields?: Record<string, unknown>; review_version?: string;
@@ -83,17 +91,21 @@ function checkedForm(data: unknown): FormSummary {
 function checkedDocument(data: unknown, expectedStatuses?: readonly DocumentSummary["status"][]): DocumentSummary {
   const row = responseRecord(data);
   if (!positiveId(row.id) ||
-      (row.status !== "DRAFT" && row.status !== "SUBMITTED" && row.status !== "APPROVED" && row.status !== "RETURNED") ||
+      (row.status !== "DRAFT" && row.status !== "SUBMITTED" && row.status !== "APPROVED" &&
+        row.status !== "RETURNED" && row.status !== "FINALIZED") ||
       (expectedStatuses && !expectedStatuses.includes(row.status)) || typeof row.document_number !== "string" ||
       typeof row.document_date !== "string" || typeof row.currency_code !== "string" ||
       (expectedStatuses?.includes("SUBMITTED") && typeof row.submitted_at !== "string") ||
       (expectedStatuses?.includes("APPROVED") &&
         (typeof row.approved_at !== "string" || !Number.isFinite(Date.parse(row.approved_at)))) ||
+      (expectedStatuses?.includes("FINALIZED") &&
+        (typeof row.finalized_at !== "string" || !Number.isFinite(Date.parse(row.finalized_at)))) ||
       (row.evidence_state !== undefined && !isEvidenceState(row.evidence_state))) invalidResponse();
   return { id: row.id, status: row.status, document_number: row.document_number,
     document_date: row.document_date, currency_code: row.currency_code,
     evidence_state: row.evidence_state,
     approved_at: typeof row.approved_at === "string" ? row.approved_at : undefined,
+    finalized_at: typeof row.finalized_at === "string" ? row.finalized_at : undefined,
     submitted_at: typeof row.submitted_at === "string" ? row.submitted_at : undefined };
 }
 
@@ -150,7 +162,26 @@ function checkedSubmission(data: unknown): SaleSubmission {
     subtotal: row.subtotal, total_discount: row.total_discount, total: row.total, source_form: origin,
     assignment, assign_review: manage && { current: manage.current === null ? null : checkedAssignment(manage.current) },
     evidence, approval, can_attach_evidence: row.can_attach_evidence === true,
-    can_approve: row.can_approve === true, can_revoke_approval: row.can_revoke_approval === true };
+    can_approve: row.can_approve === true, can_revoke_approval: row.can_revoke_approval === true,
+    can_post: row.can_post === true, posting: row.posting === undefined ? undefined : checkedPosting(row.posting) };
+}
+
+function checkedPosting(data: unknown): SalePosting {
+  const row = responseRecord(data);
+  if (typeof row.posted_at !== "string" || !Number.isFinite(Date.parse(row.posted_at)) ||
+      (row.journal_number !== undefined && (typeof row.journal_number !== "string" || !row.journal_number)) ||
+      (row.allocations !== undefined && (!Array.isArray(row.allocations) || row.allocations.length > maxPostingAllocations))) {
+    invalidResponse();
+  }
+  const allocations = row.allocations?.map((value): PostedAllocation => {
+    const allocation = responseRecord(value);
+    if (!positiveId(allocation.sale_line_id) || !positiveId(allocation.warehouse_id) ||
+        !positiveId(allocation.quantity) || typeof allocation.warehouse_name !== "string" ||
+        typeof allocation.warehouse_name_fa !== "string") invalidResponse();
+    return { sale_line_id: allocation.sale_line_id, warehouse_id: allocation.warehouse_id,
+      quantity: allocation.quantity, warehouse_name: allocation.warehouse_name, warehouse_name_fa: allocation.warehouse_name_fa };
+  });
+  return { posted_at: row.posted_at, journal_number: row.journal_number, allocations };
 }
 
 function checkedApproval(data: unknown, evidence: SaleEvidence): CommercialApproval {
@@ -198,7 +229,8 @@ function documentPage(row: Record<string, unknown>, query: Query, statuses: read
   return { ...checkedPage(row, query, item => {
     const document = checkedDocument(item, statuses);
     if (document.status === "SUBMITTED" && !document.evidence_state) invalidResponse();
-    if (document.status === "APPROVED" && document.evidence_state !== "INVOICE_ATTACHED") invalidResponse();
+    if ((document.status === "APPROVED" || document.status === "FINALIZED") &&
+        document.evidence_state !== "INVOICE_ATTACHED") invalidResponse();
     return document;
   }),
     canSearchCounterparty: row.can_search_counterparty === true };
@@ -219,6 +251,11 @@ export async function getApprovedSales(query: DocumentQuery, signal?: AbortSigna
   return documentPage(row, query, ["APPROVED"]);
 }
 
+export async function getPostedSales(query: DocumentQuery, signal?: AbortSignal) {
+  const row = responseRecord(await request(paths.sales + "posted/" + queryString(query), { signal }));
+  return documentPage(row, query, ["FINALIZED"]);
+}
+
 export async function getAssignedSales(query: DocumentQuery, signal?: AbortSignal) {
   const row = responseRecord(await request(paths.sales + "reviews/" + queryString(query), { signal }));
   return documentPage(row, query, ["SUBMITTED"]);
@@ -227,7 +264,7 @@ export async function getAssignedSales(query: DocumentQuery, signal?: AbortSigna
 function checkedDraftDetail(row: Record<string, unknown>, id: number, expected?: readonly DocumentSummary["status"][]): DraftDocument {
   const summary = checkedDocument(row, expected);
   const version = row.review_version;
-  const inWorkflow = summary.status === "SUBMITTED" || summary.status === "APPROVED";
+  const inWorkflow = summary.status === "SUBMITTED" || summary.status === "APPROVED" || summary.status === "FINALIZED";
   if (summary.id !== id || (version !== undefined &&
       (inWorkflow || typeof version !== "string" || !/^[0-9a-f]{64}$/.test(version)))) invalidResponse();
   if ((inWorkflow && row.edit_fields !== undefined) ||
@@ -236,9 +273,13 @@ function checkedDraftDetail(row: Record<string, unknown>, id: number, expected?:
   if ((summary.status === "DRAFT" && returned) ||
       (summary.status === "RETURNED" && (row.edit_fields !== undefined || version) && !returned)) invalidResponse();
   const submission = row.submission === undefined ? undefined : checkedSubmission(row.submission);
-  if (submission && (summary.status === "APPROVED"
-    ? !submission.approval || submission.can_approve || submission.can_attach_evidence || submission.assign_review
-    : submission.approval || submission.can_revoke_approval)) invalidResponse();
+  if (submission) {
+    const afterApproval = summary.status === "APPROVED" || summary.status === "FINALIZED";
+    if (afterApproval !== Boolean(submission.approval) ||
+        (afterApproval && (submission.can_approve || submission.can_attach_evidence || submission.assign_review)) ||
+        (summary.status === "FINALIZED") !== Boolean(submission.posting) ||
+        (summary.status !== "APPROVED" && (submission.can_post || submission.can_revoke_approval))) invalidResponse();
+  }
   return { ...summary, review_version: version,
     edit_fields: row.edit_fields === undefined ? undefined : responseRecord(row.edit_fields),
     review_fields: row.review_fields === undefined ? undefined : responseRecord(row.review_fields),
@@ -286,6 +327,13 @@ export async function approveCommercialSale(id: number, version: string, invoice
 export async function revokeCommercialSaleApproval(id: number, payload: { version: string; approval_id: number; reason: string },
   key: string, signal: AbortSignal) {
   const row = responseRecord(await post(objectPath(paths.sales + "approved/", id) + "revoke/", payload, signal, "POST", key));
+  if (row.id !== id) invalidResponse();
+}
+
+export async function postApprovedSale(id: number, payload: {
+  version: string; approval_id: number; allocations: PostingAllocation[];
+}, key: string, signal: AbortSignal) {
+  const row = responseRecord(await post(objectPath(paths.sales + "approved/", id) + "post/", payload, signal, "POST", key));
   if (row.id !== id) invalidResponse();
 }
 

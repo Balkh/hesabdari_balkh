@@ -643,6 +643,46 @@ try {
   await waitText(revokeReason);
   await until(() => evaluate('Boolean(document.querySelector(\'input[data-line-field="unit_price"]\'))'), 'editing restored after revocation');
   console.log('REAL COMMERCIAL APPROVAL PASS: GM MFA, exact invoice attestation, mobile RTL, and revocation with preserved reason.');
+
+  await clickText('ارسال دوباره برای بررسی');
+  await waitText('برای تأیید، فاکتور همین نسخه را پیوست کنید.');
+  await chooseFixtureInvoice(correctedInvoice);
+  await clickText('پیوست مدرک');
+  await waitText('تأیید تجاری این نسخه');
+  await evaluate('document.querySelector(\'input[name="invoice_matches"]\').click()');
+  await clickText('تأیید تجاری این نسخه');
+  await waitText('تأیید تجاری این نسخه ثبت شد.');
+  await clickText('English');
+  await clickText('Sign out');
+  await login('browser-accountant');
+  await clickText('Sales');
+  await clickText('Approved sales');
+  await clickText('Open document');
+  await waitText('Allocate warehouses and post');
+  await evaluate('document.querySelector(".sale-posting summary").click()');
+  assert.equal(await evaluate('document.querySelector(".posting-quantity bdi").textContent'), '0 / 3');
+  await chooseDraftReference('Warehouse · Line 1 · 1', 'Keeper assigned warehouse');
+  await fill('.posting-allocation:first-of-type [data-allocation-quantity]', '1');
+  await clickText('Add warehouse');
+  await chooseDraftReference('Warehouse · Line 1 · 2', 'Restricted warehouse');
+  await fill('.posting-allocation:last-of-type [data-allocation-quantity]', '2');
+  await clickText('Post this sale');
+  await waitText('The sale date must be in an open fiscal period.');
+  execFileSync(process.env.ERP_BROWSER_TEST_PY, [process.env.ERP_BROWSER_POSTING_SEED]);
+  await clickText('دری');
+  await call('Emulation.setDeviceMetricsOverride', { width: 360, height: 800, deviceScaleFactor: 1, mobile: false });
+  await until(() => evaluate('document.documentElement.scrollWidth <= innerWidth'), 'warehouse allocation fits narrow RTL screens');
+  await evaluate('document.querySelector(".sale-posting").scrollIntoView({block:"center"})');
+  await screenshot('balkh-sale-posting-mobile-dari');
+  await clickText('ثبت مالی این فروش');
+  await waitText('فروش ثبت مالی شد.');
+  await waitText('ثبت مالی شده');
+  await waitText('JE-' + submittedNumber);
+  await until(() => evaluate('Boolean(document.querySelector(".posting-receipt"))'), 'posted financial receipt');
+  await evaluate('document.querySelector(".posting-receipt").scrollIntoView({block:"center"})');
+  await screenshot('balkh-sale-posted-mobile-dari');
+  await call('Emulation.clearDeviceMetricsOverride');
+  console.log('REAL FINANCIAL SALE POSTING PASS: accountant authorization, fiscal-period rejection, split allocation in RTL, and journal receipt.');
 } catch (error) {
   if (ws?.readyState === WebSocket.OPEN) {
     await screenshot('failure').catch(() => {});

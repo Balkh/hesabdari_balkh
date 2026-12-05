@@ -19,6 +19,7 @@ export PYTHONPATH="$WORK:$ROOT/backend${PYTHONPATH:+:$PYTHONPATH}"
 export ERP_BROWSER_EVIDENCE="$EVIDENCE"
 export ERP_BROWSER_TEST_PY="$PY"
 export ERP_BROWSER_GM_TOTP_FILE="$WORK/browser-gm-totp"
+export ERP_BROWSER_POSTING_SEED="$WORK/browser_posting_seed.py"
 cat > "$WORK/erp_browser_test_settings.py" <<'PYSETTINGS'
 import os
 from config.settings.test import *
@@ -33,6 +34,36 @@ ERP_RBAC_ENFORCEMENT = True
 ERP_RBAC_ALLOW_AUTHENTICATED_ONLY = False
 ERP_MFA_KEY_PROVIDER = "security.test_auth_views.StaticMFAKeyProvider"
 PYSETTINGS
+cat > "$ERP_BROWSER_POSTING_SEED" <<'PYPOSTING'
+import os
+from datetime import date
+import django
+
+assert os.environ["DJANGO_SETTINGS_MODULE"] == "erp_browser_test_settings"
+django.setup()
+
+from accounting.coa import seed_chart_of_accounts
+from accounting.models import JournalEntry
+from fiscal_periods.services import create_period
+from inventory.models import StockMovement
+from inventory.services import assign_warehouse_account, receive_stock
+from sales.models import Sale, SaleStatus
+from warehouses.models import Warehouse
+
+sale = Sale.objects.get(status=SaleStatus.APPROVED)
+assert not JournalEntry.objects.exists() and not StockMovement.objects.exists()
+seed_chart_of_accounts()
+create_period(name="Browser posting fixture", start_date=date(2026, 1, 1), end_date=date(2026, 12, 31))
+line = sale.lines.get()
+for warehouse_name, account, cost in (
+    ("Keeper assigned warehouse", "1410", "4.0000"),
+    ("Restricted warehouse", "1420", "6.0000"),
+):
+    warehouse = Warehouse.objects.get(name=warehouse_name)
+    assign_warehouse_account(warehouse=warehouse, account=account)
+    receive_stock(product=line.product, warehouse=warehouse, quantity=5, unit_cost=cost, currency=sale.currency,
+                  movement_date=date(2026, 1, 5), reference="Browser posting stock")
+PYPOSTING
 cd "$ROOT/backend"
 "$PY" manage.py migrate --no-input > "$EVIDENCE/migrate.log" 2>&1
 "$PY" manage.py shell -c '
@@ -142,6 +173,9 @@ cd "$ROOT/backend"
 "$PY" manage.py shell -c '
 import hashlib
 from decimal import Decimal
+from accounting.balances import account_balance
+from accounting.models import Account
+from customer_custody.models import CustomerCustodyEvent, CustomerOwnershipEntitlement
 from parties.models import Party
 from categories.models import Category
 from uom.models import UnitOfMeasure
@@ -149,10 +183,11 @@ from products.models import Product
 from warehouses.models import Warehouse
 from accounting.models import JournalEntry
 from inventory.models import StockMovement
+from inventory.stock import stock_for
 from party_ledger.models import PartyLedgerAttribution
 from documents.models import DraftForm
 from purchases.models import Purchase, PurchaseStatus
-from sales.models import Sale, SaleApprovalRevocation, SaleCommercialApproval, SaleEvidence, SaleReviewAssignment, SaleReviewReturn, SaleStatus
+from sales.models import Sale, SaleApprovalRevocation, SaleCommercialApproval, SaleEvidence, SaleLineWarehouseAllocation, SaleReviewAssignment, SaleReviewReturn, SaleStatus
 from security.audit_chain import verify_audit_chain
 from security.models import AuditEvent
 party = Party.objects.get(name="Browser created")
@@ -171,8 +206,8 @@ assert purchase.status == PurchaseStatus.DRAFT and purchase.supplier.name == "Br
 assert purchase.warehouse == warehouse and purchase.description == "Reviewed purchase draft"
 assert str(purchase.lines.get().unit_price) == "12.3456"
 sale = Sale.objects.get()
-assert sale.status == SaleStatus.RETURNED and sale.customer == party
-assert sale.submitted_by.username == "browser-accountant" and sale.submitted_at and len(sale.submitted_version) == 64
+assert sale.status == SaleStatus.FINALIZED and sale.customer == party
+assert sale.submitted_by.username == "browser-gm" and sale.submitted_at and len(sale.submitted_version) == 64
 assignment = SaleReviewAssignment.objects.get(sale=sale)
 assert assignment.version != sale.submitted_version and assignment.assigned_by.username == "browser-gm"
 assert assignment.reviewer.username == "browser-reviewer"
@@ -187,20 +222,34 @@ assert invoice.filename == "فاکتور فروش نمونه.pdf"
 assert hashlib.sha256(bytes(invoice.content)).hexdigest() == invoice.sha256
 assert AuditEvent.objects.filter(entity="SaleEvidence", entity_id=str(invoice.pk), action="ACCESS_GRANTED",
                                  user__username="browser-reviewer").exists()
-approval = SaleCommercialApproval.objects.get(sale=sale)
+revocation = SaleApprovalRevocation.objects.get(approval__sale=sale)
+revoked_approval = revocation.approval
+assert revoked_approval.version != sale.submitted_version and revoked_approval.approved_by.username == "browser-gm"
+assert revocation.revoked_by.username == "browser-gm" and revoked_approval.approved_at < revocation.revoked_at
+assert revocation.reason == "مقدار یکی از اقلام فاکتور باید اصلاح شود."
+approval = SaleCommercialApproval.objects.get(sale=sale, version=sale.submitted_version)
 assert approval.version == sale.submitted_version and approval.approved_by.username == "browser-gm"
 assert approval.invoice.version == approval.version and approval.invoice.filename == "فاکتور اصلاح شده.pdf"
 assert Decimal(approval.submitted_snapshot["total"]) == Decimal("76.50")
-revocation = SaleApprovalRevocation.objects.get(approval=approval)
-assert revocation.revoked_by.username == "browser-gm" and approval.approved_at < revocation.revoked_at
-assert revocation.reason == "مقدار یکی از اقلام فاکتور باید اصلاح شود."
 assert AuditEvent.objects.filter(entity="SaleCommercialApproval", action="APPROVE", entity_id=str(approval.pk)).exists()
 assert sale.lines.get().unit == product.primary_uom and str(sale.lines.get().unit_price) == "25.5000"
 assert DraftForm.objects.count() == 2
 assert DraftForm.objects.filter(purchase=purchase, completed_at__isnull=False).exists()
 source = DraftForm.objects.get(sale=sale, completed_at__isnull=False)
 assert source.form["lines"][0]["unit_price"] == "23.4567"
-assert not JournalEntry.objects.exists() and not StockMovement.objects.exists() and not PartyLedgerAttribution.objects.exists()
+assert sale.journal_entry.number == f"JE-{sale.document_number}"
+assert JournalEntry.objects.filter(source_type="SALE").count() == 1
+assert JournalEntry.objects.filter(source_type="SALES_COGS").count() == 2
+assert StockMovement.objects.filter(movement_type="SALES_ISSUE").count() == 2
+allocations = SaleLineWarehouseAllocation.objects.filter(sale_line__sale=sale)
+assert {(row.warehouse.name, row.quantity) for row in allocations} == {("Keeper assigned warehouse", 1), ("Restricted warehouse", 2)}
+assert all(stock_for(product, row.warehouse) == 5 - row.quantity for row in allocations)
+assert account_balance(Account.objects.get(code="5100"))["balance"] == Decimal("16.00")
+assert account_balance(Account.objects.get(code="1310"))["balance"] == Decimal("76.50")
+assert PartyLedgerAttribution.objects.filter(party=party).count() == 1
+assert CustomerOwnershipEntitlement.objects.filter(sale_line__sale=sale).count() == 1
+assert not CustomerCustodyEvent.objects.exists()
+assert AuditEvent.objects.filter(entity="Sale", action="POST", user__username="browser-accountant").count() == 1
 assert verify_audit_chain()["valid"]
-print("Browser persistence, zero financial effects and audit integrity: PASS")
+print("Browser persistence, exact posting effects and audit integrity: PASS")
 '

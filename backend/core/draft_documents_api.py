@@ -7,7 +7,7 @@ from decimal import DecimalException
 
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db import DataError, transaction
-from django.db.models import F
+from django.db.models import F, Q
 from rest_framework import status
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import api_view, authentication_classes, parser_classes, permission_classes
@@ -63,10 +63,13 @@ def save_draft_once(request, input_class, service, *, operation, success_status,
 def draft_document_views(*, domain, model, draft_status, target_kind, date_field, party_field, detail_fields,
                          create, create_input, update=None, update_input=None, edit_fields=None,
                          submitted_statuses=(), review_version=None, review_fields=None, submitted_details=None,
-                         correction_status=None, return_details=None):
+                         correction_status=None, return_details=None, submitted_filter=None):
     permission_key = f"{domain}.document.view"
     editable_statuses = (draft_status, correction_status) if correction_status else (draft_status,)
-    readable_statuses = (*editable_statuses, *submitted_statuses)
+    submitted_clause = Q(status__in=submitted_statuses)
+    if submitted_filter is not None:
+        submitted_clause &= submitted_filter
+    readable = Q(status__in=editable_statuses) | submitted_clause
 
     def require_non_keeper(request, reason):
         if keeper_limited(request.user):
@@ -145,7 +148,7 @@ def draft_document_views(*, domain, model, draft_status, target_kind, date_field
         # The editable fields and correction or submission token must describe the same version.
         lock_document = may_submit or (return_details is not None and may_edit)
         with transaction.atomic() if lock_document else nullcontext():
-            available = draft_projection(model.objects.filter(status__in=readable_statuses)).select_related("currency")
+            available = draft_projection(model.objects.filter(readable)).select_related("currency")
             if lock_document:
                 available = available.select_for_update(of=("self",))
             draft = available.filter(pk=pk).first()

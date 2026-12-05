@@ -44,6 +44,15 @@ class SaleQuerySet(models.QuerySet):
         locked_version = self.filter(pk=pk, status=expected_status, submitted_version=version)
         return super(SaleQuerySet, locked_version).update(status=new_status)
 
+    def _post_approved_version(self, *, pk, version, journal_id, finalized_at):
+        approved = self.filter(
+            pk=pk, status=SaleStatus.APPROVED, submitted_version=version,
+            journal_entry__isnull=True, finalized_at__isnull=True,
+        )
+        return super(SaleQuerySet, approved).update(
+            status=SaleStatus.FINALIZED, finalized_at=finalized_at, journal_entry_id=journal_id,
+        )
+
     def update(self, **kwargs):
         if "status" in kwargs or self.filter(status__in=_SALE_LOCKED_STATES).exists():
             raise PostedImmutabilityError("Sale workflow state and locked sales require the domain service")

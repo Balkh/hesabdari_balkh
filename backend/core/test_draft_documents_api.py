@@ -11,12 +11,18 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from accounting.models import JournalEntry, PostedImmutabilityError
+from accounting.balances import account_balance
+from accounting.coa import seed_chart_of_accounts
+from accounting.models import Account, JournalEntry, PostedImmutabilityError
 from categories.services import create_category
 from core.models import IdempotencyRecord
 from currencies.models import Currency
+from customer_custody.models import CustomerCustodyEvent, CustomerOwnershipEntitlement
 from documents.models import NumberSequence
+from fiscal_periods.services import close_period, create_period, reopen_period
 from inventory.models import StockMovement
+from inventory.services import assign_warehouse_account, receive_stock
+from inventory.stock import stock_for
 from parties.services import create_party
 from party_ledger.models import PartyLedgerAttribution
 from products.services import create_product
@@ -25,7 +31,7 @@ from purchases.services import create_purchase
 from sales.evidence import MAX_EVIDENCE_BYTES
 from sales.models import (
     PaymentMode, Sale, SaleApprovalRevocation, SaleCommercialApproval, SaleEvidence, SaleLine,
-    SaleReviewAssignment, SaleReviewReturn, SaleStatus, SalesChannel,
+    SaleLineWarehouseAllocation, SaleReviewAssignment, SaleReviewReturn, SaleStatus, SalesChannel,
 )
 from sales.services import SalesValidationError, create_sale, finalize_sale
 from security.audit_chain import verify_audit_chain
@@ -631,6 +637,120 @@ class DraftDocumentApiTests(TestCase):
         self.assertEqual(SaleCommercialApproval.objects.count(), 2)
         self.assertEqual(SaleApprovalRevocation.objects.count(), 1)
         self.assertFalse(JournalEntry.objects.exists() or StockMovement.objects.exists() or PartyLedgerAttribution.objects.exists())
+        self.assertTrue(verify_audit_chain()["valid"])
+
+    def test_approved_sale_posting_links_the_journal_and_applies_exact_warehouse_cogs_once(self):
+        accountant, actor = self.session("posting-accountant", "ACCOUNTANT")
+        keeper, keeper_user = self.session("posting-keeper", "WAREHOUSE_KEEPER")
+        gm, gm_user, gm_session = self.gm_session("posting-gm")
+        gm_session.mfa_verified_at = timezone.now()
+        gm_session.save(update_fields=["mfa_verified_at"])
+        post_permission = Permission.objects.get(key="sales.document.post")
+        UserPermissionOverride.objects.create(user=keeper_user, permission=post_permission, effect="ALLOW")
+        draft_url = f"/api/v1/sales/drafts/{self.sale.pk}/"
+        post_url = f"/api/v1/sales/approved/{self.sale.pk}/post/"
+        approve_url = f"/api/v1/sales/submitted/{self.sale.pk}/approve/"
+        version = accountant.get(draft_url).data["review_version"]
+        line_id = self.sale.lines.get().pk
+        wh_b = create_warehouse(name="Posting second warehouse", name_fa="گدام دوم")
+        allocations = [
+            {"line_id": line_id, "warehouse_id": self.warehouse.pk, "quantity": 1},
+            {"line_id": line_id, "warehouse_id": wh_b.pk, "quantity": 1},
+        ]
+        payload = {"version": version, "approval_id": 1, "allocations": allocations}
+
+        def change(client, url, values, key):
+            return client.post(url, values, format="json", HTTP_IDEMPOTENCY_KEY=key)
+
+        self.assertEqual(change(accountant, post_url, payload, "post-draft").status_code, 409)
+        self.assertEqual(change(accountant, draft_url + "submit/", {"version": version}, "post-submit").status_code, 200)
+        self.assertEqual(change(accountant, post_url, payload, "post-submitted").status_code, 409)
+        png = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+lIukAAAAASUVORK5CYII=")
+        invoice = accountant.post(draft_url + "evidence/", {
+            "version": version, "kind": "INVOICE", "file": SimpleUploadedFile("invoice.png", png, content_type="image/png"),
+        }, format="multipart")
+        self.assertEqual(invoice.status_code, 200, invoice.data)
+        invoice_id = invoice.data["id"]
+        approved = change(gm, approve_url, {"version": version, "invoice_id": invoice_id, "invoice_check": "MATCHED"},
+                          "post-approve")
+        self.assertEqual(approved.status_code, 200, approved.data)
+        approval = SaleCommercialApproval.objects.get(sale=self.sale)
+        payload["approval_id"] = approval.pk
+        self.assertTrue(accountant.get(draft_url).data["submission"]["can_post"])
+        self.assertEqual(change(keeper, post_url, payload, "post-keeper").status_code, 403)
+        denied = UserPermissionOverride.objects.create(user=actor, permission=post_permission, effect="DENY")
+        self.assertEqual(change(accountant, post_url, payload, "post-denied").status_code, 403)
+        self.assertNotIn("can_post", accountant.get(draft_url).data["submission"])
+        denied.delete()
+        self.assertEqual(change(accountant, post_url, {**payload, "approval_id": approval.pk + 1}, "post-old").status_code, 409)
+        no_period = change(accountant, post_url, payload, "post-no-period")
+        self.assertEqual((no_period.status_code, no_period.data["error"]["code"]), (409, "sale_post_period"))
+
+        seed_chart_of_accounts()
+        period = create_period(name="Posting fixture", start_date=date(2026, 1, 1), end_date=date(2026, 12, 31))
+        no_stock = change(accountant, post_url, payload, "post-no-stock")
+        self.assertEqual((no_stock.status_code, no_stock.data["error"]["code"]), (409, "sale_post_stock"))
+        for wh, cost in ((self.warehouse, "4.0000"), (wh_b, "6.0000")):
+            receive_stock(product=self.product, warehouse=wh, quantity=4, unit_cost=cost,
+                          currency=self.sale.currency, movement_date=self.sale.sale_date, reference="Fixture receipt")
+        missing_mapping = change(accountant, post_url, payload, "post-no-mapping")
+        self.assertEqual((missing_mapping.status_code, missing_mapping.data["error"]["code"]), (409, "sale_post_stock"))
+        assign_warehouse_account(warehouse=self.warehouse, account="1410")
+        assign_warehouse_account(warehouse=wh_b, account="1420")
+        close_period(period, user=gm_user, reason="Closed fixture")
+        closed = change(accountant, post_url, payload, "post-closed")
+        self.assertEqual((closed.status_code, closed.data["error"]["code"]), (409, "sale_post_period"))
+        reopen_period(period, user=gm_user, reason="Continue fixture")
+        self.assertEqual(change(accountant, post_url, {**payload, "allocations": allocations[:1]}, "post-short").status_code, 400)
+        duplicate_rows = [allocations[0], allocations[0]]
+        self.assertEqual(change(accountant, post_url, {**payload, "allocations": duplicate_rows}, "post-duplicate").status_code, 400)
+        bad_line = [{**allocations[0], "line_id": line_id + 999}, allocations[1]]
+        self.assertEqual(change(accountant, post_url, {**payload, "allocations": bad_line}, "post-other-line").status_code, 400)
+        SaleEvidence._base_manager.filter(pk=invoice_id).update(content=b"corrupted fixture")
+        self.assertEqual(change(accountant, post_url, payload, "post-bad-invoice").status_code, 503)
+        SaleEvidence._base_manager.filter(pk=invoice_id).update(content=png)
+        SaleLine._base_manager.filter(pk=line_id).update(quantity=3)
+        self.assertEqual(change(accountant, post_url, payload, "post-changed-terms").status_code, 409)
+        SaleLine._base_manager.filter(pk=line_id).update(quantity=2)
+
+        with patch("sales.services.record_audit_event", side_effect=RuntimeError("fixture final posting audit rollback")):
+            self.assertEqual(change(accountant, post_url, payload, "post-once").status_code, 500)
+        self.sale.refresh_from_db()
+        self.assertEqual(self.sale.status, SaleStatus.APPROVED)
+        self.assertFalse(JournalEntry.objects.exists() or SaleLineWarehouseAllocation.objects.exists()
+                         or CustomerOwnershipEntitlement.objects.exists() or PartyLedgerAttribution.objects.exists())
+        self.assertEqual([stock_for(self.product, wh) for wh in (self.warehouse, wh_b)], [4, 4])
+        for _ in range(2):
+            response = change(accountant, post_url, payload, "post-once")
+            self.assertEqual((response.status_code, response.data), (200, {"id": self.sale.pk}))
+        self.assertEqual(change(accountant, post_url, payload, "post-again").status_code, 409)
+        self.sale.refresh_from_db()
+        self.assertEqual(self.sale.status, SaleStatus.FINALIZED)
+        self.assertEqual(self.sale.journal_entry.number, f"JE-{self.sale.document_number}")
+        self.assertEqual(JournalEntry.objects.filter(source_type="SALE").count(), 1)
+        self.assertEqual(JournalEntry.objects.filter(source_type="SALES_COGS").count(), 2)
+        self.assertEqual([stock_for(self.product, wh) for wh in (self.warehouse, wh_b)], [3, 3])
+        self.assertEqual(account_balance(Account.objects.get(code="5100"))["balance"], Decimal("10.00"))
+        self.assertEqual(account_balance(Account.objects.get(code="1310"))["balance"], Decimal("24.69"))
+        self.assertTrue(PartyLedgerAttribution.objects.filter(party=self.customer).exists())
+        self.assertEqual(CustomerOwnershipEntitlement.objects.filter(sale_line_id=line_id).count(), 1)
+        self.assertFalse(CustomerCustodyEvent.objects.exists())
+        audit = AuditEvent.objects.get(entity="Sale", entity_id=str(self.sale.pk), action="POST")
+        self.assertEqual((audit.user_id, audit.new_state["approval_id"], audit.new_state["submitted_version"]),
+                         (actor.pk, approval.pk, version))
+        posted, = accountant.get("/api/v1/sales/posted/").data["results"]
+        self.assertEqual((posted["id"], posted["status"]), (self.sale.pk, SaleStatus.FINALIZED))
+        self.assertEqual(accountant.get("/api/v1/sales/approved/").data["count"], 0)
+        submission = accountant.get(draft_url).data["submission"]
+        self.assertEqual(submission["posting"]["journal_number"], self.sale.journal_entry.number)
+        self.assertEqual(len(submission["posting"]["allocations"]), 2)
+        self.assertNotIn("can_post", submission)
+        self.assertEqual(accountant.get(f"{draft_url}evidence/{invoice_id}/").content, png)
+        revoke_url = f"/api/v1/sales/approved/{self.sale.pk}/revoke/"
+        self.assertEqual(change(gm, revoke_url, {"version": version, "approval_id": approval.pk, "reason": "Test"},
+                                "revoke-posted").status_code, 409)
+        with self.assertRaises(PostedImmutabilityError):
+            self.sale.delete()
         self.assertTrue(verify_audit_chain()["valid"])
 
     def test_sale_submission_rejects_stale_versions_and_rolls_back_failed_audit(self):
