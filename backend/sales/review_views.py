@@ -15,9 +15,8 @@ from core.draft_inputs import DraftInput
 from core.draft_reference_labels import draft_reference_labels
 from documents.draft_forms import visible_draft_forms
 from documents.models import DraftFormKind
-from security.authorization import has_live_unscoped_grant
 from security.master_visibility import deny_scope, keeper_limited
-from security.operation_registry import BINDING_TARGET_SALE, OperationSpec, TARGET_URL_KWARG, erp_operations
+from security.operation_registry import BINDING_TARGET_SALE, OBJECT, OperationSpec, TARGET_URL_KWARG, erp_operations
 from security.permissions import HasErpOperation, IsAuthenticatedForERP, IsGMWithVerifiedMFA, RequireStrictRBAC
 from .approval import APPROVE_OPERATION, REVOKE_APPROVAL_OPERATION
 from .draft_inputs import sale_commercial_fields
@@ -33,6 +32,12 @@ from .services import (
 SUBMIT_OPERATION = "sales.document.review.submit"
 ASSIGN_OPERATION = "sales.document.review.assign"
 RETURN_OPERATION = "sales.document.review.return"
+POSTED_JOURNAL_PROJECTION = OperationSpec(
+    operation_id="sales.document.posting.journal_reference",
+    permission_key="accounting.journal.view",
+    binding_kind=OBJECT, target_kind=BINDING_TARGET_SALE,
+    target_source=TARGET_URL_KWARG, target_kwarg="pk",
+)
 logger = logging.getLogger("core.requests")
 
 
@@ -101,9 +106,9 @@ def sale_submission_details(request, sale, *, include_source=True):
                 details["can_post"] = True
         else:
             posting = {"posted_at": sale.finalized_at}
-            if has_live_unscoped_grant(request.user, "accounting.journal.view"):
+            if HasErpOperation.allows_object_projection(request, POSTED_JOURNAL_PROJECTION):
                 posting["journal_number"] = sale.journal_entry.number
-            if has_live_unscoped_grant(request.user, "warehouses.warehouse.view"):
+            if HasErpOperation.allows_projection_for_operation(request, "warehouses.warehouse.collection.list"):
                 posting["allocations"] = list(SaleLineWarehouseAllocation.objects.filter(
                     sale_line__sale=sale,
                 ).order_by("sale_line_id", "warehouse_id").values(

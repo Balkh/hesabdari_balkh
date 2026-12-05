@@ -745,6 +745,20 @@ class DraftDocumentApiTests(TestCase):
         self.assertEqual(submission["posting"]["journal_number"], self.sale.journal_entry.number)
         self.assertEqual(len(submission["posting"]["allocations"]), 2)
         self.assertNotIn("can_post", submission)
+        for permission_key, hidden_field in (
+            ("accounting.journal.view", "journal_number"),
+            ("warehouses.warehouse.view", "allocations"),
+        ):
+            with self.subTest(permission=permission_key):
+                blocked = UserPermissionOverride.objects.create(
+                    user=actor, permission=Permission.objects.get(key=permission_key), effect="DENY",
+                )
+                detail = accountant.get(draft_url)
+                blocked.delete()
+                self.assertEqual(detail.status_code, 200, detail.data)
+                expected = submission["posting"].copy()
+                del expected[hidden_field]
+                self.assertEqual(detail.data["submission"]["posting"], expected)
         self.assertEqual(accountant.get(f"{draft_url}evidence/{invoice_id}/").content, png)
         revoke_url = f"/api/v1/sales/approved/{self.sale.pk}/revoke/"
         self.assertEqual(change(gm, revoke_url, {"version": version, "approval_id": approval.pk, "reason": "Test"},

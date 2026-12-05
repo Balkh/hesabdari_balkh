@@ -167,7 +167,16 @@ class HasErpOperation(BasePermission):
         return HasErpOperation._allows_projection(request, operation_id=operation_id)
 
     @staticmethod
-    def _allows_projection(request, *, method=None, operation_id=None):
+    def allows_object_projection(request, projection):
+        """Check a server-declared field projection bound to the authorized GET object."""
+        from security.operation_registry import OBJECT, OperationSpec
+
+        if not isinstance(projection, OperationSpec) or projection.binding_kind != OBJECT:
+            return False
+        return HasErpOperation._allows_projection(request, object_projection=projection)
+
+    @staticmethod
+    def _allows_projection(request, *, method=None, operation_id=None, object_projection=None):
         import logging
 
         from django.conf import settings
@@ -188,7 +197,9 @@ class HasErpOperation(BasePermission):
             if (primary_method != "GET" or primary is None
                     or primary.operation_id != context.get("operation_id")):
                 return False
-            additional = OPERATION_SPECS.get(operation_id) if operation_id is not None else operations.get(method)
+            additional = object_projection
+            if additional is None:
+                additional = OPERATION_SPECS.get(operation_id) if operation_id is not None else operations.get(method)
             if additional is None:
                 return False
 
