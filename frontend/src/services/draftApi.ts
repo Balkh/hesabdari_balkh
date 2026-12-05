@@ -36,6 +36,10 @@ export const maxPostingAllocations = 10_000;
 type PostedAllocation = { sale_line_id: number; warehouse_id: number; quantity: number;
   warehouse_name: string; warehouse_name_fa: string; checked_quantity?: number };
 export type SalePosting = { posted_at: string; journal_number?: string; allocations?: PostedAllocation[] };
+export type WarehouseCheckAllocation = {
+  id: number; document_number: string; product_code: string; product_name: string; product_name_fa: string;
+  quantity: number; checked_quantity: number;
+};
 export type SaleSubmission = {
   submitted_at: string; submitted_by: string; version: string;
   subtotal: string; total_discount: string; total: string;
@@ -339,6 +343,30 @@ export async function postApprovedSale(id: number, payload: {
 }, key: string, signal: AbortSignal) {
   const row = responseRecord(await post(objectPath(paths.sales + "approved/", id) + "post/", payload, signal, "POST", key));
   if (row.id !== id) invalidResponse();
+}
+
+export async function getWarehouseCheckAllocations(warehouseId: number, query: Query, signal: AbortSignal) {
+  const path = objectPath(paths.sales + "warehouses/", warehouseId) + "checks/";
+  const data = responseRecord(await request(path + queryString(query), { signal }));
+  return checkedPage(data, query, (value): WarehouseCheckAllocation => {
+    const row = responseRecord(value);
+    if (!positiveId(row.id) || !positiveId(row.quantity) || typeof row.checked_quantity !== "number" ||
+        !Number.isSafeInteger(row.checked_quantity) || row.checked_quantity < 0 || row.checked_quantity >= row.quantity ||
+        typeof row.document_number !== "string" || typeof row.product_code !== "string" ||
+        typeof row.product_name !== "string" || typeof row.product_name_fa !== "string") invalidResponse();
+    return { id: row.id, document_number: row.document_number, product_code: row.product_code,
+      product_name: row.product_name, product_name_fa: row.product_name_fa,
+      quantity: row.quantity, checked_quantity: row.checked_quantity };
+  });
+}
+
+export async function issueWarehouseCheck(warehouseId: number, allocationId: number, quantity: number,
+  key: string, signal: AbortSignal) {
+  const path = objectPath(paths.sales + "warehouses/", warehouseId) + "checks/";
+  const row = responseRecord(await post(path, { allocation_id: allocationId, quantity }, signal, "POST", key));
+  if (!positiveId(row.id) || row.quantity !== quantity || typeof row.number !== "string" || !row.number ||
+      typeof row.issued_at !== "string" || !Number.isFinite(Date.parse(row.issued_at))) invalidResponse();
+  return row.number;
 }
 
 export async function attachSaleEvidence(id: number, version: string, kind: SaleEvidenceKind, file: File,

@@ -692,6 +692,26 @@ try {
   await waitText('Warehouse check progress');
   await waitText('Remaining to check');
   console.log('REAL FINANCIAL SALE POSTING PASS: accountant authorization, fiscal-period rejection, split allocation in RTL, and journal receipt.');
+  await clickText('Sign out');
+  await login('browser-keeper');
+  await clickText('Warehouses');
+  await waitText('Keeper assigned warehouse');
+  await clickText('Details');
+  await waitText('Warehouse check queue');
+  await waitText(submittedNumber);
+  assert.equal(await evaluate('document.querySelector(".warehouse-execution").textContent.includes("Restricted warehouse")'), false);
+  await clickText('دری');
+  await call('Emulation.setDeviceMetricsOverride', { width: 360, height: 800, deviceScaleFactor: 1, mobile: false });
+  await clickText('انتخاب مقدار');
+  await fill('.warehouse-execution input[inputmode="numeric"]', '۱');
+  await evaluate('document.querySelector(".warehouse-execution-list form").scrollIntoView({block:"center"})');
+  await until(() => evaluate('document.documentElement.scrollWidth <= innerWidth'), 'keeper queue fits narrow RTL screens');
+  await screenshot('balkh-warehouse-keeper-mobile-dari');
+  await clickText('صدور چک خروج');
+  await waitText('چک خروج صادر شد');
+  await waitText('قلمی برای صدور چک در این گدام پیدا نشد.');
+  await call('Emulation.clearDeviceMetricsOverride');
+  console.log('REAL WAREHOUSE CHECK PASS: scoped Keeper queue, Dari quantity input, check issuance and updated availability.');
 } catch (error) {
   if (ws?.readyState === WebSocket.OPEN) {
     await screenshot('failure').catch(() => {});

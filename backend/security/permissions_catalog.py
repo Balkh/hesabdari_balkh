@@ -1215,6 +1215,16 @@ SECURITY_PERMISSION_CATALOG: Tuple[Dict[str, object], ...] = (
         "status": 'ENDPOINT',
     },
     {
+        "key": 'sales.warehousecheck.issue',
+        "domain": 'sales',
+        "resource": 'warehousecheck',
+        "action": 'issue',
+        "description": 'Issue a warehouse check for an allocated posted sale in the assigned warehouse',
+        "is_sensitive": False,
+        "scope_policy": 'WAREHOUSE_REQUIRED',
+        "status": 'ENDPOINT',
+    },
+    {
         "key": 'sales.document.review',
         "domain": 'sales',
         "resource": 'document',
@@ -1856,6 +1866,7 @@ GM_SEED_PERMISSION_KEYS: Tuple[str, ...] = (
     'sales.document.post',
     'sales.document.reverse',
     'sales.document.review',
+    'sales.warehousecheck.issue',
     'sales.document.submit',
     'sales.document.view',
     'sales.refund.create',
@@ -2053,19 +2064,19 @@ ROLE_SEEDS: Tuple[Tuple[str, str, str, str, Tuple[str, ...]], ...] = (
 
 # §15.4 exact totals enforced by validate_catalog().
 EXPECTED_CATALOG_TOTALS = {
-    "keys": 164,
+    "keys": 165,
     "domains": 20,
     "scope_NONE": 143,
-    "scope_WAREHOUSE_REQUIRED": 10,
+    "scope_WAREHOUSE_REQUIRED": 11,
     "scope_OBJECT_REQUIRED": 2,
     "scope_UNRESOLVED": 9,
-    "status_ENDPOINT": 14,
+    "status_ENDPOINT": 15,
     "status_SERVICE": 53,
     "status_MATRIX": 88,
     "status_RESERVED": 9,
     "status_UNRESOLVED": 0,
     "sensitive": 30,
-    "seed_GM": 155,
+    "seed_GM": 156,
     "seed_ACCOUNTANT": 102,
     "seed_WAREHOUSE_KEEPER": 12,
 }

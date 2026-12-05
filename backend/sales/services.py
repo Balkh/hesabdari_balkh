@@ -719,7 +719,7 @@ def finalize_warehouse_check(*, check, user=None, acknowledge_negative=False,
                              idempotency_key=None):
     actor = _actor(user)
     with transaction.atomic():
-        check = WarehouseCheck.objects.select_for_update().select_related(
+        check = WarehouseCheck.objects.select_for_update(of=("self",)).select_related(
             "sale", "sale_line__product", "sale_line__unit", "sale__customer"
         ).get(pk=getattr(check, "pk", check))
         if WarehouseCheckReversal.objects.filter(warehouse_check=check).exists():
@@ -911,7 +911,7 @@ def cancel_warehouse_check(*, check, reversal_date, reason, user=None,
     assert_posting_date_open(day)
 
     with transaction.atomic():
-        locked = WarehouseCheck.objects.select_for_update().select_related(
+        locked = WarehouseCheck.objects.select_for_update(of=("self",)).select_related(
             "sale", "sale_line__product", "sale__customer", "warehouse"
         ).get(pk=getattr(check, "pk", check))
         existing = WarehouseCheckReversal.objects.filter(

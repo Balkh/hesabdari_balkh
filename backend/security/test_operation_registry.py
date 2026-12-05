@@ -70,13 +70,21 @@ class OperationSpecValidationTests(SimpleTestCase):
 
     def test_warehouse_required_permission_is_rejected_until_target_binding_exists(self):
         with self.assertRaisesMessage(
-            ValueError, "no warehouse-target API operation"
+            ValueError, "No warehouse-target API operation"
         ):
             OperationSpec(
                 operation_id="test.inventory.view.collection",
                 permission_key="inventory.movement.view",
                 binding_kind=COLLECTION,
             )
+
+    def test_warehouse_check_rejects_collection_and_nonwarehouse_targets(self):
+        for binding in (
+            {"binding_kind": COLLECTION},
+            {"binding_kind": OBJECT, "target_kind": "SALE", "target_source": TARGET_URL_KWARG, "target_kwarg": "pk"},
+        ):
+            with self.subTest(binding=binding), self.assertRaisesMessage(ValueError, "must bind a warehouse URL target"):
+                OperationSpec(operation_id="test.warehousecheck", permission_key="sales.warehousecheck.issue", **binding)
 
     def test_request_user_cannot_choose_another_model(self):
         with self.assertRaises(ValueError):
@@ -142,6 +150,8 @@ class OperationSpecValidationTests(SimpleTestCase):
             "sales.document.commercial.list",
             "sales.document.financial.post",
             "sales.document.financial.list",
+            "sales.warehousecheck.allocations.list",
+            "sales.warehousecheck.object.issue",
             "sales.document.evidence.attach",
             "sales.document.evidence.download",
             "sales.document.evidence.assigned_download",
@@ -181,7 +191,7 @@ class OperationSpecValidationTests(SimpleTestCase):
             "products.product.object.set_active",
         }
         self.assertEqual(set(OPERATION_SPECS), expected)
-        self.assertEqual(len(OPERATION_SPECS), 82)
+        self.assertEqual(len(OPERATION_SPECS), 84)
 
     def test_shared_permission_key_can_have_distinct_collection_and_object_operations(self):
         collection = OPERATION_SPECS["purchases.landedcost.collection.list"]

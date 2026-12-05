@@ -24,8 +24,10 @@ CATALOG_DRIFT_CHECK_ID = "security.E001"
 CATALOG_INVALID_CHECK_ID = "security.E002"
 
 _COMPARED_FIELDS = ("domain", "resource", "action", "description", "is_sensitive")
-_SALE_REVIEW_PERMISSION_MIGRATION = ("security", "0019_sale_review_permissions")
-_SALE_REVIEW_PERMISSION_KEYS = frozenset({"sales.document.assign_review", "sales.document.review"})
+_ADDITIVE_PERMISSION_SEEDS = {
+    ("security", "0019_sale_review_permissions"): {"sales.document.assign_review", "sales.document.review"},
+    ("security", "0021_sale_warehouse_check_permission"): {"sales.warehousecheck.issue"},
+}
 
 
 def _registry_errors():
@@ -73,12 +75,13 @@ def _drift_errors_for_alias(alias):
     registry_keys = set(CATALOG_BY_KEY)
 
     missing_keys = registry_keys - db_keys
-    if missing_keys & _SALE_REVIEW_PERMISSION_KEYS:
+    if missing_keys:
         applied = MigrationRecorder(connections[alias]).applied_migrations()
-        # Allow migrate to reach the additive seed on a pre-existing catalog.
-        # Once that migration is recorded, both keys are required as usual.
-        if ("security", "0003_seed_rbac_catalog") in applied and _SALE_REVIEW_PERMISSION_MIGRATION not in applied:
-            missing_keys -= _SALE_REVIEW_PERMISSION_KEYS
+        # Only a pending additive seed can account for a known missing key.
+        if ("security", "0003_seed_rbac_catalog") in applied:
+            for migration, keys in _ADDITIVE_PERMISSION_SEEDS.items():
+                if migration not in applied:
+                    missing_keys -= keys
     missing = sorted(missing_keys)
     extra = sorted(db_keys - registry_keys)
     if missing:

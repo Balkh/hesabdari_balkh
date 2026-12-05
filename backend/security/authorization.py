@@ -359,6 +359,9 @@ _OPERATION_RESOURCE_BINDINGS = {
     "inventory.movement.view": _ResourceBinding(
         is_target_bound=True, target_kind=BINDING_TARGET_WAREHOUSE
     ),
+    "sales.warehousecheck.issue": _ResourceBinding(
+        is_target_bound=True, target_kind=BINDING_TARGET_WAREHOUSE
+    ),
     "security.account.view_own": _ResourceBinding(
         is_target_bound=True, target_kind=BINDING_TARGET_SELF_USER
     ),

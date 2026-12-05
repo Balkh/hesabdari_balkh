@@ -100,6 +100,8 @@ for key in ("security.account.view_own", "sales.document.review"):
 # mutation without bypassing the real permission resolver or GM MFA.
 accountant = get_user_model().objects.get(username="browser-accountant")
 keeper = get_user_model().objects.get(username="browser-keeper")
+UserPermissionOverride.objects.create(user=keeper,
+    permission=Permission.objects.get(key="sales.warehousecheck.issue"), effect="ALLOW")
 for action in ("create", "edit", "deactivate"):
     UserPermissionOverride.objects.create(user=accountant,
         permission=Permission.objects.get(key="warehouses.warehouse." + action), effect="ALLOW")
@@ -187,7 +189,7 @@ from inventory.stock import stock_for
 from party_ledger.models import PartyLedgerAttribution
 from documents.models import DraftForm
 from purchases.models import Purchase, PurchaseStatus
-from sales.models import Sale, SaleApprovalRevocation, SaleCommercialApproval, SaleEvidence, SaleLineWarehouseAllocation, SaleReviewAssignment, SaleReviewReturn, SaleStatus
+from sales.models import CheckStatus, Sale, SaleApprovalRevocation, SaleCommercialApproval, SaleEvidence, SaleLineWarehouseAllocation, SaleReviewAssignment, SaleReviewReturn, SaleStatus, WarehouseCheck
 from security.audit_chain import verify_audit_chain
 from security.models import AuditEvent
 party = Party.objects.get(name="Browser created")
@@ -248,7 +250,14 @@ assert account_balance(Account.objects.get(code="5100"))["balance"] == Decimal("
 assert account_balance(Account.objects.get(code="1310"))["balance"] == Decimal("76.50")
 assert PartyLedgerAttribution.objects.filter(party=party).count() == 1
 assert CustomerOwnershipEntitlement.objects.filter(sale_line__sale=sale).count() == 1
-assert not CustomerCustodyEvent.objects.exists()
+check = WarehouseCheck.objects.get(sale=sale)
+assert check.status == CheckStatus.FINALIZED and check.quantity == 1 and check.warehouse.name == "Keeper assigned warehouse"
+assert check.stock_movement_id is None and check.cogs_journal_id is None
+assert set(CustomerCustodyEvent.objects.values_list("warehouse_id", "event_type", "quantity")) == {
+    (check.warehouse_id, "PLACED", 1), (check.warehouse_id, "RELEASED", 1),
+}
+assert AuditEvent.objects.filter(entity="WarehouseCheck", entity_id=str(check.pk), action="POST",
+                                 user__username="browser-keeper").count() == 1
 assert AuditEvent.objects.filter(entity="Sale", action="POST", user__username="browser-accountant").count() == 1
 assert verify_audit_chain()["valid"]
 print("Browser persistence, exact posting effects and audit integrity: PASS")

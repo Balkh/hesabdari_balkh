@@ -83,7 +83,7 @@ class IdentityOutput(serializers.Serializer):
 
 
 def identity_views(*, resource, target_kind, model, create, update, set_active, validation_error,
-                   domain="catalog", warehouse_scoped=False):
+                   domain="catalog", warehouse_scoped=False, detail_projection=None):
     """Build distinct fixed registry operations over canonical identity services."""
     def spec(action, permission, *, object_bound=False):
         target = dict(target_kind=target_kind, target_source=TARGET_URL_KWARG,
@@ -165,6 +165,8 @@ def identity_views(*, resource, target_kind, model, create, update, set_active, 
             data["can_set_active"] = not limited and HasErpOperation.allows_projection_for_operation(
                 request, f"{domain}.{resource}.object.set_active",
             )
+            if detail_projection is not None:
+                data.update(detail_projection(request, row))
             return Response(data)
         if warehouse_scoped and keeper_limited(request.user):
             deny_scope(request, "KEEPER_WAREHOUSE_MUTATION_RESTRICTED")

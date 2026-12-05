@@ -5,6 +5,7 @@ import type { CatalogResource, CatalogInput, CatalogDetails, CatalogQuery, Catal
 import { getAssignedSales, getDraftForms, type DraftDomain } from "../services/draftApi";
 import { translations, type Language } from "../i18n/translations";
 import { Button, Card } from "../components";
+import { WarehouseCheckQueue } from "./WarehouseCheckQueue";
 import { actionsStyle, cellStyle, fieldStyle, gridStyle, stackStyle, tableScrollStyle, tableStyle, toolbarStyle, fieldsetStyle, helpStyle, noticeStyle } from "../theme/sharedStyles";
 
 type AccessState = "checking" | "allowed" | "denied" | "unavailable";
@@ -182,7 +183,9 @@ export function CatalogPage({ resource, language, onDenied }: { resource: Catalo
         {(row.can_edit || row.can_set_active) && <div style={actionsStyle}>
           {row.can_edit && <Button onClick={() => { setNotice(null); setPanel({ type: "edit", row, input: { name: row.name, name_fa: row.name_fa } }); }}>{t.edit}</Button>}
           {row.can_set_active && <Button variant={row.is_active ? "danger" : "secondary"} onClick={() => { setNotice(null); setPanel({ type: "status", row, reason: "" }); }}>{row.is_active ? t.deactivate : t.activate}</Button>}
-        </div>}</>}
+        </div>}
+        {resource === "warehouses" && row.can_issue_sale_checks &&
+          <WarehouseCheckQueue key={row.id} warehouseId={row.id} language={language} />}</>}
       {form && <form style={stackStyle} onSubmit={save}><fieldset style={fieldsetStyle} disabled={busy}>
         <label>{t.partyName}<input style={fieldStyle} required maxLength={200} dir="auto" value={form.input.name} onChange={e => change("name", e.target.value)}/></label>
         <label>{t.partyNameFa}<input style={fieldStyle} maxLength={200} dir="auto" value={form.input.name_fa} onChange={e => change("name_fa", e.target.value)}/></label>

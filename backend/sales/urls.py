@@ -6,7 +6,7 @@ from documents.draft_form_views import draft_form_views
 from documents.models import DraftFormKind
 from security.operation_registry import BINDING_TARGET_SALE
 
-from . import approval_views, evidence_views, posting_views, review_views
+from . import approval_views, evidence_views, posting_views, review_views, warehouse_check_views
 from .draft_inputs import SaleDraftInput, SaleDraftPatch, sale_commercial_fields, sale_draft_edit_fields
 from .models import Sale, SaleStatus
 from .services import create_sale, sale_review_version, update_sale_draft
@@ -45,6 +45,7 @@ urlpatterns = [
     path("approved/<int:pk>/revoke/", approval_views.revoke_approval, name="sale-commercial-revoke"),
     path("approved/<int:pk>/post/", posting_views.post_sale, name="sale-financial-post"),
     path("posted/", posting_views.posted_sales, name="financially-posted-sales"),
+    path("warehouses/<int:pk>/checks/", warehouse_check_views.warehouse_checks, name="sale-warehouse-checks"),
     path("reviews/", review_views.assigned_sales, name="sales-assigned-for-review"),
     path("reviews/<int:pk>/", review_views.assigned_sale_detail, name="sales-assigned-review-detail"),
     path("reviews/<int:pk>/return/", review_views.return_for_correction, name="sales-return-for-correction"),

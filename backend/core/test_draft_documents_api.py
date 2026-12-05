@@ -38,7 +38,10 @@ from sales.services import (
     prepare_warehouse_check,
 )
 from security.audit_chain import verify_audit_chain
-from security.models import AuditChainHead, AuditEvent, GMRoleSlot, Permission, Role, RolePermission, UserPermissionOverride, UserRoleAssignment
+from security.models import (
+    AuditChainHead, AuditEvent, GMRoleSlot, Permission, Role, RolePermission,
+    UserPermissionOverride, UserRoleAssignment, UserWarehouseScope,
+)
 from security.session_service import register_login_session
 from uom.services import create_uom
 from warehouses.services import create_warehouse
@@ -780,6 +783,47 @@ class DraftDocumentApiTests(TestCase):
         cancel_warehouse_check(check=check, reversal_date=self.sale.sale_date, reason="Goods still in custody",
                                user=actor, idempotency_key="cancel-posted-fixture", confirm_not_delivered=True)
         self.assertEqual(check_progress(), {self.warehouse.pk: 0, wh_b.pk: 0})
+
+        check_permission = Permission.objects.get(key="sales.warehousecheck.issue")
+        check_url = f"/api/v1/sales/warehouses/{self.warehouse.pk}/checks/"
+        other_warehouse_url = f"/api/v1/sales/warehouses/{wh_b.pk}/checks/"
+        allocations_by_warehouse = dict(SaleLineWarehouseAllocation.objects.filter(sale_line_id=line_id).values_list(
+            "warehouse_id", "id",
+        ))
+        issue = {"allocation_id": allocations_by_warehouse[self.warehouse.pk], "quantity": 1}
+        self.assertEqual(change(keeper, check_url, issue, "scope-required").status_code, 403)
+        scope = UserWarehouseScope.objects.create(user=keeper_user, warehouse=self.warehouse)
+        self.assertEqual(keeper.get(check_url).status_code, 403)
+        UserPermissionOverride.objects.create(user=keeper_user, permission=check_permission, effect="ALLOW")
+        self.assertEqual(keeper.get(other_warehouse_url).status_code, 403)
+        self.assertEqual(keeper.get(draft_url).status_code, 403)
+        self.assertEqual(gm.get(check_url).status_code, 403)
+        UserPermissionOverride.objects.create(user=actor, permission=check_permission, effect="ALLOW")
+        UserWarehouseScope.objects.create(user=actor, warehouse=self.warehouse)
+        self.assertEqual(accountant.get(check_url).status_code, 403)
+        listing = keeper.get(check_url)
+        self.assertEqual(listing.status_code, 200, listing.data)
+        self.assertEqual(listing.data["results"], [{
+            "id": issue["allocation_id"], "quantity": 1, "checked_quantity": 0,
+            "document_number": self.sale.document_number, "product_code": self.product.code,
+            "product_name": self.product.name, "product_name_fa": self.product.name_fa,
+        }])
+        self.assertEqual(change(keeper, check_url, {"allocation_id": allocations_by_warehouse[wh_b.pk], "quantity": 1},
+                                "wrong-allocation").status_code, 409)
+        self.assertEqual(change(keeper, check_url, {**issue, "quantity": 2}, "too-many").status_code, 409)
+        self.assertEqual(change(keeper, check_url, {**issue, "quantity": True}, "boolean-quantity").status_code, 400)
+        created = change(keeper, check_url, issue, "issue-once")
+        self.assertEqual(created.status_code, 201, created.data)
+        self.assertEqual(set(created.data), {"id", "number", "quantity", "issued_at"})
+        self.assertEqual(change(keeper, check_url, issue, "issue-once").data, created.data)
+        self.assertEqual(change(keeper, check_url, issue, "already-checked").status_code, 409)
+        self.assertEqual(keeper.get(check_url).data["count"], 0)
+        self.assertEqual(check_progress(), {self.warehouse.pk: 1, wh_b.pk: 0})
+        self.assertEqual(AuditEvent.objects.get(entity="WarehouseCheck", entity_id=str(created.data["id"]),
+                                                action="POST").user_id, keeper_user.pk)
+        scope.revoked_at = timezone.now()
+        scope.save(update_fields=["revoked_at"])
+        self.assertEqual(change(keeper, check_url, issue, "issue-once").status_code, 403)
         self.assertEqual((JournalEntry.objects.count(), StockMovement.objects.count()), (journal_count, movement_count))
         self.assertEqual(accountant.get(f"{draft_url}evidence/{invoice_id}/").content, png)
         revoke_url = f"/api/v1/sales/approved/{self.sale.pk}/revoke/"
