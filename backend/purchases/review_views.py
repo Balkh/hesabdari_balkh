@@ -1,4 +1,4 @@
-from django.db.models import Value
+from django.db.models import Case, Exists, OuterRef, Value, When
 from rest_framework import status
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import api_view, authentication_classes, parser_classes, permission_classes
@@ -12,24 +12,26 @@ from security.master_visibility import deny_scope, keeper_limited
 from security.operation_registry import BINDING_TARGET_PURCHASE, COLLECTION, OBJECT, OperationSpec, TARGET_URL_KWARG, erp_operations
 from security.permissions import HasErpOperation, IsAuthenticatedForERP, RequireStrictRBAC
 
-from .models import Purchase, PurchaseStatus
+from .evidence import INVOICE_ATTACHED, PENDING_EVIDENCE, purchase_evidence
+from .models import Purchase, PurchaseInvoice, PurchaseStatus
 from .review import (
     PurchaseReviewConflict, PurchaseReviewForbidden, SUBMIT_OPERATION, SUBMIT_PERMISSION,
     can_submit_purchase, submit_purchase_for_review,
 )
 
 
-PENDING_EVIDENCE = "PENDING_EVIDENCE"
-
-
-def purchase_submission_details(_request, purchase):
+def purchase_submission_details(request, purchase):
+    can_attach = can_submit_purchase(request.user)
+    evidence = purchase_evidence(purchase, can_access_files=can_attach)
     return {
         "version": purchase.submitted_version,
         "submitted_at": purchase.submitted_at,
         "submitted_by": purchase.submitted_by.get_username(),
         "subtotal": str(purchase.subtotal), "discount": str(purchase.discount),
         "freight": str(purchase.freight), "total": str(purchase.total),
-        "evidence_state": PENDING_EVIDENCE,
+        "evidence_state": evidence["state"],
+        "evidence": evidence,
+        "can_attach_evidence": can_attach,
     }
 
 
@@ -65,6 +67,9 @@ def submit(request, pk):
 def submitted_purchases(request):
     if keeper_limited(request.user):
         deny_scope(request, "KEEPER_PURCHASE_REVIEW_RESTRICTED")
-    rows = Purchase.objects.filter(status=PurchaseStatus.SUBMITTED).annotate(evidence_state=Value(PENDING_EVIDENCE))
+    invoices = PurchaseInvoice.objects.filter(purchase_id=OuterRef("pk"), version=OuterRef("submitted_version"))
+    rows = Purchase.objects.filter(status=PurchaseStatus.SUBMITTED).annotate(evidence_state=Case(
+        When(Exists(invoices), then=Value(INVOICE_ATTACHED)), default=Value(PENDING_EVIDENCE),
+    ))
     return document_register_page(request, rows, date_field="purchase_date", party_field="supplier",
                                   order=("-submitted_at", "-pk"), extra_fields=("submitted_at", "evidence_state"))

@@ -15,6 +15,7 @@ from accounting.balances import account_balance
 from accounting.coa import seed_chart_of_accounts
 from accounting.models import Account, JournalEntry, PostedImmutabilityError
 from categories.services import create_category
+from core.evidence_files import MAX_EVIDENCE_BYTES
 from core.models import IdempotencyRecord
 from currencies.models import Currency
 from customer_custody.models import CustomerCustodyEvent, CustomerOwnershipEntitlement
@@ -26,9 +27,8 @@ from inventory.stock import stock_for
 from parties.services import create_party
 from party_ledger.models import PartyLedgerAttribution
 from products.services import create_product
-from purchases.models import Purchase, PurchaseDeliveryMode, PurchaseLine, PurchaseStatus
+from purchases.models import Purchase, PurchaseDeliveryMode, PurchaseInvoice, PurchaseLine, PurchaseStatus
 from purchases.services import PurchaseValidationError, create_purchase, post_purchase
-from sales.evidence import MAX_EVIDENCE_BYTES
 from sales.models import (
     PaymentMode, Sale, SaleApprovalRevocation, SaleCommercialApproval, SaleEvidence, SaleLine,
     SaleLineWarehouseAllocation, SaleReviewAssignment, SaleReviewReturn, SaleStatus, SalesChannel,
@@ -236,6 +236,99 @@ class DraftDocumentApiTests(TestCase):
         with self.assertRaises(PurchaseValidationError):
             post_purchase(purchase=self.purchase, user=actor)
         self.assertEqual(tuple(model.objects.count() for model in (JournalEntry, StockMovement, PartyLedgerAttribution)), counts)
+        self.assertTrue(verify_audit_chain()["valid"])
+
+    def test_purchase_invoice_is_version_bound_immutable_and_permission_checked(self):
+        writer, author = self.session("purchase-invoice-writer", "ACCOUNTANT")
+        reader, reader_user = self.session("purchase-invoice-reader", "ACCOUNTANT")
+        keeper, keeper_user = self.session("purchase-invoice-keeper", "WAREHOUSE_KEEPER")
+        unregistered, _ = self.session("purchase-invoice-inactive", "ACCOUNTANT", register=False)
+        submit_permission = Permission.objects.get(key="purchases.document.submit")
+        UserPermissionOverride.objects.create(user=reader_user, permission=submit_permission, effect="DENY")
+        UserPermissionOverride.objects.create(user=keeper_user, permission=submit_permission, effect="ALLOW")
+        draft = f"/api/v1/purchases/drafts/{self.purchase.pk}/"
+        queue = "/api/v1/purchases/submitted/"
+        invoices = f"{queue}{self.purchase.pk}/invoices/"
+        version = writer.get(draft).data["review_version"]
+        png = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+lIukAAAAASUVORK5CYII=")
+        filename = "فاکتور تامین کننده.png"
+
+        def attach(client, content=png, name=filename, target_version=version):
+            return client.post(invoices, {
+                "version": target_version, "file": SimpleUploadedFile(name, content),
+            }, format="multipart")
+
+        finance = (JournalEntry, StockMovement, PartyLedgerAttribution)
+        before = tuple(model.objects.count() for model in finance)
+        self.assertEqual(attach(writer).status_code, 409)
+        submitted = writer.post(draft + "submit/", {"version": version}, format="json",
+                                HTTP_IDEMPOTENCY_KEY="supplier-invoice-submit")
+        self.assertEqual(submitted.status_code, 200, submitted.data)
+        self.assertEqual(writer.get(draft).data["submission"]["evidence"],
+                         {"version": version, "state": "PENDING_EVIDENCE", "files": []})
+        for client in (reader, keeper, unregistered):
+            self.assertEqual(attach(client).status_code, 403)
+        writer.handler.enforce_csrf_checks = True
+        self.assertEqual(attach(writer).status_code, 403)
+        writer.handler.enforce_csrf_checks = False
+        self.assertEqual(attach(writer, target_version="0" * 64).status_code, 409)
+        self.assertEqual(attach(writer, content=b"invalid PNG").status_code, 400)
+        self.assertEqual(attach(writer, name="supplier.html").status_code, 400)
+        self.assertEqual(attach(writer, target_version=[version, version]).status_code, 400)
+        self.assertEqual(attach(writer, content=b"x" * (MAX_EVIDENCE_BYTES + 9000)).status_code, 413)
+        with patch("purchases.evidence.record_audit_event", side_effect=RuntimeError("fixture invoice audit rollback")):
+            self.assertEqual(attach(writer).status_code, 500)
+        self.assertFalse(PurchaseInvoice.objects.exists())
+
+        uploaded = attach(writer)
+        self.assertEqual(uploaded.status_code, 200, uploaded.data)
+        invoice_id = uploaded.data["id"]
+        with patch("purchases.evidence.MAX_EVIDENCE_FILES", 1):
+            self.assertEqual(attach(writer, name="duplicate.png").data, {"id": invoice_id})
+            pdf = b"%PDF-1.4\n1 0 obj\nendobj\n%%EOF\n"
+            self.assertEqual(attach(writer, content=pdf, name="second.pdf").status_code, 400)
+        item = PurchaseInvoice.objects.get(pk=invoice_id)
+        self.assertEqual((item.version, item.filename, item.uploaded_by, item.sha256),
+                         (version, filename, author, hashlib.sha256(png).hexdigest()))
+        with self.assertRaises(PostedImmutabilityError):
+            PurchaseInvoice.objects.filter(pk=invoice_id).update(filename="changed.png")
+        with self.assertRaises(PostedImmutabilityError):
+            item.delete()
+        self.assertEqual(AuditEvent.objects.get(entity="PurchaseInvoice", action="CREATE").new_state,
+                         {"purchase_id": self.purchase.pk, "version": version, "size_bytes": len(png), "sha256": item.sha256})
+        self.assertEqual(writer.get(queue).data["results"][0]["evidence_state"], "INVOICE_ATTACHED")
+        visible = writer.get(draft).data["submission"]
+        self.assertTrue(visible["can_attach_evidence"])
+        self.assertEqual(visible["evidence_state"], "INVOICE_ATTACHED")
+        self.assertEqual(visible["evidence"]["files"][0]["id"], invoice_id)
+        limited = reader.get(draft).data["submission"]
+        self.assertFalse(limited["can_attach_evidence"])
+        self.assertEqual(limited["evidence"], {"version": version, "state": "INVOICE_ATTACHED", "files": []})
+
+        download_path = f"{invoices}{invoice_id}/"
+        next_draft = f"/api/v1/purchases/drafts/{self.next_purchase.pk}/"
+        next_version = writer.get(next_draft).data["review_version"]
+        self.assertEqual(writer.post(next_draft + "submit/", {"version": next_version}, format="json",
+                                     HTTP_IDEMPOTENCY_KEY="supplier-invoice-other-submit").status_code, 200)
+        other = f"{queue}{self.next_purchase.pk}/invoices/{invoice_id}/"
+        for client, path in ((reader, download_path), (keeper, download_path), (writer, other)):
+            self.assertEqual(client.get(path).status_code, 403)
+        head = writer.head(download_path)
+        self.assertEqual((head.status_code, head.content, head["Content-Length"]), (200, b"", str(len(png))))
+        self.assertFalse(AuditEvent.objects.filter(entity="PurchaseInvoice", action="ACCESS_GRANTED").exists())
+        download = writer.get(download_path)
+        self.assertEqual((download.status_code, download.content), (200, png))
+        self.assertIn("attachment; filename*=utf-8''", download["Content-Disposition"])
+        self.assertEqual(download["Cache-Control"], "private, no-store")
+        self.assertEqual(download["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(download["Content-Security-Policy"], "sandbox")
+        self.assertEqual(AuditEvent.objects.get(entity="PurchaseInvoice", action="ACCESS_GRANTED").user, author)
+        PurchaseInvoice._base_manager.filter(pk=invoice_id).update(content=b"x" * len(png))
+        self.assertEqual(writer.get(download_path).status_code, 503)
+        self.assertEqual(AuditEvent.objects.filter(entity="PurchaseInvoice", action="ACCESS_GRANTED").count(), 1)
+        self.purchase.refresh_from_db()
+        self.assertEqual((self.purchase.status, self.purchase.submitted_version), (PurchaseStatus.SUBMITTED, version))
+        self.assertEqual(tuple(model.objects.count() for model in finance), before)
         self.assertTrue(verify_audit_chain()["valid"])
 
     def test_sale_submission_freezes_the_audited_version_and_lists_it_for_review(self):

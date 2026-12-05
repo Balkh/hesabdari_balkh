@@ -17,18 +17,18 @@ export type DocumentSummary = {
   submitted_at?: string;
   approved_at?: string;
   finalized_at?: string;
-  evidence_state?: SaleEvidenceState;
+  evidence_state?: DocumentEvidenceState;
 };
-export const saleEvidenceLimits = { files: 10, bytes: 5 * 1024 * 1024 };
-export type SaleEvidenceKind = "INVOICE" | "SUPPORTING";
-export type SaleEvidenceState = "PENDING_EVIDENCE" | "INVOICE_ATTACHED";
-export type SaleEvidenceFile = {
-  id: number; kind: SaleEvidenceKind; filename: string; size_bytes: number; uploaded_at: string;
+export const documentEvidenceLimits = { files: 10, bytes: 5 * 1024 * 1024 };
+export type DocumentEvidenceKind = "INVOICE" | "SUPPORTING";
+export type DocumentEvidenceState = "PENDING_EVIDENCE" | "INVOICE_ATTACHED";
+export type DocumentEvidenceFile = {
+  id: number; kind: DocumentEvidenceKind; filename: string; size_bytes: number; uploaded_at: string;
 };
-export type SaleEvidence = { version: string; state: SaleEvidenceState; files: SaleEvidenceFile[] };
+export type DocumentEvidence = { version: string; state: DocumentEvidenceState; files: DocumentEvidenceFile[] };
 export type ReviewAssignment = { id: number; reviewer: string; assigned_at: string; reason: string };
 export type ReviewReturn = {
-  version: string; reviewer: string; returned_at: string; reason: string; evidence: SaleEvidence; approval_revoked: boolean;
+  version: string; reviewer: string; returned_at: string; reason: string; evidence: DocumentEvidence; approval_revoked: boolean;
 };
 export type CommercialApproval = { id: number; approved_at: string; approved_by: string; invoice_id: number };
 export type PostingAllocation = { line_id: number; warehouse_id: number; quantity: number };
@@ -47,7 +47,7 @@ export type SaleSubmission = {
   source_form: { id: number; revision: number } | null;
   assignment?: ReviewAssignment;
   assign_review?: { current: ReviewAssignment | null };
-  evidence: SaleEvidence;
+  evidence: DocumentEvidence;
   can_attach_evidence: boolean;
   approval?: CommercialApproval;
   can_approve: boolean;
@@ -57,7 +57,8 @@ export type SaleSubmission = {
 };
 export type PurchaseSubmission = {
   submitted_at: string; submitted_by: string; version: string;
-  subtotal: string; discount: string; freight: string; total: string; evidence_state: SaleEvidenceState;
+  subtotal: string; discount: string; freight: string; total: string;
+  evidence: DocumentEvidence; can_attach_evidence: boolean;
 };
 export type DraftDocument = DocumentSummary & {
   edit_fields?: Record<string, unknown>; review_fields?: Record<string, unknown>; review_version?: string;
@@ -119,19 +120,19 @@ function checkedDocument(data: unknown, expectedStatuses?: readonly DocumentSumm
     submitted_at: typeof row.submitted_at === "string" ? row.submitted_at : undefined };
 }
 
-function isEvidenceState(value: unknown): value is SaleEvidenceState {
+function isEvidenceState(value: unknown): value is DocumentEvidenceState {
   return value === "PENDING_EVIDENCE" || value === "INVOICE_ATTACHED";
 }
 
-function checkedEvidence(data: unknown, version: string): SaleEvidence {
+function checkedEvidence(data: unknown, version: string): DocumentEvidence {
   const summary = responseRecord(data);
   if (summary.version !== version || !isEvidenceState(summary.state) || !Array.isArray(summary.files) ||
-      summary.files.length > saleEvidenceLimits.files) invalidResponse();
-  const files = summary.files.map((value): SaleEvidenceFile => {
+      summary.files.length > documentEvidenceLimits.files) invalidResponse();
+  const files = summary.files.map((value): DocumentEvidenceFile => {
     const row = responseRecord(value);
     if (!positiveId(row.id) || (row.kind !== "INVOICE" && row.kind !== "SUPPORTING") ||
         typeof row.filename !== "string" || !row.filename || row.filename.length > 360 ||
-        !positiveId(row.size_bytes) || row.size_bytes > saleEvidenceLimits.bytes || typeof row.uploaded_at !== "string" ||
+        !positiveId(row.size_bytes) || row.size_bytes > documentEvidenceLimits.bytes || typeof row.uploaded_at !== "string" ||
         !Number.isFinite(Date.parse(row.uploaded_at))) invalidResponse();
     return { id: row.id, kind: row.kind, filename: row.filename, size_bytes: row.size_bytes, uploaded_at: row.uploaded_at };
   });
@@ -161,9 +162,14 @@ function checkedPurchaseSubmission(data: unknown): PurchaseSubmission {
       typeof row.submitted_by !== "string" || !row.submitted_by || row.submitted_by.length > 150 ||
       typeof row.version !== "string" || !/^[0-9a-f]{64}$/.test(row.version) ||
       !money(row.subtotal) || !money(row.discount) || !money(row.freight) || !money(row.total) ||
-      !isEvidenceState(row.evidence_state)) invalidResponse();
+      typeof row.can_attach_evidence !== "boolean") invalidResponse();
+  const evidence = checkedEvidence(row.evidence, row.version);
+  if (evidence.files.some(file => file.kind !== "INVOICE") ||
+      (!row.can_attach_evidence && evidence.files.length > 0) ||
+      (row.can_attach_evidence && (evidence.state === "INVOICE_ATTACHED") !== (evidence.files.length > 0))) invalidResponse();
   return { submitted_at: row.submitted_at, submitted_by: row.submitted_by, version: row.version,
-    subtotal: row.subtotal, discount: row.discount, freight: row.freight, total: row.total, evidence_state: row.evidence_state };
+    subtotal: row.subtotal, discount: row.discount, freight: row.freight, total: row.total,
+    evidence, can_attach_evidence: row.can_attach_evidence };
 }
 
 function checkedSubmission(data: unknown): SaleSubmission {
@@ -215,7 +221,7 @@ function checkedPosting(data: unknown): SalePosting {
   return { posted_at: row.posted_at, journal_number: row.journal_number, allocations };
 }
 
-function checkedApproval(data: unknown, evidence: SaleEvidence): CommercialApproval {
+function checkedApproval(data: unknown, evidence: DocumentEvidence): CommercialApproval {
   const row = responseRecord(data);
   if (!positiveId(row.id) || !positiveId(row.invoice_id) ||
       !evidence.files.some(file => file.id === row.invoice_id && file.kind === "INVOICE") ||
@@ -417,7 +423,7 @@ export async function confirmWarehouseHandover(warehouseId: number, checkId: num
   }
 }
 
-export async function attachSaleEvidence(id: number, version: string, kind: SaleEvidenceKind, file: File,
+export async function attachSaleEvidence(id: number, version: string, kind: DocumentEvidenceKind, file: File,
   signal: AbortSignal) {
   const form = new FormData();
   form.set("version", version);
@@ -430,6 +436,22 @@ export async function attachSaleEvidence(id: number, version: string, kind: Sale
 export function saleEvidenceDownloadUrl(saleId: number, evidenceId: number, assignedOnly: boolean) {
   const register = assignedOnly ? "reviews/" : "drafts/";
   return "/api/v1" + objectPath(objectPath(paths.sales + register, saleId) + "evidence/", evidenceId);
+}
+
+function purchaseInvoicesPath(purchaseId: number) {
+  return objectPath(paths.purchases + "submitted/", purchaseId) + "invoices/";
+}
+
+export async function attachPurchaseInvoice(purchaseId: number, version: string, file: File, signal: AbortSignal) {
+  const form = new FormData();
+  form.set("version", version);
+  form.set("file", file);
+  const row = responseRecord(await post(purchaseInvoicesPath(purchaseId), form, signal));
+  if (!positiveId(row.id)) invalidResponse();
+}
+
+export function purchaseInvoiceDownloadUrl(purchaseId: number, invoiceId: number) {
+  return "/api/v1" + objectPath(purchaseInvoicesPath(purchaseId), invoiceId);
 }
 
 export async function saveDraftForm(domain: DraftDomain, form: object, existing: { id: number; revision: number } | undefined,

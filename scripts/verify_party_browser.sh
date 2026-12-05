@@ -188,7 +188,7 @@ from inventory.models import StockMovement
 from inventory.stock import stock_for
 from party_ledger.models import PartyLedgerAttribution
 from documents.models import DraftForm
-from purchases.models import Purchase, PurchaseStatus
+from purchases.models import Purchase, PurchaseInvoice, PurchaseStatus
 from sales.models import CheckStatus, Sale, SaleApprovalRevocation, SaleCommercialApproval, SaleEvidence, SaleLineWarehouseAllocation, SaleReviewAssignment, SaleReviewReturn, SaleStatus, WarehouseCheck, WarehouseCheckHandover
 from security.audit_chain import verify_audit_chain
 from security.models import AuditEvent
@@ -209,6 +209,11 @@ assert purchase.submitted_by.username == "browser-accountant" and purchase.submi
 assert AuditEvent.objects.filter(entity="Purchase", entity_id=str(purchase.pk), reason="Submitted for review").count() == 1
 assert purchase.warehouse == warehouse and purchase.description == "Reviewed purchase draft"
 assert str(purchase.lines.get().unit_price) == "12.3456"
+invoice = PurchaseInvoice.objects.get(purchase=purchase)
+assert invoice.version == purchase.submitted_version and invoice.filename == "فاکتور خرید نمونه.pdf"
+assert invoice.uploaded_by == purchase.submitted_by and len(invoice.content) == invoice.size_bytes
+assert AuditEvent.objects.filter(entity="PurchaseInvoice", entity_id=str(invoice.pk), action="CREATE").count() == 1
+assert AuditEvent.objects.filter(entity="PurchaseInvoice", entity_id=str(invoice.pk), action="ACCESS_GRANTED").count() == 1
 sale = Sale.objects.get()
 assert sale.status == SaleStatus.FINALIZED and sale.customer == party
 assert sale.submitted_by.username == "browser-gm" and sale.submitted_at and len(sale.submitted_version) == 64

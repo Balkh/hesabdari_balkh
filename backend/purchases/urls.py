@@ -5,7 +5,7 @@ from documents.draft_form_views import draft_form_views
 from documents.models import DraftFormKind
 from security.operation_registry import BINDING_TARGET_PURCHASE
 
-from . import landed_cost_views, review_views
+from . import evidence_views, landed_cost_views, review_views
 from .draft_inputs import PurchaseDraftInput, PurchaseDraftPatch, edit_purchase_draft, purchase_draft_edit_fields
 from .models import Purchase, PurchaseStatus
 from .review import purchase_review_version
@@ -33,6 +33,8 @@ urlpatterns = [
     path("drafts/<int:pk>/", draft_detail, name="purchase-draft-detail"),
     path("drafts/<int:pk>/submit/", review_views.submit, name="purchase-submit-for-review"),
     path("submitted/", review_views.submitted_purchases, name="submitted-purchases"),
+    path("submitted/<int:pk>/invoices/", evidence_views.attach_invoice, name="purchase-invoice-attach"),
+    path("submitted/<int:pk>/invoices/<int:invoice_id>/", evidence_views.download_invoice, name="purchase-invoice-download"),
     path("landed-costs/", landed_cost_views.landed_cost_collection, name="landed-cost-collection"),
     path("landed-costs/<int:pk>/", landed_cost_views.landed_cost_detail, name="landed-cost-detail"),
     path("landed-costs/<int:pk>/post/", landed_cost_views.landed_cost_post, name="landed-cost-post"),

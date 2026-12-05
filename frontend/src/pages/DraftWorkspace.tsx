@@ -2,12 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { ApiRequestError, invalidResponse } from "../services/api";
 import {
-  approveCommercialSale, assignSaleReview, attachSaleEvidence, completeDraftForm, editDraftDocument, getApprovedSales,
+  approveCommercialSale, assignSaleReview, attachPurchaseInvoice, attachSaleEvidence, completeDraftForm, editDraftDocument, getApprovedSales,
   getAssignedSale, getAssignedSales,
   getDraftDocument, getDraftDocuments, getDraftForm, getDraftForms, getPostedSales, getSubmittedDocuments, postApprovedSale,
-  returnSaleReview, revokeCommercialSaleApproval, saleEvidenceLimits, saveDraftForm, submitDraftForReview,
+  returnSaleReview, revokeCommercialSaleApproval, documentEvidenceLimits, purchaseInvoiceDownloadUrl, saleEvidenceDownloadUrl,
+  saveDraftForm, submitDraftForReview,
 } from "../services/draftApi";
-import type { DocumentFilters, DraftDomain, DraftDocument, PostingAllocation, SaleEvidenceKind, SavedForm } from "../services/draftApi";
+import type { DocumentFilters, DraftDomain, DraftDocument, PostingAllocation, DocumentEvidenceKind, SavedForm } from "../services/draftApi";
 import { translations, type Language } from "../i18n/translations";
 import { draftLabels } from "../i18n/drafts";
 import { Button, Card } from "../components";
@@ -15,7 +16,7 @@ import { actionsStyle, cellStyle, fieldStyle, helpStyle, noWrapStyle, noticeStyl
 import type { Access } from "./CatalogPage";
 import { DraftEditor } from "./DraftEditor";
 import { SaleReviewDetails } from "./SaleReviewDetails";
-import { EvidenceStatus, SaleEvidencePanel } from "./SaleEvidencePanel";
+import { EvidenceStatus, DocumentEvidencePanel } from "./DocumentEvidencePanel";
 import { displayDraftDate, draftChanges, draftIsComplete, draftPayload, readDraftValues } from "./draftForm";
 import type { DraftValues } from "./draftForm";
 
@@ -319,14 +320,17 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
     }, "returnInvalid");
   }
 
-  function attachEvidence(kind: SaleEvidenceKind, file: File) {
+  function attachEvidence(kind: DocumentEvidenceKind, file: File) {
     if (panel?.kind !== "document" || assignedOnly) return;
-    const { id, submission } = panel.document;
-    if (!submission?.can_attach_evidence) return;
-    if (file.size < 1 || file.size > saleEvidenceLimits.bytes) { setNotice("evidenceInvalid"); return; }
-    void mutate(JSON.stringify(["sale-evidence", id, submission.version, kind, file.name, file.size]), async (_, signal) => {
-      await attachSaleEvidence(id, submission.version, kind, file, signal);
-      const latest = await getDraftDocument("sales", id, signal);
+    const { id, submission, purchase_submission } = panel.document;
+    const evidenceSubmission = domain === "purchases" ? purchase_submission : submission;
+    if (!evidenceSubmission?.can_attach_evidence || (domain === "purchases" && kind !== "INVOICE")) return;
+    if (file.size < 1 || file.size > documentEvidenceLimits.bytes) { setNotice("evidenceInvalid"); return; }
+    const { version } = evidenceSubmission;
+    void mutate(JSON.stringify([domain, "evidence", id, version, kind, file.name, file.size]), async (_, signal) => {
+      if (domain === "purchases") await attachPurchaseInvoice(id, version, file, signal);
+      else await attachSaleEvidence(id, version, kind, file, signal);
+      const latest = await getDraftDocument(domain, id, signal);
       if (signal.aborted) return;
       setEditor(documentPanel(latest));
       refreshList();
@@ -517,10 +521,10 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
         <p dir="auto">{returned.reason}</p>
       </aside>}
       {document && returned && returned.evidence.files.length > 0 &&
-        <SaleEvidencePanel saleId={document.id} evidence={returned.evidence} language={language} historical busy={busy} />}
-      {purchaseSubmission && <section className="review-trace" aria-label={d.submissionRecord}>
-        <div style={toolbarStyle}><h4>{d.submissionRecord}</h4>
-          <EvidenceStatus state={purchaseSubmission.evidence_state} language={language} pendingLabel={d.pendingPurchaseEvidence} /></div>
+        <DocumentEvidencePanel evidence={returned.evidence} language={language} historical busy={busy}
+          downloadUrl={fileId => saleEvidenceDownloadUrl(document.id, fileId, false)} />}
+      {document && purchaseSubmission && <section className="review-trace" aria-label={d.submissionRecord}>
+        <h4>{d.submissionRecord}</h4>
         <dl>
           <div><dt>{d.submittedBy}</dt><dd><bdi>{purchaseSubmission.submitted_by}</bdi></dd></div>
           <div><dt>{d.submittedOn}</dt><dd><time dateTime={purchaseSubmission.submitted_at}>
@@ -529,6 +533,11 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
         </dl>
         <details><summary>{d.showVersion}</summary><code dir="ltr">{purchaseSubmission.version}</code></details>
       </section>}
+      {document && purchaseSubmission && <DocumentEvidencePanel purchase
+        key={purchaseSubmission.evidence.files[0]?.id ?? purchaseSubmission.version}
+        evidence={purchaseSubmission.evidence} language={language} busy={busy}
+        downloadUrl={fileId => purchaseInvoiceDownloadUrl(document.id, fileId)}
+        onAttach={purchaseSubmission.can_attach_evidence ? attachEvidence : undefined} />}
       {panel.values && (document && submission ?
         <SaleReviewDetails key={submission.version} document={document} submission={submission} values={panel.values} language={language}
           onAssign={assignedOnly ? undefined : assignReviewer} onReturn={assignedOnly ? returnForCorrection : undefined}

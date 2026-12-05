@@ -3,10 +3,10 @@ import { Button } from "../components";
 import { draftReferenceName } from "../components/DraftReferenceDialog";
 import { draftLabels } from "../i18n/drafts";
 import { translations, type Language } from "../i18n/translations";
-import type { DraftDocument, PostingAllocation, SaleEvidenceKind, SaleSubmission } from "../services/draftApi";
+import { saleEvidenceDownloadUrl, type DraftDocument, type PostingAllocation, type DocumentEvidenceKind, type SaleSubmission } from "../services/draftApi";
 import { fieldStyle, stackStyle } from "../theme/sharedStyles";
 import { displayDraftDate, type DraftValues } from "./draftForm";
-import { SaleEvidencePanel } from "./SaleEvidencePanel";
+import { DocumentEvidencePanel } from "./DocumentEvidencePanel";
 import { CommercialApprovalPanel } from "./CommercialApprovalPanel";
 import { SalePostingEditor, SalePostingReceipt } from "./SalePostingPanel";
 
@@ -14,7 +14,7 @@ export function SaleReviewDetails({ document, submission, values, language, onSo
   onApprove, onRevoke, onPost, busy }: {
   document: DraftDocument; submission: SaleSubmission; values: DraftValues; language: Language; onSource: () => void;
   onAssign?: (reviewer: string, reason: string) => void; onReturn?: (reason: string) => void;
-  onAttach?: (kind: SaleEvidenceKind, file: File) => void;
+  onAttach?: (kind: DocumentEvidenceKind, file: File) => void;
   onApprove?: (invoiceId: number) => void; onRevoke?: (reason: string) => void;
   onPost?: (allocations: PostingAllocation[]) => void; busy: boolean;
 }) {
@@ -42,9 +42,10 @@ export function SaleReviewDetails({ document, submission, values, language, onSo
       <div><dt>{d.totalDiscount}</dt><dd><bdi>{submission.total_discount}</bdi></dd></div>
       <div className="review-total"><dt>{d.total}</dt><dd><bdi dir="ltr">{submission.total} <small>{document.currency_code}</small></bdi></dd></div>
     </dl>
-    <SaleEvidencePanel key={`evidence:${submission.evidence.files[0]?.id ?? "empty"}`}
-      saleId={document.id} evidence={submission.evidence} language={language}
-      assignedOnly={!!submission.assignment} onAttach={onAttach} busy={busy} />
+    <DocumentEvidencePanel key={`evidence:${submission.evidence.files[0]?.id ?? "empty"}`}
+      evidence={submission.evidence} language={language}
+      downloadUrl={fileId => saleEvidenceDownloadUrl(document.id, fileId, !!submission.assignment)}
+      onAttach={onAttach} busy={busy} />
     <div className="review-layout">
       <div className="review-commercial">
         <dl className="review-facts">

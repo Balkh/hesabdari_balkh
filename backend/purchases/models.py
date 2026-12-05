@@ -4,6 +4,7 @@ from django.conf import settings
 from django.db import models
 
 from accounting.models import PostedImmutabilityError
+from core.evidence_files import MAX_EVIDENCE_BYTES
 
 
 class PurchaseStatus(models.TextChoices):
@@ -120,6 +121,45 @@ class Purchase(models.Model):
         if self.pk is not None and Purchase.objects.filter(pk=self.pk, status__in=_LOCKED_PURCHASE_STATUSES).exists():
             raise PostedImmutabilityError("Locked purchases cannot be deleted")
         return super().delete(*args, **kwargs)
+
+
+class PurchaseInvoiceQuerySet(models.QuerySet):
+    def bulk_create(self, objs, *args, **kwargs):
+        raise PostedImmutabilityError("Attach purchase invoices through the domain service")
+
+    def update(self, **kwargs):
+        raise PostedImmutabilityError("Attached purchase invoices are immutable")
+
+    def delete(self):
+        raise PostedImmutabilityError("Attached purchase invoices cannot be deleted")
+
+
+class PurchaseInvoice(models.Model):
+    purchase = models.ForeignKey(Purchase, on_delete=models.PROTECT, related_name="invoices")
+    version = models.CharField(max_length=64)
+    filename = models.CharField(max_length=180)
+    size_bytes = models.PositiveIntegerField()
+    sha256 = models.CharField(max_length=64)
+    uploaded_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    uploaded_at = models.DateTimeField(auto_now_add=True)
+    content = models.BinaryField(editable=False)
+
+    objects = PurchaseInvoiceQuerySet.as_manager()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["purchase", "version", "sha256"], name="purchase_invoice_unique_file"),
+            models.CheckConstraint(condition=models.Q(size_bytes__range=(1, MAX_EVIDENCE_BYTES)),
+                                   name="purchase_invoice_bounded_file"),
+        ]
+
+    def save(self, *args, **kwargs):
+        if self.pk is not None:
+            raise PostedImmutabilityError("Attached purchase invoices are immutable")
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise PostedImmutabilityError("Attached purchase invoices cannot be deleted")
 
 
 class PurchaseLine(models.Model):
