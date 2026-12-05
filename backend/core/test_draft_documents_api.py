@@ -27,7 +27,7 @@ from inventory.stock import stock_for
 from parties.services import create_party
 from party_ledger.models import PartyLedgerAttribution
 from products.services import create_product
-from purchases.models import Purchase, PurchaseDeliveryMode, PurchaseInvoice, PurchaseLine, PurchaseStatus
+from purchases.models import Purchase, PurchaseDeliveryMode, PurchaseEvidence, PurchaseEvidenceKind, PurchaseLine, PurchaseStatus
 from purchases.services import PurchaseValidationError, create_purchase, post_purchase
 from sales.models import (
     PaymentMode, Sale, SaleApprovalRevocation, SaleCommercialApproval, SaleEvidence, SaleLine,
@@ -278,7 +278,7 @@ class DraftDocumentApiTests(TestCase):
         self.assertEqual(attach(writer, content=b"x" * (MAX_EVIDENCE_BYTES + 9000)).status_code, 413)
         with patch("purchases.evidence.record_audit_event", side_effect=RuntimeError("fixture invoice audit rollback")):
             self.assertEqual(attach(writer).status_code, 500)
-        self.assertFalse(PurchaseInvoice.objects.exists())
+        self.assertFalse(PurchaseEvidence.objects.exists())
 
         uploaded = attach(writer)
         self.assertEqual(uploaded.status_code, 200, uploaded.data)
@@ -287,11 +287,11 @@ class DraftDocumentApiTests(TestCase):
             self.assertEqual(attach(writer, name="duplicate.png").data, {"id": invoice_id})
             pdf = b"%PDF-1.4\n1 0 obj\nendobj\n%%EOF\n"
             self.assertEqual(attach(writer, content=pdf, name="second.pdf").status_code, 400)
-        item = PurchaseInvoice.objects.get(pk=invoice_id)
+        item = PurchaseEvidence.objects.get(pk=invoice_id)
         self.assertEqual((item.version, item.filename, item.uploaded_by, item.sha256),
                          (version, filename, author, hashlib.sha256(png).hexdigest()))
         with self.assertRaises(PostedImmutabilityError):
-            PurchaseInvoice.objects.filter(pk=invoice_id).update(filename="changed.png")
+            PurchaseEvidence.objects.filter(pk=invoice_id).update(filename="changed.png")
         with self.assertRaises(PostedImmutabilityError):
             item.delete()
         self.assertEqual(AuditEvent.objects.get(entity="PurchaseInvoice", action="CREATE").new_state,
@@ -300,6 +300,9 @@ class DraftDocumentApiTests(TestCase):
         visible = writer.get(draft).data["submission"]
         self.assertTrue(visible["can_attach_evidence"])
         self.assertEqual(visible["evidence_state"], "INVOICE_ATTACHED")
+        self.assertFalse(PurchaseEvidence.objects.filter(
+            purchase=self.purchase, kind=PurchaseEvidenceKind.WAREHOUSE_RECEIPT,
+        ).exists())
         self.assertEqual(visible["evidence"]["files"][0]["id"], invoice_id)
         limited = reader.get(draft).data["submission"]
         self.assertFalse(limited["can_attach_evidence"])
@@ -323,9 +326,60 @@ class DraftDocumentApiTests(TestCase):
         self.assertEqual(download["X-Content-Type-Options"], "nosniff")
         self.assertEqual(download["Content-Security-Policy"], "sandbox")
         self.assertEqual(AuditEvent.objects.get(entity="PurchaseInvoice", action="ACCESS_GRANTED").user, author)
-        PurchaseInvoice._base_manager.filter(pk=invoice_id).update(content=b"x" * len(png))
+        PurchaseEvidence._base_manager.filter(pk=invoice_id).update(content=b"x" * len(png))
         self.assertEqual(writer.get(download_path).status_code, 503)
         self.assertEqual(AuditEvent.objects.filter(entity="PurchaseInvoice", action="ACCESS_GRANTED").count(), 1)
+        self.purchase.refresh_from_db()
+        self.assertEqual((self.purchase.status, self.purchase.submitted_version), (PurchaseStatus.SUBMITTED, version))
+        self.assertEqual(tuple(model.objects.count() for model in finance), before)
+        self.assertTrue(verify_audit_chain()["valid"])
+
+    def test_purchase_warehouse_receipt_is_optional_and_cannot_satisfy_invoice_requirement(self):
+        writer, actor = self.session("purchase-receipt-writer", "ACCOUNTANT")
+        reader, reader_user = self.session("purchase-receipt-reader", "ACCOUNTANT")
+        submit_permission = Permission.objects.get(key="purchases.document.submit")
+        UserPermissionOverride.objects.create(user=reader_user, permission=submit_permission, effect="DENY")
+        draft = f"/api/v1/purchases/drafts/{self.purchase.pk}/"
+        queue = "/api/v1/purchases/submitted/"
+        receipts = f"{queue}{self.purchase.pk}/receipts/"
+        invoices = f"{queue}{self.purchase.pk}/invoices/"
+        version = writer.get(draft).data["review_version"]
+        receipt_bytes = b"%PDF-1.4\n1 0 obj\n(Receipt)\nendobj\n%%EOF\n"
+        invoice_bytes = b"%PDF-1.4\n1 0 obj\n(Invoice)\nendobj\n%%EOF\n"
+
+        def attach(client, url, name="receipt.pdf", content=receipt_bytes, token=version):
+            return client.post(url, {"version": token, "file": SimpleUploadedFile(name, content)}, format="multipart")
+
+        finance = (JournalEntry, StockMovement, PartyLedgerAttribution)
+        before = tuple(model.objects.count() for model in finance)
+        self.assertEqual(writer.post(draft + "submit/", {"version": version}, format="json",
+                                     HTTP_IDEMPOTENCY_KEY="warehouse-receipt-submit").status_code, 200)
+        self.assertEqual(attach(reader, receipts).status_code, 403)
+        self.assertEqual(attach(writer, receipts, token="0" * 64).status_code, 409)
+        with patch("purchases.evidence.MAX_EVIDENCE_FILES", 2):
+            receipt = attach(writer, receipts)
+            self.assertEqual(receipt.status_code, 200)
+            receipt_id = receipt.data["id"]
+            self.assertEqual(attach(writer, receipts, "copy.pdf").data, {"id": receipt_id})
+            self.assertEqual(attach(writer, receipts, "another.pdf", invoice_bytes).status_code, 400)
+            detail = writer.get(draft).data["submission"]["evidence"]
+            self.assertEqual(detail["state"], "PENDING_EVIDENCE")
+            self.assertEqual([(file["kind"], file["id"]) for file in detail["files"]],
+                             [(PurchaseEvidenceKind.WAREHOUSE_RECEIPT, receipt_id)])
+            self.assertEqual(writer.get(queue).data["results"][0]["evidence_state"], "PENDING_EVIDENCE")
+            self.assertEqual(reader.get(draft).data["submission"]["evidence"]["state"], "PENDING_EVIDENCE")
+            invoice = attach(writer, invoices, "invoice.pdf", invoice_bytes)
+            self.assertEqual(invoice.status_code, 200)
+        invoice_id = invoice.data["id"]
+        self.assertEqual(writer.get(queue).data["results"][0]["evidence_state"], "INVOICE_ATTACHED")
+        self.assertEqual(writer.get(draft).data["submission"]["evidence"]["state"], "INVOICE_ATTACHED")
+        self.assertEqual(writer.get(f"{invoices}{receipt_id}/").status_code, 403)
+        self.assertEqual(writer.get(f"{receipts}{invoice_id}/").status_code, 403)
+        self.assertEqual(reader.get(f"{receipts}{receipt_id}/").status_code, 403)
+        response = writer.get(f"{receipts}{receipt_id}/")
+        self.assertEqual((response.status_code, response.content), (200, receipt_bytes))
+        self.assertEqual(AuditEvent.objects.filter(entity="PurchaseWarehouseReceipt", user=actor,
+                                                   entity_id=str(receipt_id)).count(), 2)
         self.purchase.refresh_from_db()
         self.assertEqual((self.purchase.status, self.purchase.submitted_version), (PurchaseStatus.SUBMITTED, version))
         self.assertEqual(tuple(model.objects.count() for model in finance), before)

@@ -20,7 +20,7 @@ export type DocumentSummary = {
   evidence_state?: DocumentEvidenceState;
 };
 export const documentEvidenceLimits = { files: 10, bytes: 5 * 1024 * 1024 };
-export type DocumentEvidenceKind = "INVOICE" | "SUPPORTING";
+export type DocumentEvidenceKind = "INVOICE" | "SUPPORTING" | "WAREHOUSE_RECEIPT";
 export type DocumentEvidenceState = "PENDING_EVIDENCE" | "INVOICE_ATTACHED";
 export type DocumentEvidenceFile = {
   id: number; kind: DocumentEvidenceKind; filename: string; size_bytes: number; uploaded_at: string;
@@ -124,17 +124,19 @@ function isEvidenceState(value: unknown): value is DocumentEvidenceState {
   return value === "PENDING_EVIDENCE" || value === "INVOICE_ATTACHED";
 }
 
-function checkedEvidence(data: unknown, version: string): DocumentEvidence {
+function checkedEvidence(data: unknown, version: string, domain: DraftDomain = "sales"): DocumentEvidence {
   const summary = responseRecord(data);
   if (summary.version !== version || !isEvidenceState(summary.state) || !Array.isArray(summary.files) ||
       summary.files.length > documentEvidenceLimits.files) invalidResponse();
+  const optionalKind = domain === "purchases" ? "WAREHOUSE_RECEIPT" : "SUPPORTING";
   const files = summary.files.map((value): DocumentEvidenceFile => {
     const row = responseRecord(value);
-    if (!positiveId(row.id) || (row.kind !== "INVOICE" && row.kind !== "SUPPORTING") ||
+    if (!positiveId(row.id) || (row.kind !== "INVOICE" && row.kind !== optionalKind) ||
         typeof row.filename !== "string" || !row.filename || row.filename.length > 360 ||
         !positiveId(row.size_bytes) || row.size_bytes > documentEvidenceLimits.bytes || typeof row.uploaded_at !== "string" ||
         !Number.isFinite(Date.parse(row.uploaded_at))) invalidResponse();
-    return { id: row.id, kind: row.kind, filename: row.filename, size_bytes: row.size_bytes, uploaded_at: row.uploaded_at };
+    const kind = row.kind === "INVOICE" ? "INVOICE" : optionalKind;
+    return { id: row.id, kind, filename: row.filename, size_bytes: row.size_bytes, uploaded_at: row.uploaded_at };
   });
   return { version, state: summary.state, files };
 }
@@ -163,10 +165,10 @@ function checkedPurchaseSubmission(data: unknown): PurchaseSubmission {
       typeof row.version !== "string" || !/^[0-9a-f]{64}$/.test(row.version) ||
       !money(row.subtotal) || !money(row.discount) || !money(row.freight) || !money(row.total) ||
       typeof row.can_attach_evidence !== "boolean") invalidResponse();
-  const evidence = checkedEvidence(row.evidence, row.version);
-  if (evidence.files.some(file => file.kind !== "INVOICE") ||
-      (!row.can_attach_evidence && evidence.files.length > 0) ||
-      (row.can_attach_evidence && (evidence.state === "INVOICE_ATTACHED") !== (evidence.files.length > 0))) invalidResponse();
+  const evidence = checkedEvidence(row.evidence, row.version, "purchases");
+  if ((!row.can_attach_evidence && evidence.files.length > 0) ||
+      (row.can_attach_evidence &&
+        (evidence.state === "INVOICE_ATTACHED") !== evidence.files.some(file => file.kind === "INVOICE"))) invalidResponse();
   return { submitted_at: row.submitted_at, submitted_by: row.submitted_by, version: row.version,
     subtotal: row.subtotal, discount: row.discount, freight: row.freight, total: row.total,
     evidence, can_attach_evidence: row.can_attach_evidence };
@@ -438,20 +440,22 @@ export function saleEvidenceDownloadUrl(saleId: number, evidenceId: number, assi
   return "/api/v1" + objectPath(objectPath(paths.sales + register, saleId) + "evidence/", evidenceId);
 }
 
-function purchaseInvoicesPath(purchaseId: number) {
-  return objectPath(paths.purchases + "submitted/", purchaseId) + "invoices/";
+function purchaseEvidencePath(purchaseId: number, kind: DocumentEvidenceKind) {
+  if (kind !== "INVOICE" && kind !== "WAREHOUSE_RECEIPT") invalidResponse();
+  return objectPath(paths.purchases + "submitted/", purchaseId) + (kind === "INVOICE" ? "invoices/" : "receipts/");
 }
 
-export async function attachPurchaseInvoice(purchaseId: number, version: string, file: File, signal: AbortSignal) {
+export async function attachPurchaseEvidence(purchaseId: number, version: string, kind: DocumentEvidenceKind, file: File,
+  signal: AbortSignal) {
   const form = new FormData();
   form.set("version", version);
   form.set("file", file);
-  const row = responseRecord(await post(purchaseInvoicesPath(purchaseId), form, signal));
+  const row = responseRecord(await post(purchaseEvidencePath(purchaseId, kind), form, signal));
   if (!positiveId(row.id)) invalidResponse();
 }
 
-export function purchaseInvoiceDownloadUrl(purchaseId: number, invoiceId: number) {
-  return "/api/v1" + objectPath(purchaseInvoicesPath(purchaseId), invoiceId);
+export function purchaseEvidenceDownloadUrl(purchaseId: number, file: DocumentEvidenceFile) {
+  return "/api/v1" + objectPath(purchaseEvidencePath(purchaseId, file.kind), file.id);
 }
 
 export async function saveDraftForm(domain: DraftDomain, form: object, existing: { id: number; revision: number } | undefined,

@@ -123,20 +123,26 @@ class Purchase(models.Model):
         return super().delete(*args, **kwargs)
 
 
-class PurchaseInvoiceQuerySet(models.QuerySet):
+class PurchaseEvidenceKind(models.TextChoices):
+    INVOICE = "INVOICE", "Supplier invoice"
+    WAREHOUSE_RECEIPT = "WAREHOUSE_RECEIPT", "Warehouse receipt"
+
+
+class PurchaseEvidenceQuerySet(models.QuerySet):
     def bulk_create(self, objs, *args, **kwargs):
-        raise PostedImmutabilityError("Attach purchase invoices through the domain service")
+        raise PostedImmutabilityError("Attach purchase evidence through the domain service")
 
     def update(self, **kwargs):
-        raise PostedImmutabilityError("Attached purchase invoices are immutable")
+        raise PostedImmutabilityError("Attached purchase evidence is immutable")
 
     def delete(self):
-        raise PostedImmutabilityError("Attached purchase invoices cannot be deleted")
+        raise PostedImmutabilityError("Attached purchase evidence cannot be deleted")
 
 
-class PurchaseInvoice(models.Model):
-    purchase = models.ForeignKey(Purchase, on_delete=models.PROTECT, related_name="invoices")
+class PurchaseEvidence(models.Model):
+    purchase = models.ForeignKey(Purchase, on_delete=models.PROTECT, related_name="evidence_files")
     version = models.CharField(max_length=64)
+    kind = models.CharField(max_length=17, choices=PurchaseEvidenceKind.choices)
     filename = models.CharField(max_length=180)
     size_bytes = models.PositiveIntegerField()
     sha256 = models.CharField(max_length=64)
@@ -144,22 +150,24 @@ class PurchaseInvoice(models.Model):
     uploaded_at = models.DateTimeField(auto_now_add=True)
     content = models.BinaryField(editable=False)
 
-    objects = PurchaseInvoiceQuerySet.as_manager()
+    objects = PurchaseEvidenceQuerySet.as_manager()
 
     class Meta:
         constraints = [
-            models.UniqueConstraint(fields=["purchase", "version", "sha256"], name="purchase_invoice_unique_file"),
+            models.UniqueConstraint(fields=["purchase", "version", "kind", "sha256"], name="purchase_evidence_unique_file"),
+            models.CheckConstraint(condition=models.Q(kind__in=PurchaseEvidenceKind.values),
+                                   name="purchase_evidence_known_kind"),
             models.CheckConstraint(condition=models.Q(size_bytes__range=(1, MAX_EVIDENCE_BYTES)),
-                                   name="purchase_invoice_bounded_file"),
+                                   name="purchase_evidence_bounded_file"),
         ]
 
     def save(self, *args, **kwargs):
         if self.pk is not None:
-            raise PostedImmutabilityError("Attached purchase invoices are immutable")
+            raise PostedImmutabilityError("Attached purchase evidence is immutable")
         return super().save(*args, **kwargs)
 
     def delete(self, *args, **kwargs):
-        raise PostedImmutabilityError("Attached purchase invoices cannot be deleted")
+        raise PostedImmutabilityError("Attached purchase evidence cannot be deleted")
 
 
 class PurchaseLine(models.Model):

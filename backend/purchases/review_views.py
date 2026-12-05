@@ -12,8 +12,8 @@ from security.master_visibility import deny_scope, keeper_limited
 from security.operation_registry import BINDING_TARGET_PURCHASE, COLLECTION, OBJECT, OperationSpec, TARGET_URL_KWARG, erp_operations
 from security.permissions import HasErpOperation, IsAuthenticatedForERP, RequireStrictRBAC
 
-from .evidence import INVOICE_ATTACHED, PENDING_EVIDENCE, purchase_evidence
-from .models import Purchase, PurchaseInvoice, PurchaseStatus
+from .evidence import INVOICE_ATTACHED, PENDING_EVIDENCE, REQUIRED_PURCHASE_EVIDENCE, purchase_evidence
+from .models import Purchase, PurchaseEvidence, PurchaseStatus
 from .review import (
     PurchaseReviewConflict, PurchaseReviewForbidden, SUBMIT_OPERATION, SUBMIT_PERMISSION,
     can_submit_purchase, submit_purchase_for_review,
@@ -67,7 +67,9 @@ def submit(request, pk):
 def submitted_purchases(request):
     if keeper_limited(request.user):
         deny_scope(request, "KEEPER_PURCHASE_REVIEW_RESTRICTED")
-    invoices = PurchaseInvoice.objects.filter(purchase_id=OuterRef("pk"), version=OuterRef("submitted_version"))
+    invoices = PurchaseEvidence.objects.filter(
+        purchase_id=OuterRef("pk"), version=OuterRef("submitted_version"), kind=REQUIRED_PURCHASE_EVIDENCE,
+    )
     rows = Purchase.objects.filter(status=PurchaseStatus.SUBMITTED).annotate(evidence_state=Case(
         When(Exists(invoices), then=Value(INVOICE_ATTACHED)), default=Value(PENDING_EVIDENCE),
     ))

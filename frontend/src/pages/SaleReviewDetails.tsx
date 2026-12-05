@@ -44,7 +44,7 @@ export function SaleReviewDetails({ document, submission, values, language, onSo
     </dl>
     <DocumentEvidencePanel key={`evidence:${submission.evidence.files[0]?.id ?? "empty"}`}
       evidence={submission.evidence} language={language}
-      downloadUrl={fileId => saleEvidenceDownloadUrl(document.id, fileId, !!submission.assignment)}
+      downloadUrl={file => saleEvidenceDownloadUrl(document.id, file.id, !!submission.assignment)}
       onAttach={onAttach} busy={busy} />
     <div className="review-layout">
       <div className="review-commercial">

@@ -2,10 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { ApiRequestError, invalidResponse } from "../services/api";
 import {
-  approveCommercialSale, assignSaleReview, attachPurchaseInvoice, attachSaleEvidence, completeDraftForm, editDraftDocument, getApprovedSales,
+  approveCommercialSale, assignSaleReview, attachPurchaseEvidence, attachSaleEvidence, completeDraftForm, editDraftDocument, getApprovedSales,
   getAssignedSale, getAssignedSales,
   getDraftDocument, getDraftDocuments, getDraftForm, getDraftForms, getPostedSales, getSubmittedDocuments, postApprovedSale,
-  returnSaleReview, revokeCommercialSaleApproval, documentEvidenceLimits, purchaseInvoiceDownloadUrl, saleEvidenceDownloadUrl,
+  returnSaleReview, revokeCommercialSaleApproval, documentEvidenceLimits, purchaseEvidenceDownloadUrl, saleEvidenceDownloadUrl,
   saveDraftForm, submitDraftForReview,
 } from "../services/draftApi";
 import type { DocumentFilters, DraftDomain, DraftDocument, PostingAllocation, DocumentEvidenceKind, SavedForm } from "../services/draftApi";
@@ -324,11 +324,11 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
     if (panel?.kind !== "document" || assignedOnly) return;
     const { id, submission, purchase_submission } = panel.document;
     const evidenceSubmission = domain === "purchases" ? purchase_submission : submission;
-    if (!evidenceSubmission?.can_attach_evidence || (domain === "purchases" && kind !== "INVOICE")) return;
+    if (!evidenceSubmission?.can_attach_evidence) return;
     if (file.size < 1 || file.size > documentEvidenceLimits.bytes) { setNotice("evidenceInvalid"); return; }
     const { version } = evidenceSubmission;
     void mutate(JSON.stringify([domain, "evidence", id, version, kind, file.name, file.size]), async (_, signal) => {
-      if (domain === "purchases") await attachPurchaseInvoice(id, version, file, signal);
+      if (domain === "purchases") await attachPurchaseEvidence(id, version, kind, file, signal);
       else await attachSaleEvidence(id, version, kind, file, signal);
       const latest = await getDraftDocument(domain, id, signal);
       if (signal.aborted) return;
@@ -522,7 +522,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
       </aside>}
       {document && returned && returned.evidence.files.length > 0 &&
         <DocumentEvidencePanel evidence={returned.evidence} language={language} historical busy={busy}
-          downloadUrl={fileId => saleEvidenceDownloadUrl(document.id, fileId, false)} />}
+          downloadUrl={file => saleEvidenceDownloadUrl(document.id, file.id, false)} />}
       {document && purchaseSubmission && <section className="review-trace" aria-label={d.submissionRecord}>
         <h4>{d.submissionRecord}</h4>
         <dl>
@@ -536,7 +536,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
       {document && purchaseSubmission && <DocumentEvidencePanel purchase
         key={purchaseSubmission.evidence.files[0]?.id ?? purchaseSubmission.version}
         evidence={purchaseSubmission.evidence} language={language} busy={busy}
-        downloadUrl={fileId => purchaseInvoiceDownloadUrl(document.id, fileId)}
+        downloadUrl={file => purchaseEvidenceDownloadUrl(document.id, file)}
         onAttach={purchaseSubmission.can_attach_evidence ? attachEvidence : undefined} />}
       {panel.values && (document && submission ?
         <SaleReviewDetails key={submission.version} document={document} submission={submission} values={panel.values} language={language}
