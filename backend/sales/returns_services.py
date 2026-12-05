@@ -12,7 +12,7 @@ from datetime import date as date_class
 from decimal import Decimal, InvalidOperation
 
 from django.db import transaction
-from django.db.models import Sum
+from django.db.models import Q, Sum
 
 from accounting.models import Account
 from accounting.services import post_journal, reverse_journal
@@ -114,13 +114,13 @@ def _jalali_year(day):
 def _remaining_released_quantity(sale_line, warehouse=None):
     """Finalized physical releases less non-reversed returns.
 
-    A Transit Warehouse Check has no SALES_ISSUE movement because the goods
-    were customer-owned while in custody. Count finalized checks as the
-    release authority for both ordinary and Transit sales.
+    New ordinary checks require a separate handover event. Historical and
+    Transit checks retain the release rule applicable when they were issued.
     """
     checks = WarehouseCheck.objects.filter(
-        sale_line=sale_line, status="FINALIZED"
-    ).exclude(reversal__isnull=False)
+        Q(requires_handover=False) | Q(handover__isnull=False),
+        sale_line=sale_line, status="FINALIZED", reversal__isnull=True,
+    )
     if warehouse is not None:
         checks = checks.filter(warehouse=warehouse)
     released = checks.aggregate(v=Sum("quantity"))["v"] or 0
@@ -282,9 +282,8 @@ def create_sales_return(*, sale_line, warehouse, quantity, return_date,
         allocation = TransitSaleAllocation.objects.select_related(
             "transit_lot"
         ).filter(sale_line=line).first()
-        released_remaining = _remaining_released_quantity(
-            line, warehouse=warehouse if allocation is not None else None
-        )
+        released_by_warehouse = allocation is not None or line.warehouse_checks.filter(requires_handover=True).exists()
+        released_remaining = _remaining_released_quantity(line, warehouse=warehouse if released_by_warehouse else None)
         if quantity > released_remaining:
             raise ReturnValidationError(
                 f"Return quantity exceeds actually released quantity ({released_remaining})"

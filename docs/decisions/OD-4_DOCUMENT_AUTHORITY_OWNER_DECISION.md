@@ -25,6 +25,10 @@ These sources are related but are not interchangeable. A commercial document alo
 - Any temporary exception must be explicitly authorized and must record the approver, reason, scope, and deadline. An exception is not a silent waiver or permanent removal of the evidence requirement.
 - The user responsible for resolving a discrepancy must record the outcome, reason, supporting evidence, and approver where required.
 
+### Ordinary purchase evidence (owner decision, 2026-12-05)
+
+The supplier invoice is the required supporting evidence for ordinary purchase posting and is linked to the submitted purchase version. A warehouse receipt is optional and can be attached to that same version. A receipt by itself leaves the supplier invoice pending. The other approval and accounting posting requirements in OD-6 apply.
+
 ## 3. Document identity, history, and versions
 
 - Documents must be linked to their originating and related transaction identifiers.

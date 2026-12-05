@@ -367,7 +367,7 @@ class ResourceBindingContractTests(ResolverTestBase):
                     if entry.is_target_bound
                 ]
             ),
-            12,
+            13,
         )
 
 

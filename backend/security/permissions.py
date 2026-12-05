@@ -8,6 +8,12 @@ class IsAuthenticatedForERP(BasePermission):
         return bool(request.user and request.user.is_authenticated)
 
 
+class RequireStrictRBAC(BasePermission):
+    def has_permission(self, request, view):
+        from django.conf import settings
+
+        return getattr(settings, "ERP_RBAC_ENFORCEMENT", None) is True
+
 
 class HasErpOperation(BasePermission):
     """Constructor-free RBAC permission for a server-declared view+method operation."""
@@ -148,6 +154,81 @@ class HasErpOperation(BasePermission):
             "target_id": str(getattr(target_reference, "pk", "")) if target_reference else None,
         }
         return True
+
+
+    @staticmethod
+    def allows_additional_method(request, method):
+        """Read-only projection check for another declared method on the same object."""
+        return HasErpOperation._allows_projection(request, method=method)
+
+    @staticmethod
+    def allows_projection_for_operation(request, operation_id):
+        """Check a server-selected registered operation for read-only response metadata."""
+        return HasErpOperation._allows_projection(request, operation_id=operation_id)
+
+    @staticmethod
+    def allows_object_projection(request, projection):
+        """Check a server-declared field projection bound to the authorized GET object."""
+        from security.operation_registry import OBJECT, OperationSpec
+
+        if not isinstance(projection, OperationSpec) or projection.binding_kind != OBJECT:
+            return False
+        return HasErpOperation._allows_projection(request, object_projection=projection)
+
+    @staticmethod
+    def _allows_projection(request, *, method=None, operation_id=None, object_projection=None):
+        import logging
+
+        from django.conf import settings
+        from security.authorization import AuthContext, resolve_operation
+        from security.operation_registry import COLLECTION, OBJECT, OPERATION_SPECS
+
+        try:
+            if getattr(settings, "ERP_RBAC_ENFORCEMENT", None) is not True:
+                return False
+            raw_request = getattr(request, "_request", request)
+            context = getattr(raw_request, "_erp_authorization_audit_context", {})
+            if context.get("mode") != "RBAC" or context.get("decision") != "ALLOW":
+                return False
+            view = (getattr(request, "parser_context", None) or {}).get("view")
+            operations = getattr(type(view), "erp_operation_specs", {})
+            primary_method = "GET" if request.method == "HEAD" else request.method
+            primary = operations.get(primary_method)
+            if (primary_method != "GET" or primary is None
+                    or primary.operation_id != context.get("operation_id")):
+                return False
+            additional = object_projection
+            if additional is None:
+                additional = OPERATION_SPECS.get(operation_id) if operation_id is not None else operations.get(method)
+            if additional is None:
+                return False
+
+            target = None
+            if additional.binding_kind == OBJECT:
+                if (primary.binding_kind != OBJECT
+                        or primary.target_kind != additional.target_kind
+                        or primary.target_source != additional.target_source
+                        or primary.target_kwarg != additional.target_kwarg):
+                    return False
+                target = additional.build_target_reference(request, view)
+                if (target is None or target.target_kind != context.get("target_kind")
+                        or str(target.pk) != context.get("target_id")):
+                    return False
+            elif operation_id is None or additional.binding_kind != COLLECTION:
+                return False
+
+            auth_context = AuthContext.from_request(request)
+            if auth_context.session_user_id != request.user.pk:
+                return False
+            return resolve_operation(
+                request.user, additional, auth_context=auth_context,
+                target_reference=target,
+            ).allowed
+        except Exception:
+            logging.getLogger("security.operation_permissions").exception(
+                "Additional field-visibility authorization failed closed"
+            )
+            return False
 
 
 class IsGMWithVerifiedMFA(BasePermission):

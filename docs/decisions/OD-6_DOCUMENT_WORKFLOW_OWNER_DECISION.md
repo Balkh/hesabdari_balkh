@@ -34,6 +34,10 @@ Required fields and document-specific validations must be checked before submiss
 
 The GM assigns reviewers/approvers according to document type and the approved workflow configuration. Assignment and reassignment must be recorded.
 
+### Ordinary sale approval (owner decision, 2026-12-04)
+
+The active General Manager with a verified MFA session holds commercial approval authority for ordinary sales. Review remains a separate permission. The GM approves an exact submitted version by selecting its attached sales invoice and confirming the match. The GM may revoke that approval before posting by recording a reason, which returns the sale for correction.
+
 ## 5. Self-approval and GM authority
 
 A creator may approve their own document only when the creator has the explicit permission for that document/action. The GM may create and approve the GM's own operations; no second approver is required for the GM. These rules do not override any hard accounting, evidence, or posted-history invariant.
@@ -64,6 +68,10 @@ A POSTED document is locked and must not be directly edited, overwritten, or del
 ## 11. Partial operations
 
 The workflow must support partial execution where the document type permits it. Each completed portion must be traceable and idempotent. Remaining quantities/amounts must be derived without duplicating or overwriting completed events.
+
+### Ordinary sale warehouse handover
+
+The active General Manager with a verified MFA session confirms physical handover through the dedicated handover permission. Each confirmation records the actor and time for the full quantity on one issued warehouse check. Smaller checks support partial deliveries of the same sale. A confirmed handover closes the pre-delivery cancellation path. Returns against newly issued checks require confirmed handover in the source warehouse. Accounting and stock effects already recorded at invoice finalization remain traceable through the original allocation.
 
 ## 12. Related-document linkage
 

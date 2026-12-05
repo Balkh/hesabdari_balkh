@@ -7,6 +7,14 @@ from typing import Optional
 from security.authorization import (
     BINDING_TARGET_FISCAL_PERIOD,
     BINDING_TARGET_LANDED_COST_DOCUMENT,
+    BINDING_TARGET_PARTY,
+    BINDING_TARGET_CATEGORY,
+    BINDING_TARGET_UOM,
+    BINDING_TARGET_PRODUCT,
+    BINDING_TARGET_PURCHASE,
+    BINDING_TARGET_SALE,
+    BINDING_TARGET_DRAFT_FORM,
+    BINDING_TARGET_WAREHOUSE,
     BINDING_TARGET_SELF_USER,
     BINDING_TARGET_USER,
     TargetReference,
@@ -24,6 +32,14 @@ _VALID_TARGET_KINDS = {
     BINDING_TARGET_USER,
     BINDING_TARGET_FISCAL_PERIOD,
     BINDING_TARGET_LANDED_COST_DOCUMENT,
+    BINDING_TARGET_PARTY,
+    BINDING_TARGET_CATEGORY,
+    BINDING_TARGET_UOM,
+    BINDING_TARGET_PRODUCT,
+    BINDING_TARGET_PURCHASE,
+    BINDING_TARGET_SALE,
+    BINDING_TARGET_DRAFT_FORM,
+    BINDING_TARGET_WAREHOUSE,
 }
 _VALID_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
 
@@ -54,9 +70,11 @@ class OperationSpec:
                 "OBJECT_REQUIRED catalog operations must bind the authenticated SELF_USER"
             )
         if scope_policy == "WAREHOUSE_REQUIRED":
-            raise ValueError(
-                "R2 operation registry has no warehouse-target API operation"
-            )
+            if self.permission_key != "sales.warehousecheck.issue":
+                raise ValueError("No warehouse-target API operation is enabled for this permission")
+            if not (self.binding_kind == OBJECT and self.target_kind == BINDING_TARGET_WAREHOUSE
+                    and self.target_source == TARGET_URL_KWARG):
+                raise ValueError("WAREHOUSE_REQUIRED operations must bind a warehouse URL target")
         if self.binding_kind == COLLECTION:
             if self.target_kind is not None or self.target_source != TARGET_NONE or self.target_kwarg is not None:
                 raise ValueError("Collection operations cannot declare target metadata")

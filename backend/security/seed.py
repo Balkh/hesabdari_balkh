@@ -1,10 +1,9 @@
 """Canonical RBAC seed service (§15.1) — deterministic and idempotent.
 
 Seeds, in order:
-1. The 162 catalog rows from ``SECURITY_PERMISSION_CATALOG`` (M2).
+1. The catalog rows from ``SECURITY_PERMISSION_CATALOG`` (M2).
 2. The three canonical system roles GM / ACCOUNTANT / WAREHOUSE_KEEPER (M1).
-3. The approved role-permission matrices (M3): GM 152 / Accountant 102 /
-   Warehouse Keeper 12.
+3. The approved role-permission matrices (M3).
 
 Idempotency and non-interference rules:
 - ``get_or_create`` only: repeated execution never duplicates rows and never

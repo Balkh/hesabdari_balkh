@@ -1,0 +1,280 @@
+#!/usr/bin/env bash
+# Disposable, loopback-only real browser verification. Never point at a live ERP.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+WORK="$(mktemp -d)"
+EVIDENCE="${RUNNER_TEMP:-$WORK}/party-browser-evidence"
+mkdir -p "$EVIDENCE"
+PY="$ROOT/backend/.venv/bin/python"
+cleanup() {
+  for pid in "${VITE_PID:-}" "${DJANGO_PID:-}"; do
+    if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+  done
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+export ERP_BROWSER_TEST_DB="$WORK/browser.sqlite3"
+export DJANGO_SETTINGS_MODULE=erp_browser_test_settings
+export PYTHONPATH="$WORK:$ROOT/backend${PYTHONPATH:+:$PYTHONPATH}"
+export ERP_BROWSER_EVIDENCE="$EVIDENCE"
+export ERP_BROWSER_TEST_PY="$PY"
+export ERP_BROWSER_GM_TOTP_FILE="$WORK/browser-gm-totp"
+export ERP_BROWSER_POSTING_SEED="$WORK/browser_posting_seed.py"
+cat > "$WORK/erp_browser_test_settings.py" <<'PYSETTINGS'
+import os
+from config.settings.test import *
+DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3",
+    "NAME": os.environ["ERP_BROWSER_TEST_DB"],
+    "OPTIONS": {"transaction_mode": "IMMEDIATE", "timeout": 20}}}
+ALLOWED_HOSTS = ["127.0.0.1", "localhost"]
+# The disposable browser enters through Vite, while Django serves port 8000.
+# Trust only that exact loopback frontend origin; never alter production settings.
+CSRF_TRUSTED_ORIGINS = ["http://127.0.0.1:5173"]
+ERP_RBAC_ENFORCEMENT = True
+ERP_RBAC_ALLOW_AUTHENTICATED_ONLY = False
+ERP_MFA_KEY_PROVIDER = "security.test_auth_views.StaticMFAKeyProvider"
+PYSETTINGS
+cat > "$ERP_BROWSER_POSTING_SEED" <<'PYPOSTING'
+import os
+from datetime import date
+import django
+
+assert os.environ["DJANGO_SETTINGS_MODULE"] == "erp_browser_test_settings"
+django.setup()
+
+from accounting.coa import seed_chart_of_accounts
+from accounting.models import JournalEntry
+from fiscal_periods.services import create_period
+from inventory.models import StockMovement
+from inventory.services import assign_warehouse_account, receive_stock
+from sales.models import Sale, SaleStatus
+from warehouses.models import Warehouse
+
+sale = Sale.objects.get(status=SaleStatus.APPROVED)
+assert not JournalEntry.objects.exists() and not StockMovement.objects.exists()
+seed_chart_of_accounts()
+create_period(name="Browser posting fixture", start_date=date(2026, 1, 1), end_date=date(2026, 12, 31))
+line = sale.lines.get()
+for warehouse_name, account, cost in (
+    ("Keeper assigned warehouse", "1410", "4.0000"),
+    ("Restricted warehouse", "1420", "6.0000"),
+):
+    warehouse = Warehouse.objects.get(name=warehouse_name)
+    assign_warehouse_account(warehouse=warehouse, account=account)
+    receive_stock(product=line.product, warehouse=warehouse, quantity=5, unit_cost=cost, currency=sale.currency,
+                  movement_date=date(2026, 1, 5), reference="Browser posting stock")
+PYPOSTING
+cd "$ROOT/backend"
+"$PY" manage.py migrate --no-input > "$EVIDENCE/migrate.log" 2>&1
+"$PY" manage.py shell -c '
+from datetime import timedelta
+import os
+from pathlib import Path
+from django.contrib.auth import get_user_model
+from django.utils import timezone
+from currencies.models import Currency
+from security.mfa import totp_code
+from security.mfa_service import begin_mfa_enrollment, confirm_mfa_enrollment
+from security.models import GMRoleSlot, Role, UserRoleAssignment, Permission, UserPermissionOverride, UserWarehouseScope
+from security.test_auth_views import StaticMFAKeyProvider
+from parties.services import create_party
+from warehouses.services import create_warehouse
+for username, role in [("browser-accountant", "ACCOUNTANT"), ("browser-keeper", "WAREHOUSE_KEEPER")]:
+    user = get_user_model().objects.create_user(username=username, password="Browser-fixture-only-2026!")
+    UserRoleAssignment.objects.create(user=user, role=Role.objects.get(code=role))
+gm = get_user_model().objects.create_user(username="browser-gm", password="Browser-fixture-only-2026!")
+slot = GMRoleSlot.objects.get(code="GM")
+slot.assignment = UserRoleAssignment.objects.create(user=gm, role=Role.objects.get(code="GM"))
+slot.save(update_fields=["assignment", "updated_at"])
+provider = StaticMFAKeyProvider()
+secret = begin_mfa_enrollment(gm, provider=provider)["secret"]
+enrollment_time = timezone.now() - timedelta(seconds=60)
+confirm_mfa_enrollment(gm, totp_code(secret, timestamp=enrollment_time.timestamp()), provider=provider, at=enrollment_time)
+secret_file = Path(os.environ["ERP_BROWSER_GM_TOTP_FILE"])
+secret_file.touch(mode=0o600, exist_ok=False)
+secret_file.write_text(secret)
+reviewer = get_user_model().objects.create_user(username="browser-reviewer", password="Browser-fixture-only-2026!")
+for key in ("security.account.view_own", "sales.document.review"):
+    UserPermissionOverride.objects.create(user=reviewer, permission=Permission.objects.get(key=key), effect="ALLOW")
+# Explicit test-only grants allow the accountant fixture to exercise warehouse
+# mutation without bypassing the real permission resolver or GM MFA.
+accountant = get_user_model().objects.get(username="browser-accountant")
+keeper = get_user_model().objects.get(username="browser-keeper")
+UserPermissionOverride.objects.create(user=keeper,
+    permission=Permission.objects.get(key="sales.warehousecheck.issue"), effect="ALLOW")
+for action in ("create", "edit", "deactivate"):
+    UserPermissionOverride.objects.create(user=accountant,
+        permission=Permission.objects.get(key="warehouses.warehouse." + action), effect="ALLOW")
+assigned = create_warehouse(name="Keeper assigned warehouse", name_fa="گدام مجاز")
+create_warehouse(name="Restricted warehouse", name_fa="گدام محدود")
+UserWarehouseScope.objects.create(user=keeper, warehouse=assigned)
+create_party(name="Browser seed", name_fa="آزمایش", is_supplier=True, phone="private-fixture")
+Currency.objects.create(code="AFN", name="Afghani", is_base=True)
+'
+"$PY" manage.py runserver 127.0.0.1:8000 --noreload > "$EVIDENCE/backend.log" 2>&1 &
+DJANGO_PID=$!
+cd "$ROOT/frontend"
+node node_modules/vite/bin/vite.js --host 127.0.0.1 --port 5173 --strictPort > "$EVIDENCE/vite.log" 2>&1 &
+VITE_PID=$!
+for url in http://127.0.0.1:8000/api/v1/health/ http://127.0.0.1:5173/; do
+  ready=0
+  for attempt in $(seq 1 60); do
+    if curl --silent --fail "$url" >/dev/null; then ready=1; break; fi
+    sleep 1
+  done
+  test "$ready" = 1
+done
+# Probe the real Vite -> Django HTTP boundary before the UI journey.
+# No valid login credentials are sent by this preflight; no cookies or tokens
+# are printed. The allowed request must reach input validation (400), while
+# both security negatives must be rejected by the real CSRF guard (403).
+"$PY" - <<'PYPROBE' | tee "$EVIDENCE/csrf-preflight.log"
+import json
+from http.cookiejar import CookieJar
+from urllib.error import HTTPError
+from urllib.request import build_opener, HTTPCookieProcessor, Request
+
+origin = "http://127.0.0.1:5173"
+jar = CookieJar()
+client = build_opener(HTTPCookieProcessor(jar))
+with client.open(origin + "/api/v1/security/csrf/", timeout=10) as response:
+    assert response.status == 200
+token = next(cookie.value for cookie in jar if cookie.name == "csrftoken")
+
+def probe(label, request_origin, include_token, expected):
+    headers = {"Content-Type": "application/json", "Origin": request_origin}
+    if include_token:
+        headers["X-CSRFToken"] = token
+    request = Request(origin + "/api/v1/security/auth/login/", data=b"{}",
+                      headers=headers, method="POST")
+    try:
+        response = client.open(request, timeout=10)
+    except HTTPError as exc:
+        response = exc
+    with response:
+        status = response.code
+        payload = json.load(response)
+    error = payload.get("error")
+    message = error.get("message", "") if isinstance(error, dict) else ""
+    code = error.get("code", "") if isinstance(error, dict) else error
+    # Diagnostic output intentionally excludes request bodies, cookies and headers.
+    print(f"{label}: HTTP {status}; code={code}; csrf_rejected={message.startswith('CSRF Failed:')}", flush=True)
+    assert status == expected, f"{label}: unexpected status {status}"
+    if expected == 400:
+        assert error == "invalid_credentials", f"{label}: did not reach login validation"
+    else:
+        assert isinstance(error, dict) and code == "http_403" and message.startswith("CSRF Failed:"), f"{label}: not a CSRF rejection"
+
+probe("trusted loopback origin and token", origin, True, 400)
+probe("untrusted origin with token", "https://untrusted.invalid", True, 403)
+probe("trusted origin without token", origin, False, 403)
+print("REAL PROXY CSRF BOUNDARY: PASS")
+PYPROBE
+node tests/party-browser.mjs
+cd "$ROOT/backend"
+"$PY" manage.py shell -c '
+import hashlib
+from decimal import Decimal
+from accounting.balances import account_balance
+from accounting.models import Account
+from customer_custody.models import CustomerCustodyEvent, CustomerOwnershipEntitlement
+from parties.models import Party
+from categories.models import Category
+from uom.models import UnitOfMeasure
+from products.models import Product
+from warehouses.models import Warehouse
+from accounting.models import JournalEntry
+from inventory.models import StockMovement
+from inventory.stock import stock_for
+from party_ledger.models import PartyLedgerAttribution
+from documents.models import DraftForm
+from purchases.models import Purchase, PurchaseEvidence, PurchaseEvidenceKind, PurchaseStatus
+from sales.models import CheckStatus, Sale, SaleApprovalRevocation, SaleCommercialApproval, SaleEvidence, SaleLineWarehouseAllocation, SaleReviewAssignment, SaleReviewReturn, SaleStatus, WarehouseCheck, WarehouseCheckHandover
+from security.audit_chain import verify_audit_chain
+from security.models import AuditEvent
+party = Party.objects.get(name="Browser created")
+assert party.name_fa == "ویرایش مرورگر" and party.is_customer and party.is_supplier and party.is_active
+for model, name in [(Category, "Browser category"), (UnitOfMeasure, "Browser unit")]:
+    row = model.objects.get(name=name)
+    assert row.name_fa == "ویرایش دسته" and row.is_active
+product = Product.objects.get(code="BROWSER-ITEM")
+assert product.name == "Browser product" and product.name_fa == "کالای آزمایشی"
+assert str(product.ref_purchase_price) == "123.4567" and str(product.ref_sales_price) == "345.6789"
+assert product.is_active and product.category.name == "Browser category" and product.primary_uom.name == "Browser unit"
+warehouse = Warehouse.objects.get(name="Browser warehouse")
+assert warehouse.name_fa == "گدام آزمایشی" and warehouse.is_active
+purchase = Purchase.objects.get()
+assert purchase.status == PurchaseStatus.SUBMITTED and purchase.supplier.name == "Browser seed"
+assert purchase.submitted_by.username == "browser-accountant" and purchase.submitted_at and len(purchase.submitted_version) == 64
+assert AuditEvent.objects.filter(entity="Purchase", entity_id=str(purchase.pk), reason="Submitted for review").count() == 1
+assert purchase.warehouse == warehouse and purchase.description == "Reviewed purchase draft"
+assert str(purchase.lines.get().unit_price) == "12.3456"
+invoice = PurchaseEvidence.objects.get(purchase=purchase, kind=PurchaseEvidenceKind.INVOICE)
+assert invoice.version == purchase.submitted_version and invoice.filename == "فاکتور خرید نمونه.pdf"
+assert invoice.uploaded_by == purchase.submitted_by and len(invoice.content) == invoice.size_bytes
+assert AuditEvent.objects.filter(entity="PurchaseInvoice", entity_id=str(invoice.pk), action="CREATE").count() == 1
+assert AuditEvent.objects.filter(entity="PurchaseInvoice", entity_id=str(invoice.pk), action="ACCESS_GRANTED").count() == 1
+receipt = PurchaseEvidence.objects.get(purchase=purchase, kind=PurchaseEvidenceKind.WAREHOUSE_RECEIPT)
+assert receipt.version == purchase.submitted_version and receipt.filename == "رسید گدام نمونه.pdf"
+assert receipt.uploaded_by == purchase.submitted_by and len(receipt.content) == receipt.size_bytes
+assert AuditEvent.objects.filter(entity="PurchaseWarehouseReceipt", entity_id=str(receipt.pk), action="CREATE").count() == 1
+assert AuditEvent.objects.filter(entity="PurchaseWarehouseReceipt", entity_id=str(receipt.pk), action="ACCESS_GRANTED").count() == 1
+sale = Sale.objects.get()
+assert sale.status == SaleStatus.FINALIZED and sale.customer == party
+assert sale.submitted_by.username == "browser-gm" and sale.submitted_at and len(sale.submitted_version) == 64
+assignment = SaleReviewAssignment.objects.get(sale=sale)
+assert assignment.version != sale.submitted_version and assignment.assigned_by.username == "browser-gm"
+assert assignment.reviewer.username == "browser-reviewer"
+returned = SaleReviewReturn.objects.get(assignment=assignment)
+assert returned.submitted_by.username == "browser-accountant"
+assert returned.submitted_at < returned.returned_at < sale.submitted_at
+assert returned.reason == "قیمت واحد سند را با توافق مشتری برابر کنید."
+assert returned.submitted_snapshot["lines"][0]["unit_price"] == "24.5678"
+invoice = SaleEvidence.objects.get(sale=sale, version=assignment.version)
+assert invoice.kind == "INVOICE" and invoice.version == assignment.version
+assert invoice.filename == "فاکتور فروش نمونه.pdf"
+assert hashlib.sha256(bytes(invoice.content)).hexdigest() == invoice.sha256
+assert AuditEvent.objects.filter(entity="SaleEvidence", entity_id=str(invoice.pk), action="ACCESS_GRANTED",
+                                 user__username="browser-reviewer").exists()
+revocation = SaleApprovalRevocation.objects.get(approval__sale=sale)
+revoked_approval = revocation.approval
+assert revoked_approval.version != sale.submitted_version and revoked_approval.approved_by.username == "browser-gm"
+assert revocation.revoked_by.username == "browser-gm" and revoked_approval.approved_at < revocation.revoked_at
+assert revocation.reason == "مقدار یکی از اقلام فاکتور باید اصلاح شود."
+approval = SaleCommercialApproval.objects.get(sale=sale, version=sale.submitted_version)
+assert approval.version == sale.submitted_version and approval.approved_by.username == "browser-gm"
+assert approval.invoice.version == approval.version and approval.invoice.filename == "فاکتور اصلاح شده.pdf"
+assert Decimal(approval.submitted_snapshot["total"]) == Decimal("76.50")
+assert AuditEvent.objects.filter(entity="SaleCommercialApproval", action="APPROVE", entity_id=str(approval.pk)).exists()
+assert sale.lines.get().unit == product.primary_uom and str(sale.lines.get().unit_price) == "25.5000"
+assert DraftForm.objects.count() == 2
+assert DraftForm.objects.filter(purchase=purchase, completed_at__isnull=False).exists()
+source = DraftForm.objects.get(sale=sale, completed_at__isnull=False)
+assert source.form["lines"][0]["unit_price"] == "23.4567"
+assert sale.journal_entry.number == f"JE-{sale.document_number}"
+assert JournalEntry.objects.filter(source_type="SALE").count() == 1
+assert JournalEntry.objects.filter(source_type="SALES_COGS").count() == 2
+assert StockMovement.objects.filter(movement_type="SALES_ISSUE").count() == 2
+allocations = SaleLineWarehouseAllocation.objects.filter(sale_line__sale=sale)
+assert {(row.warehouse.name, row.quantity) for row in allocations} == {("Keeper assigned warehouse", 1), ("Restricted warehouse", 2)}
+assert all(stock_for(product, row.warehouse) == 5 - row.quantity for row in allocations)
+assert account_balance(Account.objects.get(code="5100"))["balance"] == Decimal("16.00")
+assert account_balance(Account.objects.get(code="1310"))["balance"] == Decimal("76.50")
+assert PartyLedgerAttribution.objects.filter(party=party).count() == 1
+assert CustomerOwnershipEntitlement.objects.filter(sale_line__sale=sale).count() == 1
+check = WarehouseCheck.objects.get(sale=sale)
+assert check.status == CheckStatus.FINALIZED and check.quantity == 1 and check.warehouse.name == "Keeper assigned warehouse"
+assert check.stock_movement_id is None and check.cogs_journal_id is None
+assert set(CustomerCustodyEvent.objects.values_list("warehouse_id", "event_type", "quantity")) == {
+    (check.warehouse_id, "PLACED", 1), (check.warehouse_id, "RELEASED", 1),
+}
+assert AuditEvent.objects.filter(entity="WarehouseCheck", entity_id=str(check.pk), action="POST",
+                                 user__username="browser-keeper").count() == 1
+handover = WarehouseCheckHandover.objects.get(warehouse_check=check)
+assert handover.confirmed_by.username == "browser-gm" and handover.confirmed_at >= check.finalized_at
+assert AuditEvent.objects.filter(entity="WarehouseCheckHandover", entity_id=str(handover.pk), action="CREATE",
+                                 user__username="browser-gm").count() == 1
+assert AuditEvent.objects.filter(entity="Sale", action="POST", user__username="browser-accountant").count() == 1
+assert verify_audit_chain()["valid"]
+print("Browser persistence, exact posting effects and audit integrity: PASS")
+'

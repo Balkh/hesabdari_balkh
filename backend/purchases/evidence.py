@@ -1,0 +1,108 @@
+"""Supplier invoices and optional warehouse receipts for a submitted purchase version."""
+import hashlib
+import logging
+
+from django.db import transaction
+
+from core.evidence_files import MAX_EVIDENCE_FILES, EvidenceFileInvalid, read_evidence_upload
+from security.models import AuditAction
+from security.services import record_audit_event
+
+from .models import Purchase, PurchaseEvidence, PurchaseEvidenceKind, PurchaseStatus
+from .review import PurchaseReviewConflict, PurchaseReviewForbidden, can_submit_purchase
+
+
+PENDING_EVIDENCE = "PENDING_EVIDENCE"
+INVOICE_ATTACHED = "INVOICE_ATTACHED"
+REQUIRED_PURCHASE_EVIDENCE = PurchaseEvidenceKind.INVOICE
+AUDIT_ENTITIES = {
+    PurchaseEvidenceKind.INVOICE: "PurchaseInvoice",
+    PurchaseEvidenceKind.WAREHOUSE_RECEIPT: "PurchaseWarehouseReceipt",
+}
+logger = logging.getLogger("core.requests")
+
+
+class PurchaseEvidenceUnavailable(RuntimeError):
+    pass
+
+
+def _evidence_files(purchase):
+    return purchase.evidence_files.filter(version=purchase.submitted_version)
+
+
+def purchase_evidence(purchase, *, can_access_files):
+    attached = _evidence_files(purchase)
+    if can_access_files:
+        files = list(attached.order_by("-id").values(
+            "id", "kind", "filename", "size_bytes", "uploaded_at",
+        ))
+        has_invoice = any(item["kind"] == REQUIRED_PURCHASE_EVIDENCE for item in files)
+    else:
+        files = []
+        has_invoice = attached.filter(kind=REQUIRED_PURCHASE_EVIDENCE).exists()
+    return {"version": purchase.submitted_version,
+            "state": INVOICE_ATTACHED if has_invoice else PENDING_EVIDENCE, "files": files}
+
+
+@transaction.atomic
+def attach_purchase_evidence(purchase_id, *, version, kind, upload, actor):
+    if not can_submit_purchase(actor):
+        raise PurchaseReviewForbidden()
+    purchase = Purchase.objects.select_for_update().filter(pk=purchase_id).first()
+    if purchase is None:
+        raise PurchaseReviewForbidden()
+    if purchase.status != PurchaseStatus.SUBMITTED or purchase.submitted_version != version:
+        raise PurchaseReviewConflict("Reload the submitted purchase before attaching evidence.")
+    try:
+        kind = PurchaseEvidenceKind(kind)
+    except ValueError as exc:
+        raise EvidenceFileInvalid("Choose a supported purchase evidence category.") from exc
+    filename, content = read_evidence_upload(upload)
+    digest = hashlib.sha256(content).hexdigest()
+    attached = _evidence_files(purchase)
+    existing = attached.filter(kind=kind, sha256=digest).values_list("pk", flat=True).first()
+    if existing is not None:
+        return existing
+    count = attached.count()
+    if count >= MAX_EVIDENCE_FILES or (
+        count == MAX_EVIDENCE_FILES - 1 and kind != REQUIRED_PURCHASE_EVIDENCE
+        and not attached.filter(kind=REQUIRED_PURCHASE_EVIDENCE).exists()
+    ):
+        raise EvidenceFileInvalid("This version already has the maximum number of evidence files for this category.")
+    item = PurchaseEvidence.objects.create(
+        purchase=purchase, version=version, kind=kind, filename=filename, size_bytes=len(content), sha256=digest,
+        uploaded_by=actor, content=content,
+    )
+    record_audit_event(
+        user=actor, action=AuditAction.CREATE, entity=AUDIT_ENTITIES[kind], entity_id=item.pk,
+        reference=purchase.document_number, reason=f"{kind.label} attached to submitted purchase version",
+        new_state={"purchase_id": purchase.pk, "version": version, "size_bytes": item.size_bytes, "sha256": digest},
+    )
+    return item.pk
+
+
+@transaction.atomic
+def read_purchase_evidence(purchase_id, evidence_id, *, kind, actor, download):
+    if not can_submit_purchase(actor):
+        raise PurchaseReviewForbidden()
+    purchase = Purchase.objects.select_for_update().filter(pk=purchase_id, status=PurchaseStatus.SUBMITTED).first()
+    if purchase is None:
+        raise PurchaseReviewForbidden()
+    fields = ["id", "version", "filename", "size_bytes", "sha256"]
+    if download:
+        fields.append("content")
+    item = _evidence_files(purchase).only(*fields).filter(pk=evidence_id, kind=kind).first()
+    if item is None:
+        raise PurchaseReviewForbidden()
+    if not download:
+        return item, b""
+    content = bytes(item.content)
+    if len(content) != item.size_bytes or hashlib.sha256(content).hexdigest() != item.sha256:
+        logger.error("Purchase evidence integrity check failed purchase_id=%s evidence_id=%s", purchase_id, evidence_id)
+        raise PurchaseEvidenceUnavailable()
+    record_audit_event(
+        user=actor, action=AuditAction.ACCESS_GRANTED, entity=AUDIT_ENTITIES[kind], entity_id=item.pk,
+        reference=purchase.document_number, reason=f"{PurchaseEvidenceKind(kind).label} download authorized",
+        new_state={"purchase_id": purchase_id, "version": item.version, "sha256": item.sha256},
+    )
+    return item, content

@@ -1,8 +1,42 @@
 from django.urls import path
 
-from . import landed_cost_views
+from core.draft_documents_api import draft_document_views
+from documents.draft_form_views import draft_form_views
+from documents.models import DraftFormKind
+from security.operation_registry import BINDING_TARGET_PURCHASE
+
+from . import evidence_views, landed_cost_views, review_views
+from .draft_inputs import PurchaseDraftInput, PurchaseDraftPatch, edit_purchase_draft, purchase_draft_edit_fields
+from .models import Purchase, PurchaseStatus
+from .review import purchase_review_version
+from .services import create_purchase
+
+draft_collection, draft_detail = draft_document_views(
+    domain="purchases", model=Purchase, draft_status=PurchaseStatus.DRAFT,
+    target_kind=BINDING_TARGET_PURCHASE, date_field="purchase_date", party_field="supplier",
+    detail_fields=("delivery_mode",), create=create_purchase, create_input=PurchaseDraftInput,
+    update=edit_purchase_draft, update_input=PurchaseDraftPatch, edit_fields=purchase_draft_edit_fields,
+    submitted_statuses=(PurchaseStatus.SUBMITTED,), review_version=purchase_review_version,
+    review_fields=purchase_draft_edit_fields, submitted_details=review_views.purchase_submission_details,
+)
+
+form_collection, form_detail, form_complete, form_currencies = draft_form_views(
+    domain="purchases", kind=DraftFormKind.PURCHASE, document_input=PurchaseDraftInput, create_document=create_purchase,
+)
 
 urlpatterns = [
+    path("draft-forms/", form_collection, name="purchase-draft-form-collection"),
+    path("draft-forms/currencies/", form_currencies, name="purchase-draft-form-currencies"),
+    path("draft-forms/<int:pk>/", form_detail, name="purchase-draft-form-detail"),
+    path("draft-forms/<int:pk>/complete/", form_complete, name="purchase-draft-form-complete"),
+    path("drafts/", draft_collection, name="purchase-draft-collection"),
+    path("drafts/<int:pk>/", draft_detail, name="purchase-draft-detail"),
+    path("drafts/<int:pk>/submit/", review_views.submit, name="purchase-submit-for-review"),
+    path("submitted/", review_views.submitted_purchases, name="submitted-purchases"),
+    path("submitted/<int:pk>/invoices/", evidence_views.attach_invoice, name="purchase-invoice-attach"),
+    path("submitted/<int:pk>/invoices/<int:evidence_id>/", evidence_views.download_invoice, name="purchase-invoice-download"),
+    path("submitted/<int:pk>/receipts/", evidence_views.attach_receipt, name="purchase-receipt-attach"),
+    path("submitted/<int:pk>/receipts/<int:evidence_id>/", evidence_views.download_receipt, name="purchase-receipt-download"),
     path("landed-costs/", landed_cost_views.landed_cost_collection, name="landed-cost-collection"),
     path("landed-costs/<int:pk>/", landed_cost_views.landed_cost_detail, name="landed-cost-detail"),
     path("landed-costs/<int:pk>/post/", landed_cost_views.landed_cost_post, name="landed-cost-post"),
