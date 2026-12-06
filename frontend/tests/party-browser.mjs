@@ -570,6 +570,14 @@ try {
 
   await clickText('Sign out');
   await login('browser-gm');
+  await clickText('Purchases');
+  await clickText('Submitted for review');
+  await waitText(purchaseNumber);
+  await clickText('Open document');
+  await fill('input[name="reviewer"]', 'browser-reviewer');
+  await fill('textarea[name="reason"]', 'Check the supplier invoice');
+  await clickText('Assign review');
+  await waitText('Review assignment saved.');
   await clickText('Sales');
   await clickText('Submitted for review');
   await fill('input[name="jalali_from"]', '1406/01/01');
@@ -588,6 +596,33 @@ try {
   await waitText('browser-reviewer');
   await clickText('Sign out');
   await login('browser-reviewer');
+  await clickText('Assigned purchase reviews');
+  await waitText(purchaseNumber);
+  assert.equal(await evaluate('Boolean(document.querySelector(\'nav a[href="/purchases"]\'))'), false);
+  await clickText('Open document');
+  await waitText('Check the supplier invoice');
+  await waitText('Browser seed');
+  assert.equal(await evaluate('Boolean(document.querySelector(\'input[name="reviewer"], input[type="file"]\'))'), false);
+  await clickText('دری');
+  await waitText('خریدهای واگذارشده برای بررسی');
+  await call('Emulation.setDeviceMetricsOverride', { width: 360, height: 800, deviceScaleFactor: 1, mobile: false });
+  await until(() => evaluate('document.documentElement.scrollWidth <= innerWidth'), 'assigned purchase fits narrow Dari screens');
+  await evaluate('document.querySelector(".review-assignment").scrollIntoView({block:"center"})');
+  await screenshot('purchase-assigned-review-mobile-dari');
+  const purchaseReviewDownloads = join(profile, 'purchase-reviewer-downloads');
+  await mkdir(purchaseReviewDownloads);
+  await call('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: purchaseReviewDownloads });
+  for (const [category, filename, content] of [
+    ['invoices', supplierInvoiceName, supplierInvoiceBytes],
+    ['receipts', warehouseReceiptName, warehouseReceiptBytes],
+  ]) {
+    await evaluate(`document.querySelector('.sale-evidence a[href*="/reviews/"][href*="/${category}/"]').click()`);
+    const file = await until(() => readFile(join(purchaseReviewDownloads, filename)), 'assigned purchase ' + category);
+    assert.deepEqual(file, content);
+  }
+  console.log('REAL PURCHASE ASSIGNMENT PASS: GM MFA, independent readonly reviewer and exact evidence downloads in mobile Dari.');
+  await call('Emulation.clearDeviceMetricsOverride');
+  await clickText('English');
   await clickText('Assigned sale reviews');
   await waitText(submittedNumber);
   assert.equal(await evaluate('Boolean(document.querySelector(\'nav a[href="/sales"]\'))'), false);

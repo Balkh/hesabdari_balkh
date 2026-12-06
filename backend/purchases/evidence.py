@@ -9,7 +9,7 @@ from security.models import AuditAction
 from security.services import record_audit_event
 
 from .models import Purchase, PurchaseEvidence, PurchaseEvidenceKind, PurchaseStatus
-from .review import PurchaseReviewConflict, PurchaseReviewForbidden, can_submit_purchase
+from .review import PurchaseReviewConflict, PurchaseReviewForbidden, can_submit_purchase, require_purchase_assignment
 
 
 PENDING_EVIDENCE = "PENDING_EVIDENCE"
@@ -82,12 +82,14 @@ def attach_purchase_evidence(purchase_id, *, version, kind, upload, actor):
 
 
 @transaction.atomic
-def read_purchase_evidence(purchase_id, evidence_id, *, kind, actor, download):
-    if not can_submit_purchase(actor):
+def read_purchase_evidence(purchase_id, evidence_id, *, kind, actor, download, assigned_only=False):
+    if not assigned_only and not can_submit_purchase(actor):
         raise PurchaseReviewForbidden()
     purchase = Purchase.objects.select_for_update().filter(pk=purchase_id, status=PurchaseStatus.SUBMITTED).first()
     if purchase is None:
         raise PurchaseReviewForbidden()
+    if assigned_only:
+        require_purchase_assignment(purchase, actor)
     fields = ["id", "version", "filename", "size_bytes", "sha256"]
     if download:
         fields.append("content")

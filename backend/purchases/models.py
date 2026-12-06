@@ -128,18 +128,46 @@ class PurchaseEvidenceKind(models.TextChoices):
     WAREHOUSE_RECEIPT = "WAREHOUSE_RECEIPT", "Warehouse receipt"
 
 
-class PurchaseEvidenceQuerySet(models.QuerySet):
+class PurchaseWorkflowHistoryQuerySet(models.QuerySet):
     def bulk_create(self, objs, *args, **kwargs):
-        raise PostedImmutabilityError("Attach purchase evidence through the domain service")
+        raise PostedImmutabilityError("Create purchase workflow records through the domain service")
 
     def update(self, **kwargs):
-        raise PostedImmutabilityError("Attached purchase evidence is immutable")
+        raise PostedImmutabilityError("Purchase workflow history is immutable")
 
     def delete(self):
-        raise PostedImmutabilityError("Attached purchase evidence cannot be deleted")
+        raise PostedImmutabilityError("Purchase workflow history cannot be deleted")
 
 
-class PurchaseEvidence(models.Model):
+class PurchaseWorkflowHistory(models.Model):
+    objects = PurchaseWorkflowHistoryQuerySet.as_manager()
+
+    class Meta:
+        abstract = True
+
+    def save(self, *args, **kwargs):
+        if self.pk is not None:
+            raise PostedImmutabilityError("Purchase workflow history is immutable")
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise PostedImmutabilityError("Purchase workflow history cannot be deleted")
+
+
+class PurchaseReviewAssignment(PurchaseWorkflowHistory):
+    purchase = models.ForeignKey(Purchase, on_delete=models.PROTECT, related_name="review_assignments")
+    version = models.CharField(max_length=64)
+    reviewer = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    assigned_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    assigned_at = models.DateTimeField(auto_now_add=True)
+    reason = models.CharField(max_length=500)
+
+    class Meta:
+        ordering = ["-id"]
+        indexes = [models.Index(fields=["purchase", "version", "-id"], name="purchase_review_latest")]
+
+
+class PurchaseEvidence(PurchaseWorkflowHistory):
     purchase = models.ForeignKey(Purchase, on_delete=models.PROTECT, related_name="evidence_files")
     version = models.CharField(max_length=64)
     kind = models.CharField(max_length=17, choices=PurchaseEvidenceKind.choices)
@@ -150,8 +178,6 @@ class PurchaseEvidence(models.Model):
     uploaded_at = models.DateTimeField(auto_now_add=True)
     content = models.BinaryField(editable=False)
 
-    objects = PurchaseEvidenceQuerySet.as_manager()
-
     class Meta:
         constraints = [
             models.UniqueConstraint(fields=["purchase", "version", "kind", "sha256"], name="purchase_evidence_unique_file"),
@@ -160,15 +186,6 @@ class PurchaseEvidence(models.Model):
             models.CheckConstraint(condition=models.Q(size_bytes__range=(1, MAX_EVIDENCE_BYTES)),
                                    name="purchase_evidence_bounded_file"),
         ]
-
-    def save(self, *args, **kwargs):
-        if self.pk is not None:
-            raise PostedImmutabilityError("Attached purchase evidence is immutable")
-        return super().save(*args, **kwargs)
-
-    def delete(self, *args, **kwargs):
-        raise PostedImmutabilityError("Attached purchase evidence cannot be deleted")
-
 
 class PurchaseLine(models.Model):
     purchase = models.ForeignKey(Purchase, on_delete=models.CASCADE, related_name="lines")

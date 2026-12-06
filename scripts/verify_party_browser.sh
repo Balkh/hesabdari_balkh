@@ -94,7 +94,7 @@ secret_file = Path(os.environ["ERP_BROWSER_GM_TOTP_FILE"])
 secret_file.touch(mode=0o600, exist_ok=False)
 secret_file.write_text(secret)
 reviewer = get_user_model().objects.create_user(username="browser-reviewer", password="Browser-fixture-only-2026!")
-for key in ("security.account.view_own", "sales.document.review"):
+for key in ("security.account.view_own", "sales.document.review", "purchases.document.review"):
     UserPermissionOverride.objects.create(user=reviewer, permission=Permission.objects.get(key=key), effect="ALLOW")
 # Explicit test-only grants allow the accountant fixture to exercise warehouse
 # mutation without bypassing the real permission resolver or GM MFA.
@@ -188,7 +188,7 @@ from inventory.models import StockMovement
 from inventory.stock import stock_for
 from party_ledger.models import PartyLedgerAttribution
 from documents.models import DraftForm
-from purchases.models import Purchase, PurchaseEvidence, PurchaseEvidenceKind, PurchaseStatus
+from purchases.models import Purchase, PurchaseEvidence, PurchaseEvidenceKind, PurchaseReviewAssignment, PurchaseStatus
 from sales.models import CheckStatus, Sale, SaleApprovalRevocation, SaleCommercialApproval, SaleEvidence, SaleLineWarehouseAllocation, SaleReviewAssignment, SaleReviewReturn, SaleStatus, WarehouseCheck, WarehouseCheckHandover
 from security.audit_chain import verify_audit_chain
 from security.models import AuditEvent
@@ -213,12 +213,19 @@ invoice = PurchaseEvidence.objects.get(purchase=purchase, kind=PurchaseEvidenceK
 assert invoice.version == purchase.submitted_version and invoice.filename == "فاکتور خرید نمونه.pdf"
 assert invoice.uploaded_by == purchase.submitted_by and len(invoice.content) == invoice.size_bytes
 assert AuditEvent.objects.filter(entity="PurchaseInvoice", entity_id=str(invoice.pk), action="CREATE").count() == 1
-assert AuditEvent.objects.filter(entity="PurchaseInvoice", entity_id=str(invoice.pk), action="ACCESS_GRANTED").count() == 1
+assert AuditEvent.objects.filter(entity="PurchaseInvoice", entity_id=str(invoice.pk), action="ACCESS_GRANTED").count() == 2
 receipt = PurchaseEvidence.objects.get(purchase=purchase, kind=PurchaseEvidenceKind.WAREHOUSE_RECEIPT)
 assert receipt.version == purchase.submitted_version and receipt.filename == "رسید گدام نمونه.pdf"
 assert receipt.uploaded_by == purchase.submitted_by and len(receipt.content) == receipt.size_bytes
 assert AuditEvent.objects.filter(entity="PurchaseWarehouseReceipt", entity_id=str(receipt.pk), action="CREATE").count() == 1
-assert AuditEvent.objects.filter(entity="PurchaseWarehouseReceipt", entity_id=str(receipt.pk), action="ACCESS_GRANTED").count() == 1
+assert AuditEvent.objects.filter(entity="PurchaseWarehouseReceipt", entity_id=str(receipt.pk), action="ACCESS_GRANTED").count() == 2
+for entity, item in (("PurchaseInvoice", invoice), ("PurchaseWarehouseReceipt", receipt)):
+    assert AuditEvent.objects.filter(entity=entity, entity_id=str(item.pk), action="ACCESS_GRANTED",
+                                     user__username="browser-reviewer").count() == 1
+purchase_review = PurchaseReviewAssignment.objects.get(purchase=purchase)
+assert purchase_review.version == purchase.submitted_version and purchase_review.assigned_by.username == "browser-gm"
+assert purchase_review.reviewer.username == "browser-reviewer" and purchase_review.reason == "Check the supplier invoice"
+assert AuditEvent.objects.filter(entity="PurchaseReviewAssignment", entity_id=str(purchase_review.pk), action="CREATE").count() == 1
 sale = Sale.objects.get()
 assert sale.status == SaleStatus.FINALIZED and sale.customer == party
 assert sale.submitted_by.username == "browser-gm" and sale.submitted_at and len(sale.submitted_version) == 64

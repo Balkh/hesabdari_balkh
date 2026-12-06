@@ -27,7 +27,10 @@ from inventory.stock import stock_for
 from parties.services import create_party
 from party_ledger.models import PartyLedgerAttribution
 from products.services import create_product
-from purchases.models import Purchase, PurchaseDeliveryMode, PurchaseEvidence, PurchaseEvidenceKind, PurchaseLine, PurchaseStatus
+from purchases.models import (
+    Purchase, PurchaseDeliveryMode, PurchaseEvidence, PurchaseEvidenceKind, PurchaseLine, PurchaseReviewAssignment,
+    PurchaseStatus,
+)
 from purchases.services import PurchaseValidationError, create_purchase, post_purchase
 from sales.models import (
     PaymentMode, Sale, SaleApprovalRevocation, SaleCommercialApproval, SaleEvidence, SaleLine,
@@ -107,13 +110,13 @@ class DraftDocumentApiTests(TestCase):
         client.force_login(user)
         return client, user, register_login_session(user, client.session.session_key)
 
-    def reviewer_session(self, username):
+    def reviewer_session(self, username, key="sales.document.review"):
         user = get_user_model().objects.create_user(username=username)
         client = APIClient()
         client.force_login(user)
         register_login_session(user, client.session.session_key)
         grant = UserPermissionOverride.objects.create(
-            user=user, permission=Permission.objects.get(key="sales.document.review"), effect="ALLOW",
+            user=user, permission=Permission.objects.get(key=key), effect="ALLOW",
         )
         return client, user, grant
 
@@ -383,6 +386,107 @@ class DraftDocumentApiTests(TestCase):
         self.purchase.refresh_from_db()
         self.assertEqual((self.purchase.status, self.purchase.submitted_version), (PurchaseStatus.SUBMITTED, version))
         self.assertEqual(tuple(model.objects.count() for model in finance), before)
+        self.assertTrue(verify_audit_chain()["valid"])
+
+    def test_purchase_review_assignment_requires_gm_mfa_and_restricts_versions_and_evidence(self):
+        writer, writer_user = self.session("purchase-assign-writer", "ACCOUNTANT")
+        gm, manager, gm_session = self.gm_session("purchase-assign-gm")
+        key = "purchases.document.review"
+        reviewer, reviewer_user, _ = self.reviewer_session("purchase-reviewer", key)
+        alternate, alternate_user, alternate_grant = self.reviewer_session("purchase-reviewer-alternate", key)
+        keeper, keeper_user = self.session("purchase-assign-keeper", "WAREHOUSE_KEEPER")
+        UserPermissionOverride.objects.create(
+            user=keeper_user, permission=Permission.objects.get(key=key), effect="ALLOW",
+        )
+        draft = f"/api/v1/purchases/drafts/{self.purchase.pk}/"
+        submitted = f"/api/v1/purchases/submitted/{self.purchase.pk}/"
+        queue = "/api/v1/purchases/reviews/"
+        assigned = f"{queue}{self.purchase.pk}/"
+        version = writer.get(draft).data["review_version"]
+        options = {"format": "json", "HTTP_IDEMPOTENCY_KEY": "purchase-review-submit"}
+        self.assertEqual(writer.post(draft + "submit/", {"version": version}, **options).status_code, 200)
+        ledger_models = (JournalEntry, StockMovement, PartyLedgerAttribution)
+        before = tuple(model.objects.count() for model in ledger_models)
+        invoice_content = b"%PDF-1.4\n1 0 obj\n(Invoice fixture)\nendobj\n%%EOF\n"
+        receipt_content = b"%PDF-1.4\n1 0 obj\n(Receipt fixture)\nendobj\n%%EOF\n"
+        for path, filename, content in (("invoices/", "invoice.pdf", invoice_content),
+                                        ("receipts/", "receipt.pdf", receipt_content)):
+            upload = writer.post(submitted + path, {
+                "version": version, "file": SimpleUploadedFile(filename, content),
+            }, format="multipart")
+            self.assertEqual(upload.status_code, 200, upload.data)
+        evidence = {item.kind: item.pk for item in PurchaseEvidence.objects.filter(purchase=self.purchase)}
+        invoice = f"invoices/{evidence[PurchaseEvidenceKind.INVOICE]}/"
+        receipt = f"receipts/{evidence[PurchaseEvidenceKind.WAREHOUSE_RECEIPT]}/"
+
+        payload = {"version": version, "reviewer_username": reviewer_user.username,
+                   "previous_assignment_id": None, "reason": "Verify supplier terms"}
+
+        def assign(client, request_key, **changes):
+            return client.post(submitted + "assign-review/", {**payload, **changes},
+                               format="json", HTTP_IDEMPOTENCY_KEY=request_key)
+
+        self.assertEqual(assign(writer, "deny-writer").status_code, 403)
+        self.assertEqual(assign(gm, "deny-mfa").status_code, 403)
+        self.assertEqual(keeper.get(queue).status_code, 403)
+        self.assertEqual(reviewer.get(queue).data["count"], 0)
+        self.assertEqual(reviewer.get(assigned).status_code, 403)
+        gm_session.mfa_verified_at = timezone.now()
+        gm_session.save(update_fields=["mfa_verified_at"])
+        self.assertEqual(gm.get(draft).data["submission"]["assign_review"], {"current": None})
+        self.assertNotIn("assign_review", writer.get(draft).data["submission"])
+        for candidate in (writer_user, keeper_user):
+            self.assertEqual(assign(gm, "deny-" + candidate.username, reviewer_username=candidate.username).status_code, 400)
+        self.assertEqual(assign(gm, "stale-version", version="0" * 64).status_code, 409)
+        with patch("purchases.review.record_audit_event", side_effect=RuntimeError("fixture assignment audit rollback")):
+            self.assertEqual(assign(gm, "assign-first").status_code, 500)
+        self.assertFalse(PurchaseReviewAssignment.objects.exists())
+        response = assign(gm, "assign-first")
+        self.assertEqual(response.status_code, 200, response.data)
+        first = PurchaseReviewAssignment.objects.get(pk=response.data["id"])
+        self.assertEqual((first.version, first.assigned_by, first.reviewer, first.reason),
+                         (version, manager, reviewer_user, payload["reason"]))
+        self.assertEqual(assign(gm, "assign-first").data, response.data)
+        self.assertEqual(assign(gm, "wrong-precondition", reviewer_username=alternate_user.username).status_code, 409)
+        self.assertEqual(gm.get(draft).data["submission"]["assign_review"]["current"]["id"], first.pk)
+        with self.assertRaises(PostedImmutabilityError):
+            first.delete()
+        self.assertEqual(reviewer.get(queue).data["count"], 1)
+        detail = reviewer.get(assigned)
+        self.assertEqual(detail.status_code, 200, detail.data)
+        self.assertEqual(detail.data["submission"]["assignment"]["id"], first.pk)
+        self.assertEqual(detail.data["review_fields"]["supplier"], self.supplier.pk)
+        self.assertEqual(detail.data["reference_labels"][f"supplier:{self.supplier.pk}"]["name"], self.supplier.name)
+        self.assertFalse(detail.data["submission"]["can_attach_evidence"])
+        self.assertNotIn("assign_review", detail.data["submission"])
+        self.assertNotIn("edit_fields", detail.data)
+        self.assertEqual(reviewer.get(draft).status_code, 403)
+        self.assertEqual(reviewer.get(submitted + invoice).status_code, 403)
+        self.assertEqual(alternate.get(assigned + invoice).status_code, 403)
+        self.assertEqual(reviewer.get(f"{queue}{self.next_purchase.pk}/" + invoice).status_code, 403)
+        self.assertEqual(reviewer.get(assigned + invoice).content, invoice_content)
+        self.assertEqual(reviewer.get(assigned + receipt).content, receipt_content)
+        self.assertEqual(AuditEvent.objects.filter(user=reviewer_user, action="ACCESS_GRANTED",
+                                                   entity__in=("PurchaseInvoice", "PurchaseWarehouseReceipt")).count(), 2)
+
+        changed = assign(gm, "replace", reviewer_username=alternate_user.username, previous_assignment_id=first.pk)
+        self.assertEqual(changed.status_code, 200, changed.data)
+        self.assertEqual(PurchaseReviewAssignment.objects.filter(purchase=self.purchase).count(), 2)
+        change_audit = AuditEvent.objects.get(entity="PurchaseReviewAssignment", entity_id=str(changed.data["id"]))
+        self.assertEqual(change_audit.previous_state, {"assignment_id": first.pk, "reviewer_id": reviewer_user.pk})
+        self.assertEqual(reviewer.get(queue).data["count"], 0)
+        for path in (assigned, assigned + invoice, assigned + receipt):
+            self.assertEqual(reviewer.get(path).status_code, 403)
+        self.assertTrue(AuditEvent.objects.filter(
+            user=reviewer_user, action="PERMISSION_DENIED", entity_id="purchases.document.review.assigned_detail",
+            reason="PURCHASE_REVIEW_ASSIGNMENT_REQUIRED",
+        ).exists())
+        self.assertEqual(alternate.get(assigned).status_code, 200)
+        alternate_grant.delete()
+        self.assertEqual(alternate.get(assigned).status_code, 403)
+        self.purchase.refresh_from_db()
+        self.assertEqual((self.purchase.status, self.purchase.submitted_version), (PurchaseStatus.SUBMITTED, version))
+        self.assertEqual(tuple(model.objects.count() for model in ledger_models), before)
         self.assertTrue(verify_audit_chain()["valid"])
 
     def test_sale_submission_freezes_the_audited_version_and_lists_it_for_review(self):

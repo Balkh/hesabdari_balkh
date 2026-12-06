@@ -1,4 +1,5 @@
-from django.db.models import Case, Exists, OuterRef, Value, When
+from django.db import transaction
+from django.db.models import Case, Exists, OuterRef, Subquery, Value, When
 from rest_framework import status
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import api_view, authentication_classes, parser_classes, permission_classes
@@ -7,23 +8,36 @@ from rest_framework.response import Response
 
 from core.document_register import document_register_page
 from core.draft_documents_api import save_draft_once
-from core.draft_inputs import SubmissionInput
+from core.draft_inputs import ReviewAssignmentInput, SubmissionInput
 from security.master_visibility import deny_scope, keeper_limited
 from security.operation_registry import BINDING_TARGET_PURCHASE, COLLECTION, OBJECT, OperationSpec, TARGET_URL_KWARG, erp_operations
-from security.permissions import HasErpOperation, IsAuthenticatedForERP, RequireStrictRBAC
+from security.permissions import HasErpOperation, IsAuthenticatedForERP, IsGMWithVerifiedMFA, RequireStrictRBAC
 
+from .draft_inputs import purchase_draft_edit_fields
 from .evidence import INVOICE_ATTACHED, PENDING_EVIDENCE, REQUIRED_PURCHASE_EVIDENCE, purchase_evidence
-from .models import Purchase, PurchaseEvidence, PurchaseStatus
+from .models import Purchase, PurchaseEvidence, PurchaseReviewAssignment, PurchaseStatus
 from .review import (
+    ASSIGN_REVIEW_OPERATION, ASSIGN_REVIEW_PERMISSION, REVIEW_PERMISSION, assign_purchase_reviewer, can_review_purchase,
     PurchaseReviewConflict, PurchaseReviewForbidden, SUBMIT_OPERATION, SUBMIT_PERMISSION,
-    can_submit_purchase, submit_purchase_for_review,
+    can_submit_purchase, current_purchase_review_assignment, require_purchase_assignment, submit_purchase_for_review,
 )
 
 
-def purchase_submission_details(request, purchase):
-    can_attach = can_submit_purchase(request.user)
-    evidence = purchase_evidence(purchase, can_access_files=can_attach)
-    return {
+PURCHASE_TARGET = {"binding_kind": OBJECT, "target_kind": BINDING_TARGET_PURCHASE,
+                   "target_source": TARGET_URL_KWARG, "target_kwarg": "pk"}
+
+
+def _assignment_details(assignment):
+    if assignment is None:
+        return None
+    return {"id": assignment.pk, "reviewer": assignment.reviewer.get_username(),
+            "assigned_at": assignment.assigned_at, "reason": assignment.reason}
+
+
+def purchase_submission_details(request, purchase, *, assignment=None):
+    can_attach = assignment is None and can_submit_purchase(request.user)
+    evidence = purchase_evidence(purchase, can_access_files=can_attach or assignment is not None)
+    details = {
         "version": purchase.submitted_version,
         "submitted_at": purchase.submitted_at,
         "submitted_by": purchase.submitted_by.get_username(),
@@ -33,11 +47,42 @@ def purchase_submission_details(request, purchase):
         "evidence": evidence,
         "can_attach_evidence": can_attach,
     }
+    if assignment is not None:
+        details["assignment"] = _assignment_details(assignment)
+    elif (IsGMWithVerifiedMFA().has_permission(request, None)
+          and HasErpOperation.allows_projection_for_operation(request, ASSIGN_REVIEW_OPERATION)):
+        details["assign_review"] = {"current": _assignment_details(current_purchase_review_assignment(purchase))}
+    return details
+
+
+def _review_queue(request, rows):
+    invoices = PurchaseEvidence.objects.filter(
+        purchase_id=OuterRef("pk"), version=OuterRef("submitted_version"), kind=REQUIRED_PURCHASE_EVIDENCE,
+    )
+    rows = rows.annotate(evidence_state=Case(
+        When(Exists(invoices), then=Value(INVOICE_ATTACHED)), default=Value(PENDING_EVIDENCE),
+    ))
+    return document_register_page(request, rows, date_field="purchase_date", party_field="supplier",
+                                  order=("-submitted_at", "-pk"), extra_fields=("submitted_at", "evidence_state"))
+
+
+def _assigned_reference_labels(purchase):
+    # The reviewer only receives identities referenced by the assigned document.
+    labels = {
+        f"supplier:{purchase.supplier_id}": {"value": str(purchase.supplier_id), "name": purchase.supplier.name,
+                                              "name_fa": purchase.supplier.name_fa},
+        f"warehouse:{purchase.warehouse_id}": {"value": str(purchase.warehouse_id), "name": purchase.warehouse.name,
+                                                "name_fa": purchase.warehouse.name_fa},
+    }
+    for line in purchase.lines.select_related("product"):
+        product = line.product
+        labels[f"product:{product.pk}"] = {"value": str(product.pk), "name": product.name,
+                                           "name_fa": product.name_fa, "code": product.code}
+    return labels
 
 
 @erp_operations(POST=OperationSpec(
-    operation_id=SUBMIT_OPERATION, permission_key=SUBMIT_PERMISSION, binding_kind=OBJECT,
-    target_kind=BINDING_TARGET_PURCHASE, target_source=TARGET_URL_KWARG, target_kwarg="pk",
+    operation_id=SUBMIT_OPERATION, permission_key=SUBMIT_PERMISSION, **PURCHASE_TARGET,
 ))
 @api_view(["POST"])
 @authentication_classes([SessionAuthentication])
@@ -67,11 +112,68 @@ def submit(request, pk):
 def submitted_purchases(request):
     if keeper_limited(request.user):
         deny_scope(request, "KEEPER_PURCHASE_REVIEW_RESTRICTED")
-    invoices = PurchaseEvidence.objects.filter(
-        purchase_id=OuterRef("pk"), version=OuterRef("submitted_version"), kind=REQUIRED_PURCHASE_EVIDENCE,
-    )
-    rows = Purchase.objects.filter(status=PurchaseStatus.SUBMITTED).annotate(evidence_state=Case(
-        When(Exists(invoices), then=Value(INVOICE_ATTACHED)), default=Value(PENDING_EVIDENCE),
-    ))
-    return document_register_page(request, rows, date_field="purchase_date", party_field="supplier",
-                                  order=("-submitted_at", "-pk"), extra_fields=("submitted_at", "evidence_state"))
+    return _review_queue(request, Purchase.objects.filter(status=PurchaseStatus.SUBMITTED))
+
+
+@erp_operations(POST=OperationSpec(
+    operation_id=ASSIGN_REVIEW_OPERATION, permission_key=ASSIGN_REVIEW_PERMISSION, **PURCHASE_TARGET,
+))
+@api_view(["POST"])
+@authentication_classes([SessionAuthentication])
+@parser_classes([JSONParser])
+@permission_classes([IsAuthenticatedForERP, RequireStrictRBAC, IsGMWithVerifiedMFA, HasErpOperation])
+def assign_review(request, pk):
+    try:
+        return save_draft_once(
+            request, ReviewAssignmentInput, lambda values: assign_purchase_reviewer(pk, actor=request.user, **values),
+            pk=pk, operation=ASSIGN_REVIEW_OPERATION, success_status=status.HTTP_200_OK,
+        )
+    except PurchaseReviewForbidden:
+        deny_scope(request, "PURCHASE_REVIEW_ASSIGNMENT_DENIED")
+    except PurchaseReviewConflict as exc:
+        return Response({"error": {"code": "purchase_review_conflict", "message": str(exc)}},
+                        status=status.HTTP_409_CONFLICT)
+
+
+@erp_operations(GET=OperationSpec(
+    operation_id="purchases.document.review.assigned_list", permission_key=REVIEW_PERMISSION, binding_kind=COLLECTION,
+))
+@api_view(["GET", "HEAD"])
+@authentication_classes([SessionAuthentication])
+@permission_classes([IsAuthenticatedForERP, RequireStrictRBAC, HasErpOperation])
+def assigned_purchases(request):
+    if not can_review_purchase(request.user):
+        deny_scope(request, "PURCHASE_REVIEW_ASSIGNMENT_REQUIRED")
+    latest = PurchaseReviewAssignment.objects.filter(purchase_id=OuterRef("pk"), version=OuterRef("submitted_version"))
+    rows = Purchase.objects.filter(status=PurchaseStatus.SUBMITTED).alias(
+        active_reviewer_id=Subquery(latest.values("reviewer_id")[:1]),
+    ).filter(active_reviewer_id=request.user.pk)
+    return _review_queue(request, rows)
+
+
+@erp_operations(GET=OperationSpec(
+    operation_id="purchases.document.review.assigned_detail", permission_key=REVIEW_PERMISSION, **PURCHASE_TARGET,
+))
+@api_view(["GET", "HEAD"])
+@authentication_classes([SessionAuthentication])
+@permission_classes([IsAuthenticatedForERP, RequireStrictRBAC, HasErpOperation])
+def assigned_purchase_detail(request, pk):
+    try:
+        with transaction.atomic():
+            purchase = Purchase.objects.select_for_update(of=("self",)).select_related(
+                "currency", "supplier", "warehouse", "submitted_by",
+            ).filter(pk=pk, status=PurchaseStatus.SUBMITTED).first()
+            if purchase is None:
+                raise PurchaseReviewForbidden()
+            assignment = require_purchase_assignment(purchase, request.user)
+            fields = purchase_draft_edit_fields(purchase)
+            if fields is None:
+                raise PurchaseReviewForbidden()
+            return Response({
+                "id": purchase.pk, "document_number": purchase.document_number, "document_date": purchase.purchase_date,
+                "currency_code": purchase.currency.code, "status": purchase.status, "submitted_at": purchase.submitted_at,
+                "review_fields": fields, "reference_labels": _assigned_reference_labels(purchase),
+                "submission": purchase_submission_details(request, purchase, assignment=assignment),
+            })
+    except PurchaseReviewForbidden:
+        deny_scope(request, "PURCHASE_REVIEW_ASSIGNMENT_REQUIRED")

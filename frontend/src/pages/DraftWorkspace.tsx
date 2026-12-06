@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { ApiRequestError, invalidResponse } from "../services/api";
 import {
-  approveCommercialSale, assignSaleReview, attachPurchaseEvidence, attachSaleEvidence, completeDraftForm, editDraftDocument, getApprovedSales,
-  getAssignedSale, getAssignedSales,
+  approveCommercialSale, assignDocumentReview, attachPurchaseEvidence, attachSaleEvidence, completeDraftForm, editDraftDocument, getApprovedSales,
+  getAssignedDocument, getAssignedDocuments,
   getDraftDocument, getDraftDocuments, getDraftForm, getDraftForms, getPostedSales, getSubmittedDocuments, postApprovedSale,
   returnSaleReview, revokeCommercialSaleApproval, documentEvidenceLimits, purchaseEvidenceDownloadUrl, saleEvidenceDownloadUrl,
   saveDraftForm, submitDraftForReview,
@@ -17,6 +17,7 @@ import type { Access } from "./CatalogPage";
 import { DraftEditor } from "./DraftEditor";
 import { SaleReviewDetails } from "./SaleReviewDetails";
 import { EvidenceStatus, DocumentEvidencePanel } from "./DocumentEvidencePanel";
+import { ReviewAssignmentPanel } from "./ReviewAssignmentPanel";
 import { displayDraftDate, draftChanges, draftIsComplete, draftPayload, readDraftValues } from "./draftForm";
 import type { DraftValues } from "./draftForm";
 
@@ -56,7 +57,7 @@ export function DraftRoute({ domain, language, access, assignedOnly = false }: {
 }) {
   const t = translations[language], d = draftLabels[language];
   if (access.state === "allowed") return <DraftWorkspace domain={domain} language={language} onDenied={access.block} assignedOnly={assignedOnly} />;
-  return <Card><h2>{assignedOnly ? d.mySalesReviews : d[domain]}</h2>
+  return <Card><h2>{assignedOnly ? domain === "sales" ? d.mySalesReviews : d.myPurchaseReviews : d[domain]}</h2>
     <p role={access.state === "checking" ? "status" : "alert"}>{
       access.state === "checking" ? t.loading : access.state === "denied" ? t.denied : t.unavailable
     }</p>
@@ -93,7 +94,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
     } else {
       const filters = { page, page_size: size, ...query };
       const requests = {
-        submitted: assignedOnly ? getAssignedSales : () => getSubmittedDocuments(domain, filters, signal),
+        submitted: () => assignedOnly ? getAssignedDocuments(domain, filters, signal) : getSubmittedDocuments(domain, filters, signal),
         approved: getApprovedSales,
         posted: getPostedSales,
         documents: () => getDraftDocuments(domain, filters, signal),
@@ -166,7 +167,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
           next = formPanel(result, originOf);
         } else next = result.draft_id
           ? documentPanel(await getDraftDocument(domain, result.draft_id, controller.signal)) : formPanel(result);
-      } else next = documentPanel(await (assignedOnly ? getAssignedSale(id, controller.signal)
+      } else next = documentPanel(await (assignedOnly ? getAssignedDocument(domain, id, controller.signal)
         : getDraftDocument(domain, id, controller.signal)));
       if (!controller.signal.aborted) setEditor(next);
     } catch (error) {
@@ -293,13 +294,14 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
 
   function assignReviewer(reviewer: string, reason: string) {
     if (panel?.kind !== "document" || assignedOnly) return;
-    const { id, submission } = panel.document;
+    const { id, submission: sale, purchase_submission: purchase } = panel.document;
+    const submission = domain === "sales" ? sale : purchase;
     if (!submission?.assign_review) return;
     const payload = { reviewer_username: reviewer, reason, version: submission.version,
       previous_assignment_id: submission.assign_review.current?.id ?? null };
-    void mutate(JSON.stringify(["assign-review", id, payload]), async (key, signal) => {
-      await assignSaleReview(id, payload, key, signal);
-      const latest = await getDraftDocument("sales", id, signal);
+    void mutate(JSON.stringify([domain, "assign-review", id, payload]), async (key, signal) => {
+      await assignDocumentReview(domain, id, payload, key, signal);
+      const latest = await getDraftDocument(domain, id, signal);
       if (signal.aborted) return;
       setEditor(documentPanel(latest));
       setNotice("assignmentSaved");
@@ -407,7 +409,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
 
   return <div style={stackStyle}>
     <section className="workspace-banner draft-banner architectural-surface">
-      <div className="draft-heading"><h2>{assignedOnly ? d.mySalesReviews : d[domain]}</h2>
+      <div className="draft-heading"><h2>{assignedOnly ? domain === "sales" ? d.mySalesReviews : d.myPurchaseReviews : d[domain]}</h2>
         {list && list !== "error" && list.kind === "forms" && list.value.can_create &&
           <Button className="banner-action" disabled={busy} onClick={() => {
             closeEditor(); setNotice(null); setEditor({ kind: "form", values: { header: {}, lines: [] }, baseline: null });
@@ -532,11 +534,13 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
           <div><dt>{d.total}</dt><dd><bdi>{purchaseSubmission.total} {document?.currency_code}</bdi></dd></div>
         </dl>
         <details><summary>{d.showVersion}</summary><code dir="ltr">{purchaseSubmission.version}</code></details>
+        <ReviewAssignmentPanel assignment={purchaseSubmission.assign_review?.current ?? purchaseSubmission.assignment}
+          onAssign={purchaseSubmission.assign_review ? assignReviewer : undefined} busy={busy} language={language} />
       </section>}
       {document && purchaseSubmission && <DocumentEvidencePanel purchase
         key={purchaseSubmission.evidence.files[0]?.id ?? purchaseSubmission.version}
         evidence={purchaseSubmission.evidence} language={language} busy={busy}
-        downloadUrl={file => purchaseEvidenceDownloadUrl(document.id, file)}
+        downloadUrl={file => purchaseEvidenceDownloadUrl(document.id, file, assignedOnly)}
         onAttach={purchaseSubmission.can_attach_evidence ? attachEvidence : undefined} />}
       {panel.values && (document && submission ?
         <SaleReviewDetails key={submission.version} document={document} submission={submission} values={panel.values} language={language}

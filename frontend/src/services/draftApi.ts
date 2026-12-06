@@ -59,6 +59,8 @@ export type PurchaseSubmission = {
   submitted_at: string; submitted_by: string; version: string;
   subtotal: string; discount: string; freight: string; total: string;
   evidence: DocumentEvidence; can_attach_evidence: boolean;
+  assignment?: ReviewAssignment;
+  assign_review?: { current: ReviewAssignment | null };
 };
 export type DraftDocument = DocumentSummary & {
   edit_fields?: Record<string, unknown>; review_fields?: Record<string, unknown>; review_version?: string;
@@ -158,7 +160,7 @@ function money(value: unknown): value is string {
   return typeof value === "string" && /^-?[0-9]{1,18}\.[0-9]{2}$/.test(value);
 }
 
-function checkedPurchaseSubmission(data: unknown): PurchaseSubmission {
+function checkedPurchaseSubmission(data: unknown, assignedOnly: boolean): PurchaseSubmission {
   const row = responseRecord(data);
   if (typeof row.submitted_at !== "string" || !Number.isFinite(Date.parse(row.submitted_at)) ||
       typeof row.submitted_by !== "string" || !row.submitted_by || row.submitted_by.length > 150 ||
@@ -166,12 +168,16 @@ function checkedPurchaseSubmission(data: unknown): PurchaseSubmission {
       !money(row.subtotal) || !money(row.discount) || !money(row.freight) || !money(row.total) ||
       typeof row.can_attach_evidence !== "boolean") invalidResponse();
   const evidence = checkedEvidence(row.evidence, row.version, "purchases");
-  if ((!row.can_attach_evidence && evidence.files.length > 0) ||
-      (row.can_attach_evidence &&
+  const assignment = row.assignment === undefined ? undefined : checkedAssignment(row.assignment);
+  const manage = row.assign_review === undefined ? undefined : responseRecord(row.assign_review);
+  if (assignedOnly !== Boolean(assignment) || (assignedOnly && (row.can_attach_evidence || manage)) ||
+      (!row.can_attach_evidence && !assignedOnly && evidence.files.length > 0) ||
+      ((row.can_attach_evidence || assignedOnly) &&
         (evidence.state === "INVOICE_ATTACHED") !== evidence.files.some(file => file.kind === "INVOICE"))) invalidResponse();
   return { submitted_at: row.submitted_at, submitted_by: row.submitted_by, version: row.version,
     subtotal: row.subtotal, discount: row.discount, freight: row.freight, total: row.total,
-    evidence, can_attach_evidence: row.can_attach_evidence };
+    evidence, can_attach_evidence: row.can_attach_evidence, assignment,
+    assign_review: manage && { current: manage.current === null ? null : checkedAssignment(manage.current) } };
 }
 
 function checkedSubmission(data: unknown): SaleSubmission {
@@ -295,13 +301,13 @@ export async function getPostedSales(query: DocumentQuery, signal?: AbortSignal)
   return documentPage(row, query, ["FINALIZED"]);
 }
 
-export async function getAssignedSales(query: DocumentQuery, signal?: AbortSignal) {
-  const row = responseRecord(await request(paths.sales + "reviews/" + queryString(query), { signal }));
+export async function getAssignedDocuments(domain: DraftDomain, query: DocumentQuery, signal?: AbortSignal) {
+  const row = responseRecord(await request(paths[domain] + "reviews/" + queryString(query), { signal }));
   return documentPage(row, query, ["SUBMITTED"]);
 }
 
 function checkedDraftDetail(row: Record<string, unknown>, domain: DraftDomain, id: number,
-  expected?: readonly DocumentSummary["status"][]): DraftDocument {
+  expected?: readonly DocumentSummary["status"][], assignedOnly = false): DraftDocument {
   const summary = checkedDocument(row, expected);
   const version = row.review_version;
   const inWorkflow = summary.status === "SUBMITTED" || summary.status === "APPROVED" || summary.status === "FINALIZED";
@@ -313,7 +319,8 @@ function checkedDraftDetail(row: Record<string, unknown>, domain: DraftDomain, i
   if ((summary.status === "DRAFT" && returned) ||
       (summary.status === "RETURNED" && (row.edit_fields !== undefined || version) && !returned)) invalidResponse();
   const submission = domain === "sales" && row.submission !== undefined ? checkedSubmission(row.submission) : undefined;
-  const purchaseSubmission = domain === "purchases" && row.submission !== undefined ? checkedPurchaseSubmission(row.submission) : undefined;
+  const purchaseSubmission = domain === "purchases" && row.submission !== undefined
+    ? checkedPurchaseSubmission(row.submission, assignedOnly) : undefined;
   if (submission) {
     const afterApproval = summary.status === "APPROVED" || summary.status === "FINALIZED";
     if (afterApproval !== Boolean(submission.approval) ||
@@ -336,19 +343,21 @@ export async function getDraftDocument(domain: DraftDomain, id: number, signal?:
   return document;
 }
 
-export async function getAssignedSale(id: number, signal?: AbortSignal): Promise<DraftDocument> {
-  const row = responseRecord(await request(objectPath(paths.sales + "reviews/", id), { signal }));
-  const document = checkedDraftDetail(row, "sales", id, ["SUBMITTED"]);
-  if (!document.submission?.assignment || document.submission.assign_review || document.submission.source_form ||
-      document.submission.can_attach_evidence || document.submission.can_approve ||
-      document.returned_review) invalidResponse();
+export async function getAssignedDocument(domain: DraftDomain, id: number, signal?: AbortSignal): Promise<DraftDocument> {
+  const row = responseRecord(await request(objectPath(paths[domain] + "reviews/", id), { signal }));
+  const document = checkedDraftDetail(row, domain, id, ["SUBMITTED"], true);
+  if (document.returned_review) invalidResponse();
+  if (domain === "purchases") {
+    if (!document.purchase_submission) invalidResponse();
+  } else if (!document.submission?.assignment || document.submission.assign_review || document.submission.source_form ||
+      document.submission.can_attach_evidence || document.submission.can_approve) invalidResponse();
   return document;
 }
 
-export async function assignSaleReview(id: number, payload: {
+export async function assignDocumentReview(domain: DraftDomain, id: number, payload: {
   version: string; previous_assignment_id: number | null; reviewer_username: string; reason: string;
 }, key: string, signal: AbortSignal) {
-  const row = responseRecord(await post(objectPath(paths.sales + "submitted/", id) + "assign-review/",
+  const row = responseRecord(await post(objectPath(paths[domain] + "submitted/", id) + "assign-review/",
     payload, signal, "POST", key));
   if (!positiveId(row.id)) invalidResponse();
 }
@@ -440,9 +449,10 @@ export function saleEvidenceDownloadUrl(saleId: number, evidenceId: number, assi
   return "/api/v1" + objectPath(objectPath(paths.sales + register, saleId) + "evidence/", evidenceId);
 }
 
-function purchaseEvidencePath(purchaseId: number, kind: DocumentEvidenceKind) {
+function purchaseEvidencePath(purchaseId: number, kind: DocumentEvidenceKind, assignedOnly = false) {
   if (kind !== "INVOICE" && kind !== "WAREHOUSE_RECEIPT") invalidResponse();
-  return objectPath(paths.purchases + "submitted/", purchaseId) + (kind === "INVOICE" ? "invoices/" : "receipts/");
+  const register = assignedOnly ? "reviews/" : "submitted/";
+  return objectPath(paths.purchases + register, purchaseId) + (kind === "INVOICE" ? "invoices/" : "receipts/");
 }
 
 export async function attachPurchaseEvidence(purchaseId: number, version: string, kind: DocumentEvidenceKind, file: File,
@@ -454,8 +464,8 @@ export async function attachPurchaseEvidence(purchaseId: number, version: string
   if (!positiveId(row.id)) invalidResponse();
 }
 
-export function purchaseEvidenceDownloadUrl(purchaseId: number, file: DocumentEvidenceFile) {
-  return "/api/v1" + objectPath(purchaseEvidencePath(purchaseId, file.kind), file.id);
+export function purchaseEvidenceDownloadUrl(purchaseId: number, file: DocumentEvidenceFile, assignedOnly: boolean) {
+  return "/api/v1" + objectPath(purchaseEvidencePath(purchaseId, file.kind, assignedOnly), file.id);
 }
 
 export async function saveDraftForm(domain: DraftDomain, form: object, existing: { id: number; revision: number } | undefined,

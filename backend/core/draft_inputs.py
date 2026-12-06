@@ -46,6 +46,12 @@ class SubmissionInput(DraftInput):
     version = serializers.RegexField(regex=r"\A[0-9a-f]{64}\Z", trim_whitespace=False, max_length=64)
 
 
+class ReviewAssignmentInput(SubmissionInput):
+    reviewer_username = serializers.CharField(max_length=150)
+    previous_assignment_id = serializers.IntegerField(min_value=1, max_value=2**63 - 1, allow_null=True)
+    reason = serializers.CharField(max_length=500)
+
+
 class DraftDocumentInput(DraftInput):
     currency = serializers.CharField(min_length=3, max_length=3)
     rate = serializers.DecimalField(max_digits=20, decimal_places=4, required=False, allow_null=True)

@@ -12,7 +12,7 @@ from security.permissions import HasErpOperation, IsAuthenticatedForERP, Require
 
 from .evidence import PurchaseEvidenceUnavailable, attach_purchase_evidence, read_purchase_evidence
 from .models import PurchaseEvidenceKind
-from .review import PurchaseReviewConflict, PurchaseReviewForbidden, SUBMIT_PERMISSION, can_submit_purchase
+from .review import REVIEW_PERMISSION, SUBMIT_PERMISSION, PurchaseReviewConflict, PurchaseReviewForbidden, can_submit_purchase
 
 
 PURCHASE_TARGET = {"binding_kind": OBJECT, "target_kind": BINDING_TARGET_PURCHASE,
@@ -24,7 +24,7 @@ class EvidenceInput(serializers.Serializer):
     file = serializers.FileField(max_length=180)
 
 
-def _evidence_views(kind, reference):
+def _attach_view(kind, reference):
     denial = f"PURCHASE_{reference.upper()}_ACCESS_REQUIRED"
 
     @erp_operations(POST=OperationSpec(
@@ -56,9 +56,16 @@ def _evidence_views(kind, reference):
             raise ValidationError({"file": [str(exc)]}) from exc
         return Response({"id": evidence_id})
 
+    return attach
+
+
+def _download_view(kind, reference, *, assigned_only=False):
+    action = "assigned_download" if assigned_only else "download"
+    denial = "PURCHASE_REVIEW_ASSIGNMENT_REQUIRED" if assigned_only else f"PURCHASE_{reference.upper()}_ACCESS_REQUIRED"
+
     @erp_operations(GET=OperationSpec(
-        operation_id=f"purchases.document.{reference}.download",
-        permission_key="purchases.document.view", **PURCHASE_TARGET,
+        operation_id=f"purchases.document.{reference}.{action}",
+        permission_key=REVIEW_PERMISSION if assigned_only else "purchases.document.view", **PURCHASE_TARGET,
     ))
     @api_view(["GET", "HEAD"])
     @authentication_classes([SessionAuthentication])
@@ -66,7 +73,8 @@ def _evidence_views(kind, reference):
     def download(request, pk, evidence_id):
         download = request.method == "GET"
         try:
-            item, content = read_purchase_evidence(pk, evidence_id, kind=kind, actor=request.user, download=download)
+            item, content = read_purchase_evidence(pk, evidence_id, kind=kind, actor=request.user, download=download,
+                                                   assigned_only=assigned_only)
         except PurchaseReviewForbidden:
             deny_scope(request, denial)
         except PurchaseEvidenceUnavailable:
@@ -75,8 +83,12 @@ def _evidence_views(kind, reference):
                             status=status.HTTP_503_SERVICE_UNAVAILABLE)
         return evidence_download_response(item, content, download=download)
 
-    return attach, download
+    return download
 
 
-attach_invoice, download_invoice = _evidence_views(PurchaseEvidenceKind.INVOICE, "invoice")
-attach_receipt, download_receipt = _evidence_views(PurchaseEvidenceKind.WAREHOUSE_RECEIPT, "receipt")
+attach_invoice = _attach_view(PurchaseEvidenceKind.INVOICE, "invoice")
+attach_receipt = _attach_view(PurchaseEvidenceKind.WAREHOUSE_RECEIPT, "receipt")
+download_invoice = _download_view(PurchaseEvidenceKind.INVOICE, "invoice")
+download_receipt = _download_view(PurchaseEvidenceKind.WAREHOUSE_RECEIPT, "receipt")
+download_assigned_invoice = _download_view(PurchaseEvidenceKind.INVOICE, "invoice", assigned_only=True)
+download_assigned_receipt = _download_view(PurchaseEvidenceKind.WAREHOUSE_RECEIPT, "receipt", assigned_only=True)

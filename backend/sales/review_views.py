@@ -11,7 +11,7 @@ from rest_framework.response import Response
 
 from core.document_register import document_register_page
 from core.draft_documents_api import save_draft_once
-from core.draft_inputs import DraftInput, SubmissionInput
+from core.draft_inputs import DraftInput, ReviewAssignmentInput, SubmissionInput
 from core.draft_reference_labels import draft_reference_labels
 from documents.draft_forms import visible_draft_forms
 from documents.models import DraftFormKind
@@ -43,12 +43,6 @@ POSTED_JOURNAL_PROJECTION = OperationSpec(
     target_source=TARGET_URL_KWARG, target_kwarg="pk",
 )
 logger = logging.getLogger("core.requests")
-
-
-class ReviewAssignmentInput(SubmissionInput):
-    reviewer_username = serializers.CharField(max_length=150)
-    previous_assignment_id = serializers.IntegerField(min_value=1, max_value=2**63 - 1, allow_null=True)
-    reason = serializers.CharField(max_length=500)
 
 
 class ReviewReturnInput(SubmissionInput):
