@@ -246,14 +246,14 @@ function checkedAssignment(data: unknown): ReviewAssignment {
   return { id: row.id, reviewer: row.reviewer, assigned_at: row.assigned_at, reason: row.reason };
 }
 
-function checkedReturn(data: unknown): ReviewReturn {
+function checkedReturn(data: unknown, domain: DraftDomain): ReviewReturn {
   const row = responseRecord(data);
   if (typeof row.version !== "string" || !/^[0-9a-f]{64}$/.test(row.version) ||
       typeof row.reviewer !== "string" || !row.reviewer || row.reviewer.length > 150 ||
       typeof row.reason !== "string" || !row.reason || row.reason.length > 500 ||
       typeof row.returned_at !== "string" || !Number.isFinite(Date.parse(row.returned_at))) invalidResponse();
   return { version: row.version, reviewer: row.reviewer, returned_at: row.returned_at, reason: row.reason,
-    evidence: checkedEvidence(row.evidence, row.version), approval_revoked: row.approval_revoked === true };
+    evidence: checkedEvidence(row.evidence, row.version, domain), approval_revoked: row.approval_revoked === true };
 }
 
 export async function getDraftForms(domain: DraftDomain, query: Query, signal?: AbortSignal) {
@@ -283,7 +283,7 @@ function documentPage(row: Record<string, unknown>, query: Query, statuses: read
 
 export async function getDraftDocuments(domain: DraftDomain, query: DocumentQuery, signal?: AbortSignal) {
   const row = responseRecord(await request(paths[domain] + "drafts/" + queryString(query), { signal }));
-  return documentPage(row, query, domain === "sales" ? ["DRAFT", "RETURNED"] : ["DRAFT"]);
+  return documentPage(row, query, ["DRAFT", "RETURNED"]);
 }
 
 export async function getSubmittedDocuments(domain: DraftDomain, query: DocumentQuery, signal?: AbortSignal) {
@@ -315,7 +315,7 @@ function checkedDraftDetail(row: Record<string, unknown>, domain: DraftDomain, i
       (inWorkflow || typeof version !== "string" || !/^[0-9a-f]{64}$/.test(version)))) invalidResponse();
   if ((inWorkflow && row.edit_fields !== undefined) ||
       (row.submission !== undefined && (!inWorkflow || row.review_fields === undefined))) invalidResponse();
-  const returned = row.returned_review === undefined ? undefined : checkedReturn(row.returned_review);
+  const returned = row.returned_review === undefined ? undefined : checkedReturn(row.returned_review, domain);
   if ((summary.status === "DRAFT" && returned) ||
       (summary.status === "RETURNED" && (row.edit_fields !== undefined || version) && !returned)) invalidResponse();
   const submission = domain === "sales" && row.submission !== undefined ? checkedSubmission(row.submission) : undefined;
@@ -339,7 +339,7 @@ function checkedDraftDetail(row: Record<string, unknown>, domain: DraftDomain, i
 export async function getDraftDocument(domain: DraftDomain, id: number, signal?: AbortSignal): Promise<DraftDocument> {
   const row = responseRecord(await request(objectPath(paths[domain] + "drafts/", id), { signal }));
   const document = checkedDraftDetail(row, domain, id);
-  if (domain === "purchases" && document.status !== "DRAFT" && document.status !== "SUBMITTED") invalidResponse();
+  if (domain === "purchases" && !["DRAFT", "RETURNED", "SUBMITTED"].includes(document.status)) invalidResponse();
   return document;
 }
 
@@ -362,10 +362,10 @@ export async function assignDocumentReview(domain: DraftDomain, id: number, payl
   if (!positiveId(row.id)) invalidResponse();
 }
 
-export async function returnSaleReview(id: number, payload: {
+export async function returnDocumentReview(domain: DraftDomain, id: number, payload: {
   version: string; assignment_id: number; reason: string;
 }, key: string, signal: AbortSignal) {
-  const row = responseRecord(await post(objectPath(paths.sales + "reviews/", id) + "return/",
+  const row = responseRecord(await post(objectPath(paths[domain] + "reviews/", id) + "return/",
     payload, signal, "POST", key));
   if (row.id !== id) invalidResponse();
 }

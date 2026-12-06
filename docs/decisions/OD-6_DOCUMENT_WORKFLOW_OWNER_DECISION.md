@@ -50,6 +50,8 @@ A creator may approve their own document only when the creator has the explicit 
 
 A reviewer/approver may reject or return a document with a recorded reason. The authorized creator/user may correct it and resubmit it. The workflow must preserve prior submissions, decisions, reasons, and actors rather than erasing the history.
 
+For ordinary purchases, the current assigned reviewer records a reason when returning the submitted version. A user with purchase draft edit permission saves corrections against the returned version. Resubmission creates a new review version, with its own reviewer assignment and supplier invoice evidence. The earlier return, terms, and evidence remain in the document history.
+
 ## 7. Editing an approved but unposted document
 
 An approved but not-yet-posted document may not be edited while its approval remains effective. The approval must first be revoked through the authorized workflow, and the document must be returned to correction/review before edits are made. The revocation, reason, and subsequent review must be recorded.

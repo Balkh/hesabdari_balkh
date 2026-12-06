@@ -171,7 +171,7 @@ def draft_document_views(*, domain, model, draft_status, target_kind, date_field
             if version and ("edit_fields" in row or "review_fields" in row):
                 row["review_version"] = version
             if return_details is not None and (editable is not None or version or may_inspect_submission):
-                returned = return_details(draft)
+                returned = return_details(request, draft)
                 if returned is not None:
                     row["returned_review"] = returned
         return Response(row)

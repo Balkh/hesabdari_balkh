@@ -29,7 +29,7 @@ from party_ledger.models import PartyLedgerAttribution
 from products.services import create_product
 from purchases.models import (
     Purchase, PurchaseDeliveryMode, PurchaseEvidence, PurchaseEvidenceKind, PurchaseLine, PurchaseReviewAssignment,
-    PurchaseStatus,
+    PurchaseReviewReturn, PurchaseStatus,
 )
 from purchases.services import PurchaseValidationError, create_purchase, post_purchase
 from sales.models import (
@@ -487,6 +487,83 @@ class DraftDocumentApiTests(TestCase):
         self.purchase.refresh_from_db()
         self.assertEqual((self.purchase.status, self.purchase.submitted_version), (PurchaseStatus.SUBMITTED, version))
         self.assertEqual(tuple(model.objects.count() for model in ledger_models), before)
+        self.assertTrue(verify_audit_chain()["valid"])
+
+    def test_purchase_review_return_preserves_terms_and_requires_a_new_version_and_evidence(self):
+        writer, author = self.session("purchase-correction-writer", "ACCOUNTANT")
+        gm, _, gm_session = self.gm_session("purchase-correction-gm")
+        gm_session.mfa_verified_at = timezone.now()
+        gm_session.save(update_fields=["mfa_verified_at"])
+        reviewer, reviewer_user, _ = self.reviewer_session("purchase-correction-reviewer", "purchases.document.review")
+        outsider, _, _ = self.reviewer_session("purchase-correction-outsider", "purchases.document.review")
+        draft = f"/api/v1/purchases/drafts/{self.purchase.pk}/"
+        submitted = f"/api/v1/purchases/submitted/{self.purchase.pk}/"
+        assigned = f"/api/v1/purchases/reviews/{self.purchase.pk}/"
+
+        def mutate(client, method, url, payload, key):
+            return getattr(client, method)(url, payload, format="json", HTTP_IDEMPOTENCY_KEY=key)
+
+        version = writer.get(draft).data["review_version"]
+        self.assertEqual(mutate(writer, "post", draft + "submit/", {"version": version}, "initial-review").status_code, 200)
+        content = b"%PDF-1.4\n1 0 obj\n(Original invoice)\nendobj\n%%EOF\n"
+        uploaded = writer.post(submitted + "invoices/", {"version": version, "file": SimpleUploadedFile("original.pdf", content)},
+                               format="multipart")
+        self.assertEqual(uploaded.status_code, 200, uploaded.data)
+        invoice = f"invoices/{uploaded.data['id']}/"
+        assign = {"version": version, "reviewer_username": reviewer_user.username, "previous_assignment_id": None,
+                  "reason": "Check original supplier terms"}
+        assignment = mutate(gm, "post", submitted + "assign-review/", assign, "first-assignment")
+        self.assertEqual(assignment.status_code, 200, assignment.data)
+        payload = {"version": version, "assignment_id": assignment.data["id"], "reason": "Correct the goods quantity"}
+        finance = (JournalEntry, StockMovement, PartyLedgerAttribution)
+        before = tuple(model.objects.count() for model in finance)
+
+        self.assertEqual(mutate(outsider, "post", assigned + "return/", payload, "outsider-return").status_code, 403)
+        self.assertEqual(mutate(reviewer, "post", assigned + "return/", {**payload, "reason": " "}, "blank").status_code, 400)
+        self.assertEqual(mutate(reviewer, "post", assigned + "return/", {**payload, "version": "0" * 64}, "stale").status_code, 409)
+        with patch("purchases.review.record_audit_event", side_effect=RuntimeError("fixture return rollback")):
+            self.assertEqual(mutate(reviewer, "post", assigned + "return/", payload, "return-purchase").status_code, 500)
+        self.assertFalse(PurchaseReviewReturn.objects.exists())
+        self.assertEqual(reviewer.get(assigned).status_code, 200)
+        for _ in range(2):
+            self.assertEqual(mutate(reviewer, "post", assigned + "return/", payload, "return-purchase").status_code, 200)
+        returned = PurchaseReviewReturn.objects.get()
+        self.assertEqual((returned.assignment.version, returned.submitted_by, returned.reason),
+                         (version, author, payload["reason"]))
+        self.assertEqual(returned.submitted_snapshot["status"], PurchaseStatus.SUBMITTED)
+        with self.assertRaises(PostedImmutabilityError):
+            returned.delete()
+        self.assertEqual(reviewer.get(assigned + invoice).status_code, 403)
+        self.assertEqual(reviewer.get("/api/v1/purchases/reviews/").data["count"], 0)
+        current = writer.get(draft).data
+        self.assertEqual(current["status"], PurchaseStatus.RETURNED)
+        self.assertEqual(current["returned_review"]["evidence"]["files"][0]["id"], uploaded.data["id"])
+        self.assertEqual(writer.get(submitted + invoice).content, content)
+        self.assertEqual(writer.get("/api/v1/purchases/drafts/", {"q": self.purchase.document_number}).data["results"][0]["status"],
+                         PurchaseStatus.RETURNED)
+        self.purchase.refresh_from_db()
+        with self.assertRaises(PurchaseValidationError):
+            post_purchase(purchase=self.purchase, user=author)
+
+        change = {"description": "Corrected supplier terms"}
+        self.assertEqual(mutate(writer, "patch", draft, change, "missing-correction-token").status_code, 400)
+        self.assertEqual(mutate(writer, "patch", draft, {**change, "correction_version": "0" * 64}, "stale-correction").status_code, 400)
+        self.assertEqual(mutate(writer, "patch", draft, {**change, "correction_version": version}, "save-correction").status_code, 200)
+        revised = writer.get(draft).data["review_version"]
+        self.assertNotIn(revised, (version, current["review_version"]))
+        self.assertEqual(mutate(writer, "post", draft + "submit/", {"version": current["review_version"]}, "old-submit").status_code, 409)
+        self.assertEqual(mutate(writer, "post", draft + "submit/", {"version": revised}, "submit-correction").status_code, 200)
+        latest = writer.get(draft).data
+        self.assertEqual(latest["review_fields"]["description"], change["description"])
+        self.assertEqual(latest["submission"]["evidence"], {"version": revised, "state": "PENDING_EVIDENCE", "files": []})
+        self.assertEqual(latest["returned_review"]["version"], version)
+        self.assertEqual(PurchaseReviewReturn.objects.get().submitted_snapshot, returned.submitted_snapshot)
+        self.assertEqual(reviewer.get(assigned).status_code, 403)
+        self.assertEqual(writer.get(submitted + invoice).content, content)
+        self.assertEqual(mutate(gm, "post", submitted + "assign-review/", {**assign, "version": revised}, "new-assignment").status_code, 200)
+        self.assertEqual(reviewer.get(assigned).data["submission"]["evidence"]["files"], [])
+        self.assertEqual(reviewer.get(assigned + invoice).status_code, 403)
+        self.assertEqual(tuple(model.objects.count() for model in finance), before)
         self.assertTrue(verify_audit_chain()["valid"])
 
     def test_sale_submission_freezes_the_audited_version_and_lists_it_for_review(self):

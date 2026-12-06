@@ -2,7 +2,7 @@ import logging
 
 from django.db import transaction
 from django.db.models import Case, Exists, F, OuterRef, Subquery, Value, When
-from rest_framework import serializers, status
+from rest_framework import status
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import api_view, authentication_classes, parser_classes, permission_classes
 from rest_framework.exceptions import PermissionDenied
@@ -11,7 +11,7 @@ from rest_framework.response import Response
 
 from core.document_register import document_register_page
 from core.draft_documents_api import save_draft_once
-from core.draft_inputs import DraftInput, ReviewAssignmentInput, SubmissionInput
+from core.draft_inputs import DraftInput, ReviewAssignmentInput, ReviewReturnInput, SubmissionInput
 from core.draft_reference_labels import draft_reference_labels
 from documents.draft_forms import visible_draft_forms
 from documents.models import DraftFormKind
@@ -43,11 +43,6 @@ POSTED_JOURNAL_PROJECTION = OperationSpec(
     target_source=TARGET_URL_KWARG, target_kwarg="pk",
 )
 logger = logging.getLogger("core.requests")
-
-
-class ReviewReturnInput(SubmissionInput):
-    assignment_id = serializers.IntegerField(min_value=1, max_value=2**63 - 1)
-    reason = serializers.CharField(max_length=500)
 
 
 def _assignment_details(assignment):
@@ -114,7 +109,7 @@ def sale_submission_details(request, sale, *, include_source=True):
     return details
 
 
-def sale_return_details(sale):
+def sale_return_details(_request, sale):
     if not sale.submitted_version:
         return None
     returned = SaleReviewReturn.objects.filter(assignment__sale=sale).select_related(

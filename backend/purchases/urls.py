@@ -18,6 +18,7 @@ draft_collection, draft_detail = draft_document_views(
     update=edit_purchase_draft, update_input=PurchaseDraftPatch, edit_fields=purchase_draft_edit_fields,
     submitted_statuses=(PurchaseStatus.SUBMITTED,), review_version=purchase_review_version,
     review_fields=purchase_draft_edit_fields, submitted_details=review_views.purchase_submission_details,
+    correction_status=PurchaseStatus.RETURNED, return_details=review_views.purchase_return_details,
 )
 
 form_collection, form_detail, form_complete, form_currencies = draft_form_views(
@@ -40,6 +41,7 @@ urlpatterns = [
     path("submitted/<int:pk>/receipts/<int:evidence_id>/", evidence_views.download_receipt, name="purchase-receipt-download"),
     path("reviews/", review_views.assigned_purchases, name="purchase-assigned-reviews"),
     path("reviews/<int:pk>/", review_views.assigned_purchase_detail, name="purchase-assigned-review-detail"),
+    path("reviews/<int:pk>/return/", review_views.return_for_correction, name="purchase-return-for-correction"),
     path("reviews/<int:pk>/invoices/<int:evidence_id>/", evidence_views.download_assigned_invoice,
          name="purchase-assigned-invoice-download"),
     path("reviews/<int:pk>/receipts/<int:evidence_id>/", evidence_views.download_assigned_receipt,

@@ -3,12 +3,13 @@ import hashlib
 import logging
 
 from django.db import transaction
+from django.db.models import Q
 
 from core.evidence_files import MAX_EVIDENCE_FILES, EvidenceFileInvalid, read_evidence_upload
 from security.models import AuditAction
 from security.services import record_audit_event
 
-from .models import Purchase, PurchaseEvidence, PurchaseEvidenceKind, PurchaseStatus
+from .models import Purchase, PurchaseEvidence, PurchaseEvidenceKind, PurchaseReviewReturn, PurchaseStatus
 from .review import PurchaseReviewConflict, PurchaseReviewForbidden, can_submit_purchase, require_purchase_assignment
 
 
@@ -30,8 +31,9 @@ def _evidence_files(purchase):
     return purchase.evidence_files.filter(version=purchase.submitted_version)
 
 
-def purchase_evidence(purchase, *, can_access_files):
-    attached = _evidence_files(purchase)
+def purchase_evidence(purchase, *, can_access_files, version=None):
+    version = purchase.submitted_version if version is None else version
+    attached = purchase.evidence_files.filter(version=version)
     if can_access_files:
         files = list(attached.order_by("-id").values(
             "id", "kind", "filename", "size_bytes", "uploaded_at",
@@ -40,7 +42,7 @@ def purchase_evidence(purchase, *, can_access_files):
     else:
         files = []
         has_invoice = attached.filter(kind=REQUIRED_PURCHASE_EVIDENCE).exists()
-    return {"version": purchase.submitted_version,
+    return {"version": version,
             "state": INVOICE_ATTACHED if has_invoice else PENDING_EVIDENCE, "files": files}
 
 
@@ -85,15 +87,20 @@ def attach_purchase_evidence(purchase_id, *, version, kind, upload, actor):
 def read_purchase_evidence(purchase_id, evidence_id, *, kind, actor, download, assigned_only=False):
     if not assigned_only and not can_submit_purchase(actor):
         raise PurchaseReviewForbidden()
-    purchase = Purchase.objects.select_for_update().filter(pk=purchase_id, status=PurchaseStatus.SUBMITTED).first()
+    statuses = (PurchaseStatus.SUBMITTED,) if assigned_only else (PurchaseStatus.SUBMITTED, PurchaseStatus.RETURNED)
+    purchase = Purchase.objects.select_for_update().filter(pk=purchase_id, status__in=statuses).first()
     if purchase is None:
         raise PurchaseReviewForbidden()
     if assigned_only:
         require_purchase_assignment(purchase, actor)
+        files = _evidence_files(purchase)
+    else:
+        returned = PurchaseReviewReturn.objects.filter(assignment__purchase_id=purchase.pk).values("assignment__version")
+        files = purchase.evidence_files.filter(Q(version=purchase.submitted_version) | Q(version__in=returned))
     fields = ["id", "version", "filename", "size_bytes", "sha256"]
     if download:
         fields.append("content")
-    item = _evidence_files(purchase).only(*fields).filter(pk=evidence_id, kind=kind).first()
+    item = files.only(*fields).filter(pk=evidence_id, kind=kind).first()
     if item is None:
         raise PurchaseReviewForbidden()
     if not download:

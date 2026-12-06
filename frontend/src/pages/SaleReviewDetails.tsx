@@ -1,13 +1,13 @@
-import { useId, useState } from "react";
+import { useId } from "react";
 import { Button } from "../components";
 import { draftReferenceName } from "../components/DraftReferenceDialog";
 import { draftLabels } from "../i18n/drafts";
 import { translations, type Language } from "../i18n/translations";
 import { saleEvidenceDownloadUrl, type DraftDocument, type PostingAllocation, type DocumentEvidenceKind, type SaleSubmission } from "../services/draftApi";
-import { fieldStyle } from "../theme/sharedStyles";
 import { displayDraftDate, type DraftValues } from "./draftForm";
 import { DocumentEvidencePanel } from "./DocumentEvidencePanel";
 import { ReviewAssignmentPanel } from "./ReviewAssignmentPanel";
+import { ReviewReturnAction } from "./ReviewReturnAction";
 import { CommercialApprovalPanel } from "./CommercialApprovalPanel";
 import { SalePostingEditor, SalePostingReceipt } from "./SalePostingPanel";
 
@@ -22,7 +22,6 @@ export function SaleReviewDetails({ document, submission, values, language, onSo
   const t = translations[language], d = draftLabels[language];
   const lineHeading = useId();
   const historyHeading = useId();
-  const [returnReason, setReturnReason] = useState("");
   const { header, lines } = values;
   const submittedTime = new Intl.DateTimeFormat(language === "fa" ? "fa-AF" : "en", {
     timeZone: "UTC", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
@@ -82,19 +81,7 @@ export function SaleReviewDetails({ document, submission, values, language, onSo
         {origin && <Button type="button" variant="secondary" onClick={onSource}>{d.sourceForm} <bdi>#{origin.id}</bdi></Button>}
         <ReviewAssignmentPanel assignment={assignment} onAssign={submission.assign_review ? onAssign : undefined}
           busy={busy} language={language} />
-        {onReturn && <details className="review-return-action">
-          <summary>{d.returnAction}</summary>
-          <form onSubmit={event => {
-            event.preventDefault();
-            if (returnReason.trim() && !busy) onReturn(returnReason.trim());
-          }}>
-            <label>{d.returnReason}
-              <textarea style={fieldStyle} name="return_reason" dir="auto" rows={3} maxLength={500} required
-                value={returnReason} onChange={event => setReturnReason(event.target.value)} disabled={busy} />
-            </label>
-            <Button type="submit" disabled={busy || !returnReason.trim()}>{d.confirmReturn}</Button>
-          </form>
-        </details>}
+        {onReturn && <ReviewReturnAction domain="sales" language={language} busy={busy} onReturn={onReturn} />}
       </section>
     </div>
     <CommercialApprovalPanel key={submission.approval ? `approved:${submission.approval.id}` :

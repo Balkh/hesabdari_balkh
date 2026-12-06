@@ -188,7 +188,7 @@ from inventory.models import StockMovement
 from inventory.stock import stock_for
 from party_ledger.models import PartyLedgerAttribution
 from documents.models import DraftForm
-from purchases.models import Purchase, PurchaseEvidence, PurchaseEvidenceKind, PurchaseReviewAssignment, PurchaseStatus
+from purchases.models import Purchase, PurchaseEvidence, PurchaseEvidenceKind, PurchaseReviewAssignment, PurchaseReviewReturn, PurchaseStatus
 from sales.models import CheckStatus, Sale, SaleApprovalRevocation, SaleCommercialApproval, SaleEvidence, SaleLineWarehouseAllocation, SaleReviewAssignment, SaleReviewReturn, SaleStatus, WarehouseCheck, WarehouseCheckHandover
 from security.audit_chain import verify_audit_chain
 from security.models import AuditEvent
@@ -207,15 +207,17 @@ purchase = Purchase.objects.get()
 assert purchase.status == PurchaseStatus.SUBMITTED and purchase.supplier.name == "Browser seed"
 assert purchase.submitted_by.username == "browser-accountant" and purchase.submitted_at and len(purchase.submitted_version) == 64
 assert AuditEvent.objects.filter(entity="Purchase", entity_id=str(purchase.pk), reason="Submitted for review").count() == 1
-assert purchase.warehouse == warehouse and purchase.description == "Reviewed purchase draft"
+assert AuditEvent.objects.filter(entity="Purchase", entity_id=str(purchase.pk), reason="Resubmitted for review").count() == 1
+assert purchase.warehouse == warehouse and purchase.description == "Corrected purchase after review"
+assert purchase.lines.get().quantity == 3 and str(purchase.total) == "37.04"
 assert str(purchase.lines.get().unit_price) == "12.3456"
 invoice = PurchaseEvidence.objects.get(purchase=purchase, kind=PurchaseEvidenceKind.INVOICE)
-assert invoice.version == purchase.submitted_version and invoice.filename == "فاکتور خرید نمونه.pdf"
+assert invoice.version != purchase.submitted_version and invoice.filename == "فاکتور خرید نمونه.pdf"
 assert invoice.uploaded_by == purchase.submitted_by and len(invoice.content) == invoice.size_bytes
 assert AuditEvent.objects.filter(entity="PurchaseInvoice", entity_id=str(invoice.pk), action="CREATE").count() == 1
 assert AuditEvent.objects.filter(entity="PurchaseInvoice", entity_id=str(invoice.pk), action="ACCESS_GRANTED").count() == 2
 receipt = PurchaseEvidence.objects.get(purchase=purchase, kind=PurchaseEvidenceKind.WAREHOUSE_RECEIPT)
-assert receipt.version == purchase.submitted_version and receipt.filename == "رسید گدام نمونه.pdf"
+assert receipt.version == invoice.version and receipt.filename == "رسید گدام نمونه.pdf"
 assert receipt.uploaded_by == purchase.submitted_by and len(receipt.content) == receipt.size_bytes
 assert AuditEvent.objects.filter(entity="PurchaseWarehouseReceipt", entity_id=str(receipt.pk), action="CREATE").count() == 1
 assert AuditEvent.objects.filter(entity="PurchaseWarehouseReceipt", entity_id=str(receipt.pk), action="ACCESS_GRANTED").count() == 2
@@ -223,9 +225,15 @@ for entity, item in (("PurchaseInvoice", invoice), ("PurchaseWarehouseReceipt", 
     assert AuditEvent.objects.filter(entity=entity, entity_id=str(item.pk), action="ACCESS_GRANTED",
                                      user__username="browser-reviewer").count() == 1
 purchase_review = PurchaseReviewAssignment.objects.get(purchase=purchase)
-assert purchase_review.version == purchase.submitted_version and purchase_review.assigned_by.username == "browser-gm"
+assert purchase_review.version == invoice.version and purchase_review.assigned_by.username == "browser-gm"
 assert purchase_review.reviewer.username == "browser-reviewer" and purchase_review.reason == "Check the supplier invoice"
 assert AuditEvent.objects.filter(entity="PurchaseReviewAssignment", entity_id=str(purchase_review.pk), action="CREATE").count() == 1
+purchase_return = PurchaseReviewReturn.objects.get(assignment=purchase_review)
+assert purchase_return.reason == "تعداد خرید را با فاکتور تأمین‌کننده برابر کنید."
+assert purchase_return.submitted_by.username == "browser-accountant"
+assert purchase_return.submitted_snapshot["lines"][0]["quantity"] == 2
+assert purchase_return.submitted_snapshot["description"] == "Reviewed purchase draft"
+assert not PurchaseEvidence.objects.filter(purchase=purchase, version=purchase.submitted_version).exists()
 sale = Sale.objects.get()
 assert sale.status == SaleStatus.FINALIZED and sale.customer == party
 assert sale.submitted_by.username == "browser-gm" and sale.submitted_at and len(sale.submitted_version) == 64

@@ -621,6 +621,14 @@ try {
     assert.deepEqual(file, content);
   }
   console.log('REAL PURCHASE ASSIGNMENT PASS: GM MFA, independent readonly reviewer and exact evidence downloads in mobile Dari.');
+  const originalPurchaseVersion = await evaluate('document.querySelector(".review-trace details code").textContent.trim()');
+  const purchaseReturnReason = 'تعداد خرید را با فاکتور تأمین‌کننده برابر کنید.';
+  await evaluate('document.querySelector(".review-return-action summary").click()');
+  await fill('textarea[name="return_reason"]', purchaseReturnReason);
+  await clickText('ثبت دلیل و بازگرداندن خرید');
+  await waitText('خرید برای اصلاح بازگردانده شد.');
+  await until(() => evaluate('!document.querySelector(".draft-editor") && !document.querySelector("tbody tr")'),
+    'returned purchase leaves the assigned queue');
   await call('Emulation.clearDeviceMetricsOverride');
   await clickText('English');
   await clickText('Assigned sale reviews');
@@ -664,6 +672,35 @@ try {
   await clickText('English');
   await clickText('Sign out');
   await login('browser-accountant');
+  await clickText('Purchases');
+  await clickText('Draft documents');
+  await waitText('Returned for correction');
+  await clickText('Open document');
+  await waitText(purchaseReturnReason);
+  await waitText(supplierInvoiceName);
+  await waitText(warehouseReceiptName);
+  await fill('input[data-line-field="quantity"]', '3');
+  await fill('textarea[name="description"]', 'Corrected purchase after review');
+  await clickText('Save document changes');
+  await waitText('Document changes saved.');
+  await until(() => evaluate('document.querySelector(\'textarea[name="description"]\')?.value === "Corrected purchase after review"'),
+    'saved purchase correction reloaded');
+  await clickText('دری');
+  await call('Emulation.setDeviceMetricsOverride', { width: 360, height: 800, deviceScaleFactor: 1, mobile: false });
+  await until(() => evaluate('document.documentElement.scrollWidth <= innerWidth'), 'returned purchase fits narrow screens');
+  await evaluate('document.querySelector(".review-return-note").scrollIntoView({block:"center"})');
+  await screenshot('purchase-correction-mobile-dari');
+  await clickText('ارسال دوباره برای بررسی');
+  await waitText('نسخهٔ اصلاح‌شدهٔ خرید برای بررسی ارسال شد.');
+  await waitText('در انتظار فاکتور تأمین‌کننده');
+  await waitText(purchaseReturnReason);
+  await waitText(supplierInvoiceName);
+  const revisedPurchaseVersion = await evaluate('document.querySelector(".review-trace details code").textContent.trim()');
+  assert.match(revisedPurchaseVersion, /^[0-9a-f]{64}$/);
+  assert.notEqual(revisedPurchaseVersion, originalPurchaseVersion);
+  console.log('REAL PURCHASE CORRECTION PASS: assigned return, Dari history, corrected quantity, and a new version awaiting its invoice.');
+  await call('Emulation.clearDeviceMetricsOverride');
+  await clickText('English');
   await clickText('Sales');
   await clickText('Draft documents');
   await waitText('Returned for correction');

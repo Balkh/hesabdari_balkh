@@ -10,10 +10,13 @@ from core.evidence_files import MAX_EVIDENCE_BYTES
 class PurchaseStatus(models.TextChoices):
     DRAFT = "DRAFT", "Draft"
     SUBMITTED = "SUBMITTED", "Submitted for review"
+    RETURNED = "RETURNED", "Returned for correction"
     POSTED = "POSTED", "Posted"
 
 
+EDITABLE_PURCHASE_STATUSES = (PurchaseStatus.DRAFT, PurchaseStatus.RETURNED)
 _LOCKED_PURCHASE_STATUSES = (PurchaseStatus.SUBMITTED, PurchaseStatus.POSTED)
+_RETAINED_PURCHASE_STATUSES = (*_LOCKED_PURCHASE_STATUSES, PurchaseStatus.RETURNED)
 
 
 class PurchaseDeliveryMode(models.TextChoices):
@@ -22,6 +25,10 @@ class PurchaseDeliveryMode(models.TextChoices):
 
 
 class PurchaseQuerySet(models.QuerySet):
+    def _return_review_version(self, *, pk, version):
+        submitted = self.filter(pk=pk, status=PurchaseStatus.SUBMITTED, submitted_version=version)
+        return super(PurchaseQuerySet, submitted).update(status=PurchaseStatus.RETURNED)
+
     def _contains_locked(self):
         return self.filter(status__in=_LOCKED_PURCHASE_STATUSES).exists()
 
@@ -33,7 +40,7 @@ class PurchaseQuerySet(models.QuerySet):
         return super().update(**kwargs)
 
     def delete(self):
-        if self._contains_locked():
+        if self.filter(status__in=_RETAINED_PURCHASE_STATUSES).exists():
             raise PostedImmutabilityError(
                 "Locked purchases cannot be deleted through bulk ORM deletion"
             )
@@ -103,11 +110,11 @@ class Purchase(models.Model):
     class Meta:
         ordering = ["purchase_date", "document_number"]
         constraints = [models.CheckConstraint(
-            condition=(~models.Q(status=PurchaseStatus.SUBMITTED) | (
+            condition=(~models.Q(status__in=(PurchaseStatus.SUBMITTED, PurchaseStatus.RETURNED)) | (
                 models.Q(submitted_at__isnull=False, submitted_by__isnull=False, posted_at__isnull=True)
                 & ~models.Q(submitted_version="")
             )),
-            name="submitted_purchase_requires_version",
+            name="purchase_review_requires_version",
         )]
 
     def save(self, *args, **kwargs):
@@ -118,7 +125,7 @@ class Purchase(models.Model):
         return super().save(*args, **kwargs)
 
     def delete(self, *args, **kwargs):
-        if self.pk is not None and Purchase.objects.filter(pk=self.pk, status__in=_LOCKED_PURCHASE_STATUSES).exists():
+        if self.pk is not None and Purchase.objects.filter(pk=self.pk, status__in=_RETAINED_PURCHASE_STATUSES).exists():
             raise PostedImmutabilityError("Locked purchases cannot be deleted")
         return super().delete(*args, **kwargs)
 
@@ -165,6 +172,15 @@ class PurchaseReviewAssignment(PurchaseWorkflowHistory):
     class Meta:
         ordering = ["-id"]
         indexes = [models.Index(fields=["purchase", "version", "-id"], name="purchase_review_latest")]
+
+
+class PurchaseReviewReturn(PurchaseWorkflowHistory):
+    assignment = models.OneToOneField(PurchaseReviewAssignment, on_delete=models.PROTECT, related_name="returned_review")
+    submitted_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    submitted_at = models.DateTimeField()
+    returned_at = models.DateTimeField(auto_now_add=True)
+    reason = models.CharField(max_length=500)
+    submitted_snapshot = models.JSONField()
 
 
 class PurchaseEvidence(PurchaseWorkflowHistory):

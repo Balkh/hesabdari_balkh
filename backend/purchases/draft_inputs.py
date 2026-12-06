@@ -24,8 +24,11 @@ class PurchaseDraftInput(DraftDocumentInput):
 
 
 class PurchaseDraftPatch(PurchaseDraftInput):
+    correction_version = serializers.RegexField(regex=r"\A[0-9a-f]{64}\Z", trim_whitespace=False,
+                                                max_length=64, required=False)
+
     def validate(self, attrs):
-        if not attrs:
+        if not attrs.keys() - {"correction_version"}:
             raise serializers.ValidationError("At least one editable field is required.")
         return attrs
 

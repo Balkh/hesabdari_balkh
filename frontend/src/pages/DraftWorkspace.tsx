@@ -5,7 +5,7 @@ import {
   approveCommercialSale, assignDocumentReview, attachPurchaseEvidence, attachSaleEvidence, completeDraftForm, editDraftDocument, getApprovedSales,
   getAssignedDocument, getAssignedDocuments,
   getDraftDocument, getDraftDocuments, getDraftForm, getDraftForms, getPostedSales, getSubmittedDocuments, postApprovedSale,
-  returnSaleReview, revokeCommercialSaleApproval, documentEvidenceLimits, purchaseEvidenceDownloadUrl, saleEvidenceDownloadUrl,
+  returnDocumentReview, revokeCommercialSaleApproval, documentEvidenceLimits, purchaseEvidenceDownloadUrl, saleEvidenceDownloadUrl,
   saveDraftForm, submitDraftForReview,
 } from "../services/draftApi";
 import type { DocumentFilters, DraftDomain, DraftDocument, PostingAllocation, DocumentEvidenceKind, SavedForm } from "../services/draftApi";
@@ -18,6 +18,7 @@ import { DraftEditor } from "./DraftEditor";
 import { SaleReviewDetails } from "./SaleReviewDetails";
 import { EvidenceStatus, DocumentEvidencePanel } from "./DocumentEvidencePanel";
 import { ReviewAssignmentPanel } from "./ReviewAssignmentPanel";
+import { ReviewReturnAction } from "./ReviewReturnAction";
 import { displayDraftDate, draftChanges, draftIsComplete, draftPayload, readDraftValues } from "./draftForm";
 import type { DraftValues } from "./draftForm";
 
@@ -280,7 +281,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
       if (signal.aborted) return;
       closeEditor();
       selectTab("submitted");
-      setNotice(domain === "purchases" ? "purchaseSubmitted" : status === "RETURNED" ? "resubmittedSuccess" : "submittedSuccess");
+      setNotice(status === "RETURNED" ? "resubmittedSuccess" : domain === "purchases" ? "purchaseSubmitted" : "submittedSuccess");
       try {
         const result = await getDraftDocument(domain, id, signal);
         if (!signal.aborted) setEditor(documentPanel(result));
@@ -310,11 +311,12 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
 
   function returnForCorrection(reason: string) {
     if (panel?.kind !== "document" || !assignedOnly) return;
-    const { id, submission } = panel.document;
+    const { id, submission: sale, purchase_submission: purchase } = panel.document;
+    const submission = domain === "sales" ? sale : purchase;
     if (!submission?.assignment) return;
     const payload = { version: submission.version, assignment_id: submission.assignment.id, reason };
-    void mutate(JSON.stringify(["return-review", id, payload]), async (key, signal) => {
-      await returnSaleReview(id, payload, key, signal);
+    void mutate(JSON.stringify([domain, "return-review", id, payload]), async (key, signal) => {
+      await returnDocumentReview(domain, id, payload, key, signal);
       if (signal.aborted) return;
       closeEditor();
       refreshList();
@@ -387,7 +389,9 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
 
   const canSave = panel?.kind === "form" ? !panel.originOf && (panel.saved?.can_edit ?? true) : !!panel?.document.edit_fields && !!panel.values;
   const noticeText = notice === "denied" ? t.denied : notice === "unavailable" ? t.unavailable :
-    notice === "uncertain" ? t.partyUncertain : notice === "noChange" ? t.partyNoChange : notice && d[notice];
+    notice === "uncertain" ? t.partyUncertain : notice === "noChange" ? t.partyNoChange :
+    domain === "purchases" && notice === "returnSaved" ? d.purchaseReturnSaved :
+    domain === "purchases" && notice === "resubmittedSuccess" ? d.purchaseResubmitted : notice && d[notice];
   const success = notice === "saved" || notice === "completed" || notice === "edited" ||
     notice === "submittedSuccess" || notice === "purchaseSubmitted" || notice === "resubmittedSuccess" || notice === "noChange" ||
     notice === "assignmentSaved" || notice === "returnSaved" || notice === "evidenceSaved" ||
@@ -456,8 +460,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
             <thead role="rowgroup"><tr role="row">{(list.kind === "forms" ? [d.form, d.updated, t.status, t.details] :
               [t.number, dateLabel, t.currency,
                 ...(list.kind === "submitted" ? [d.submittedOn, d.evidence] : list.kind === "approved" ? [d.approvedOn] :
-                  list.kind === "posted" ? [d.postedOn] :
-                  domain === "sales" ? [t.status] : []), t.details])
+                  list.kind === "posted" ? [d.postedOn] : [t.status]), t.details])
               .map(label => <th key={label} role="columnheader" style={cellStyle} scope="col">{label}</th>)}</tr></thead>
             <tbody role="rowgroup">{list.kind === "forms" ? list.value.results.map(row => <tr key={row.id} role="row">
               <RegisterCell label={d.form} kind="identity"><bdi className="register-id">#{row.id}</bdi></RegisterCell>
@@ -479,7 +482,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
                 <bdi>{displayDraftDate(row.approved_at ?? "", language)}</bdi></RegisterCell>}
               {list.kind === "posted" && <RegisterCell label={d.postedOn}>
                 <bdi>{displayDraftDate(row.finalized_at ?? "", language)}</bdi></RegisterCell>}
-              {list.kind === "documents" && domain === "sales" && <RegisterCell label={t.status}>
+              {list.kind === "documents" && <RegisterCell label={t.status}>
                 <DocumentState status={row.status} language={language} /></RegisterCell>}
               <RegisterCell label={t.details} kind="action"><Button variant="secondary" style={noWrapStyle} disabled={busy}
                 onClick={() => void open("document", row.id)} aria-label={d.openDocument + " " + row.document_number}>{d.openDocument}</Button></RegisterCell>
@@ -523,8 +526,9 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
         <p dir="auto">{returned.reason}</p>
       </aside>}
       {document && returned && returned.evidence.files.length > 0 &&
-        <DocumentEvidencePanel evidence={returned.evidence} language={language} historical busy={busy}
-          downloadUrl={file => saleEvidenceDownloadUrl(document.id, file.id, false)} />}
+        <DocumentEvidencePanel evidence={returned.evidence} language={language} purchase={domain === "purchases"} historical busy={busy}
+          downloadUrl={file => domain === "purchases" ? purchaseEvidenceDownloadUrl(document.id, file, false) :
+            saleEvidenceDownloadUrl(document.id, file.id, false)} />}
       {document && purchaseSubmission && <section className="review-trace" aria-label={d.submissionRecord}>
         <h4>{d.submissionRecord}</h4>
         <dl>
@@ -536,6 +540,8 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
         <details><summary>{d.showVersion}</summary><code dir="ltr">{purchaseSubmission.version}</code></details>
         <ReviewAssignmentPanel assignment={purchaseSubmission.assign_review?.current ?? purchaseSubmission.assignment}
           onAssign={purchaseSubmission.assign_review ? assignReviewer : undefined} busy={busy} language={language} />
+        {assignedOnly && purchaseSubmission.assignment && <ReviewReturnAction key={purchaseSubmission.assignment.id}
+          domain="purchases" language={language} busy={busy} onReturn={returnForCorrection} />}
       </section>}
       {document && purchaseSubmission && <DocumentEvidencePanel purchase
         key={purchaseSubmission.evidence.files[0]?.id ?? purchaseSubmission.version}
@@ -559,8 +565,8 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
           {!originOf && saved?.can_complete && <Button type="button" variant="secondary" disabled={busy || dirty || !ready}
             onClick={complete}>{d.completeForm}</Button>}
           {document?.review_version && <Button type="button" variant="secondary" disabled={busy || dirty || !ready}
-            onClick={submitForReview}>{domain === "purchases" ? d.submitPurchase :
-              document.status === "RETURNED" ? d.resubmitSale : d.submitSale}</Button>}
+            onClick={submitForReview}>{document.status === "RETURNED" ? d.resubmitSale :
+              domain === "purchases" ? d.submitPurchase : d.submitSale}</Button>}
         </>} />)}
       {panel.kind === "form" && canSave && (!saved || (saved.can_complete && (dirty || !ready))) &&
         <p style={helpStyle}>{d.saveBeforeComplete}</p>}

@@ -8,18 +8,20 @@ from rest_framework.response import Response
 
 from core.document_register import document_register_page
 from core.draft_documents_api import save_draft_once
-from core.draft_inputs import ReviewAssignmentInput, SubmissionInput
+from core.draft_inputs import ReviewAssignmentInput, ReviewReturnInput, SubmissionInput
 from security.master_visibility import deny_scope, keeper_limited
 from security.operation_registry import BINDING_TARGET_PURCHASE, COLLECTION, OBJECT, OperationSpec, TARGET_URL_KWARG, erp_operations
 from security.permissions import HasErpOperation, IsAuthenticatedForERP, IsGMWithVerifiedMFA, RequireStrictRBAC
 
 from .draft_inputs import purchase_draft_edit_fields
 from .evidence import INVOICE_ATTACHED, PENDING_EVIDENCE, REQUIRED_PURCHASE_EVIDENCE, purchase_evidence
-from .models import Purchase, PurchaseEvidence, PurchaseReviewAssignment, PurchaseStatus
+from .models import Purchase, PurchaseEvidence, PurchaseReviewAssignment, PurchaseReviewReturn, PurchaseStatus
 from .review import (
-    ASSIGN_REVIEW_OPERATION, ASSIGN_REVIEW_PERMISSION, REVIEW_PERMISSION, assign_purchase_reviewer, can_review_purchase,
+    ASSIGN_REVIEW_OPERATION, ASSIGN_REVIEW_PERMISSION, RETURN_OPERATION, REVIEW_PERMISSION,
+    assign_purchase_reviewer, can_review_purchase,
     PurchaseReviewConflict, PurchaseReviewForbidden, SUBMIT_OPERATION, SUBMIT_PERMISSION,
-    can_submit_purchase, current_purchase_review_assignment, require_purchase_assignment, submit_purchase_for_review,
+    can_submit_purchase, current_purchase_review_assignment, require_purchase_assignment, return_purchase_for_correction,
+    submit_purchase_for_review,
 )
 
 
@@ -53,6 +55,20 @@ def purchase_submission_details(request, purchase, *, assignment=None):
           and HasErpOperation.allows_projection_for_operation(request, ASSIGN_REVIEW_OPERATION)):
         details["assign_review"] = {"current": _assignment_details(current_purchase_review_assignment(purchase))}
     return details
+
+
+def purchase_return_details(request, purchase):
+    returned = PurchaseReviewReturn.objects.filter(assignment__purchase=purchase).select_related(
+        "assignment__reviewer",
+    ).defer("submitted_snapshot").order_by("-id").first()
+    if returned is None:
+        return None
+    version = returned.assignment.version
+    return {
+        "version": version, "reviewer": returned.assignment.reviewer.get_username(),
+        "returned_at": returned.returned_at, "reason": returned.reason,
+        "evidence": purchase_evidence(purchase, can_access_files=can_submit_purchase(request.user), version=version),
+    }
 
 
 def _review_queue(request, rows):
@@ -177,3 +193,25 @@ def assigned_purchase_detail(request, pk):
             })
     except PurchaseReviewForbidden:
         deny_scope(request, "PURCHASE_REVIEW_ASSIGNMENT_REQUIRED")
+
+
+@erp_operations(POST=OperationSpec(
+    operation_id=RETURN_OPERATION, permission_key=REVIEW_PERMISSION, **PURCHASE_TARGET,
+))
+@api_view(["POST"])
+@authentication_classes([SessionAuthentication])
+@parser_classes([JSONParser])
+@permission_classes([IsAuthenticatedForERP, RequireStrictRBAC, HasErpOperation])
+def return_for_correction(request, pk):
+    if not can_review_purchase(request.user):
+        deny_scope(request, "PURCHASE_REVIEW_ASSIGNMENT_REQUIRED")
+    try:
+        return save_draft_once(
+            request, ReviewReturnInput, lambda values: return_purchase_for_correction(pk, actor=request.user, **values),
+            pk=pk, operation=RETURN_OPERATION, success_status=status.HTTP_200_OK,
+        )
+    except PurchaseReviewForbidden:
+        deny_scope(request, "PURCHASE_REVIEW_ASSIGNMENT_REQUIRED")
+    except PurchaseReviewConflict as exc:
+        return Response({"error": {"code": "purchase_review_conflict", "message": str(exc)}},
+                        status=status.HTTP_409_CONFLICT)
