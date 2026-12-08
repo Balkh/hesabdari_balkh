@@ -38,6 +38,10 @@ The GM assigns reviewers/approvers according to document type and the approved w
 
 The active General Manager assigns the submitted purchase version through a verified MFA session. An active account with the independent purchase review permission can access the version currently assigned to that account, including its invoice and any optional warehouse receipt. Each assignment records the manager, reviewer, version, time, and reason. The new assignment takes effect when a reviewer is replaced.
 
+### Ordinary purchase commercial approval
+
+The active General Manager uses the dedicated purchase approval grant and a verified MFA session to confirm that the supplier invoice matches the submitted version. The approval preserves the chosen invoice and submitted terms. Before posting, the General Manager can revoke approval with a recorded reason and return the purchase for correction.
+
 ### Ordinary sale approval (owner decision, 2026-12-04)
 
 The active General Manager with a verified MFA session holds commercial approval authority for ordinary sales. Review remains a separate permission. The GM approves an exact submitted version by selecting its attached sales invoice and confirming the match. The GM may revoke that approval before posting by recording a reason, which returns the sale for correction.

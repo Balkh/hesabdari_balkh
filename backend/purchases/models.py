@@ -10,13 +10,18 @@ from core.evidence_files import MAX_EVIDENCE_BYTES
 class PurchaseStatus(models.TextChoices):
     DRAFT = "DRAFT", "Draft"
     SUBMITTED = "SUBMITTED", "Submitted for review"
+    APPROVED = "APPROVED", "Commercially approved"
     RETURNED = "RETURNED", "Returned for correction"
     POSTED = "POSTED", "Posted"
 
 
 EDITABLE_PURCHASE_STATUSES = (PurchaseStatus.DRAFT, PurchaseStatus.RETURNED)
-_LOCKED_PURCHASE_STATUSES = (PurchaseStatus.SUBMITTED, PurchaseStatus.POSTED)
+_LOCKED_PURCHASE_STATUSES = (PurchaseStatus.SUBMITTED, PurchaseStatus.APPROVED, PurchaseStatus.POSTED)
 _RETAINED_PURCHASE_STATUSES = (*_LOCKED_PURCHASE_STATUSES, PurchaseStatus.RETURNED)
+_PURCHASE_REVIEW_TRANSITIONS = {
+    PurchaseStatus.SUBMITTED: (PurchaseStatus.APPROVED, PurchaseStatus.RETURNED),
+    PurchaseStatus.APPROVED: (PurchaseStatus.RETURNED,),
+}
 
 
 class PurchaseDeliveryMode(models.TextChoices):
@@ -25,9 +30,11 @@ class PurchaseDeliveryMode(models.TextChoices):
 
 
 class PurchaseQuerySet(models.QuerySet):
-    def _return_review_version(self, *, pk, version):
-        submitted = self.filter(pk=pk, status=PurchaseStatus.SUBMITTED, submitted_version=version)
-        return super(PurchaseQuerySet, submitted).update(status=PurchaseStatus.RETURNED)
+    def _transition_review_version(self, *, pk, version, expected_status, new_status):
+        if new_status not in _PURCHASE_REVIEW_TRANSITIONS.get(expected_status, ()):
+            raise PostedImmutabilityError("This purchase transition is outside the review workflow")
+        current = self.filter(pk=pk, status=expected_status, submitted_version=version)
+        return super(PurchaseQuerySet, current).update(status=new_status)
 
     def _contains_locked(self):
         return self.filter(status__in=_LOCKED_PURCHASE_STATUSES).exists()
@@ -110,7 +117,7 @@ class Purchase(models.Model):
     class Meta:
         ordering = ["purchase_date", "document_number"]
         constraints = [models.CheckConstraint(
-            condition=(~models.Q(status__in=(PurchaseStatus.SUBMITTED, PurchaseStatus.RETURNED)) | (
+            condition=(~models.Q(status__in=(PurchaseStatus.SUBMITTED, PurchaseStatus.APPROVED, PurchaseStatus.RETURNED)) | (
                 models.Q(submitted_at__isnull=False, submitted_by__isnull=False, posted_at__isnull=True)
                 & ~models.Q(submitted_version="")
             )),
@@ -202,6 +209,28 @@ class PurchaseEvidence(PurchaseWorkflowHistory):
             models.CheckConstraint(condition=models.Q(size_bytes__range=(1, MAX_EVIDENCE_BYTES)),
                                    name="purchase_evidence_bounded_file"),
         ]
+
+
+class PurchaseCommercialApproval(PurchaseWorkflowHistory):
+    purchase = models.ForeignKey(Purchase, on_delete=models.PROTECT, related_name="commercial_approvals")
+    version = models.CharField(max_length=64)
+    invoice = models.ForeignKey(PurchaseEvidence, on_delete=models.PROTECT, related_name="commercial_approvals")
+    approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    approved_at = models.DateTimeField(auto_now_add=True)
+    submitted_snapshot = models.JSONField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["purchase", "version"], name="one_approval_per_purchase_version"),
+        ]
+
+
+class PurchaseApprovalRevocation(PurchaseWorkflowHistory):
+    approval = models.OneToOneField(PurchaseCommercialApproval, on_delete=models.PROTECT, related_name="revocation")
+    revoked_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    revoked_at = models.DateTimeField(auto_now_add=True)
+    reason = models.CharField(max_length=500)
+
 
 class PurchaseLine(models.Model):
     purchase = models.ForeignKey(Purchase, on_delete=models.CASCADE, related_name="lines")

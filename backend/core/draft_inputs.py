@@ -4,6 +4,7 @@ import re
 from rest_framework import serializers
 
 MAX_DRAFT_LINES = 100
+INVOICE_MATCHED = "MATCHED"
 
 
 class DraftInput(serializers.Serializer):
@@ -54,6 +55,16 @@ class ReviewAssignmentInput(SubmissionInput):
 
 class ReviewReturnInput(SubmissionInput):
     assignment_id = serializers.IntegerField(min_value=1, max_value=2**63 - 1)
+    reason = serializers.CharField(max_length=500)
+
+
+class CommercialApprovalInput(SubmissionInput):
+    invoice_id = serializers.IntegerField(min_value=1, max_value=2**63 - 1)
+    invoice_check = serializers.ChoiceField(choices=[INVOICE_MATCHED])
+
+
+class ApprovalRevocationInput(SubmissionInput):
+    approval_id = serializers.IntegerField(min_value=1, max_value=2**63 - 1)
     reason = serializers.CharField(max_length=500)
 
 

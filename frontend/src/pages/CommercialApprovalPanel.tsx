@@ -2,12 +2,13 @@ import { useId, useState } from "react";
 import { Button } from "../components";
 import { draftLabels } from "../i18n/drafts";
 import type { Language } from "../i18n/translations";
-import { saleEvidenceDownloadUrl, type SaleSubmission } from "../services/draftApi";
+import type { DocumentEvidenceFile, DraftDomain, SaleSubmission } from "../services/draftApi";
 import { fieldStyle } from "../theme/sharedStyles";
 import { displayDraftDate } from "./draftForm";
 
-export function CommercialApprovalPanel({ saleId, submission, language, onApprove, onRevoke, busy }: {
-  saleId: number; submission: SaleSubmission; language: Language; busy: boolean;
+export function CommercialApprovalPanel({ domain, downloadUrl, submission, language, onApprove, onRevoke, busy }: {
+  domain: DraftDomain; downloadUrl: (file: DocumentEvidenceFile) => string;
+  submission: Pick<SaleSubmission, "approval" | "evidence">; language: Language; busy: boolean;
   onApprove?: (invoiceId: number) => void; onRevoke?: (reason: string) => void;
 }) {
   const d = draftLabels[language];
@@ -20,7 +21,7 @@ export function CommercialApprovalPanel({ saleId, submission, language, onApprov
   if (!approval && !onApprove) return null;
 
   return <section className="commercial-approval" data-approved={!!approval} aria-labelledby={heading}>
-    <h4 id={heading}>{d.commercialApproval}</h4>
+    <h4 id={heading}>{domain === "purchases" ? d.purchaseApproval : d.commercialApproval}</h4>
     {approval ? <>
       <dl className="commercial-approval-facts">
         <div><dt>{d.approvedBy}</dt><dd><bdi>{approval.approved_by}</bdi></dd></div>
@@ -28,7 +29,7 @@ export function CommercialApprovalPanel({ saleId, submission, language, onApprov
           <bdi>{displayDraftDate(approval.approved_at, language)}</bdi>
         </time></dd></div>
         {invoice && <div><dt>{d.approvalInvoice}</dt><dd>
-          <a href={saleEvidenceDownloadUrl(saleId, invoice.id, false)} download><bdi>{invoice.filename}</bdi></a>
+          <a href={downloadUrl(invoice)} download><bdi>{invoice.filename}</bdi></a>
         </dd></div>}
       </dl>
       {onRevoke && <details className="commercial-revocation">
@@ -39,7 +40,8 @@ export function CommercialApprovalPanel({ saleId, submission, language, onApprov
         }}>
           <label>{d.revokeReason}<textarea name="revoke_approval_reason" style={fieldStyle} dir="auto" rows={3}
             maxLength={500} required value={reason} onChange={event => setReason(event.target.value)} disabled={busy} /></label>
-          <Button type="submit" disabled={busy || !reason.trim()}>{d.confirmRevokeApproval}</Button>
+          <Button type="submit" disabled={busy || !reason.trim()}>
+            {domain === "purchases" ? d.confirmRevokePurchaseApproval : d.confirmRevokeApproval}</Button>
         </form>
       </details>}
     </> : invoices.length === 0 ? <p>{d.approvalNeedsInvoice}</p> :
@@ -52,11 +54,11 @@ export function CommercialApprovalPanel({ saleId, submission, language, onApprov
           {invoices.length > 1 && <option value="">{d.selectApprovalInvoice}</option>}
           {invoices.map(file => <option key={file.id} value={file.id}>{file.filename}</option>)}
         </select></label>
-        {invoice && <a href={saleEvidenceDownloadUrl(saleId, invoice.id, false)} download
+        {invoice && <a href={downloadUrl(invoice)} download
           aria-label={d.downloadEvidence + " " + invoice.filename}>{d.downloadEvidence}</a>}
         <label className="commercial-approval-check"><input type="checkbox" name="invoice_matches" value="yes"
-          required disabled={busy || !invoice} />{d.confirmInvoiceMatches}</label>
-        <Button type="submit" disabled={busy || !invoice}>{d.approveSale}</Button>
+          required disabled={busy || !invoice} />{domain === "purchases" ? d.confirmPurchaseInvoiceMatches : d.confirmInvoiceMatches}</label>
+        <Button type="submit" disabled={busy || !invoice}>{domain === "purchases" ? d.approvePurchase : d.approveSale}</Button>
       </form>}
   </section>;
 }

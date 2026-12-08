@@ -30,6 +30,7 @@ _ADDITIVE_PERMISSION_SEEDS = {
     ("security", "0022_sale_warehouse_handover_permission"): {"sales.warehousecheck.confirm_handover"},
     ("security", "0023_purchase_submission_permission"): {"purchases.document.submit"},
     ("security", "0024_purchase_review_permissions"): {"purchases.document.assign_review", "purchases.document.review"},
+    ("security", "0025_purchase_approval_permission"): {"purchases.document.approve"},
 }
 
 

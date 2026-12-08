@@ -164,7 +164,9 @@ def return_purchase_for_correction(purchase_id, *, version, assignment_id, reaso
         assignment=assignment, submitted_by_id=purchase.submitted_by_id, submitted_at=purchase.submitted_at,
         reason=reason.strip(), submitted_snapshot=json.loads(canonical_json_bytes(_commercial_snapshot(purchase))),
     )
-    if not Purchase.objects.all()._return_review_version(pk=purchase.pk, version=version):
+    if not Purchase.objects.all()._transition_review_version(
+        pk=purchase.pk, version=version, expected_status=PurchaseStatus.SUBMITTED, new_status=PurchaseStatus.RETURNED,
+    ):
         raise PurchaseReviewConflict("The review changed. Reload the assigned purchase before returning it.")
     before = {"status": purchase.status, "assignment_id": assignment.pk, "submitted_version": version}
     record_audit_event(

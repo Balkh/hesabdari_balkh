@@ -3,6 +3,7 @@ import json
 
 from django.db import transaction
 
+from core.draft_inputs import INVOICE_MATCHED
 from security.audit_chain import canonical_json_bytes
 from security.authorization import has_live_unscoped_grant
 from security.mfa_policy import is_active_gm_holder
@@ -16,7 +17,6 @@ from .services import SaleReviewConflict, SaleReviewForbidden, SalesValidationEr
 APPROVAL_PERMISSION = "sales.document.approve"
 APPROVE_OPERATION = "sales.document.commercial.approve"
 REVOKE_APPROVAL_OPERATION = "sales.document.commercial.revoke_approval"
-INVOICE_MATCHED = "MATCHED"
 
 
 def _locked_version(sale_id, *, version, expected_status, actor):

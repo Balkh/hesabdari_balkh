@@ -5,7 +5,7 @@ from documents.draft_form_views import draft_form_views
 from documents.models import DraftFormKind
 from security.operation_registry import BINDING_TARGET_PURCHASE
 
-from . import evidence_views, landed_cost_views, review_views
+from . import approval_views, evidence_views, landed_cost_views, review_views
 from .draft_inputs import PurchaseDraftInput, PurchaseDraftPatch, edit_purchase_draft, purchase_draft_edit_fields
 from .models import Purchase, PurchaseStatus
 from .review import purchase_review_version
@@ -16,7 +16,7 @@ draft_collection, draft_detail = draft_document_views(
     target_kind=BINDING_TARGET_PURCHASE, date_field="purchase_date", party_field="supplier",
     detail_fields=("delivery_mode",), create=create_purchase, create_input=PurchaseDraftInput,
     update=edit_purchase_draft, update_input=PurchaseDraftPatch, edit_fields=purchase_draft_edit_fields,
-    submitted_statuses=(PurchaseStatus.SUBMITTED,), review_version=purchase_review_version,
+    submitted_statuses=(PurchaseStatus.SUBMITTED, PurchaseStatus.APPROVED), review_version=purchase_review_version,
     review_fields=purchase_draft_edit_fields, submitted_details=review_views.purchase_submission_details,
     correction_status=PurchaseStatus.RETURNED, return_details=review_views.purchase_return_details,
 )
@@ -35,6 +35,9 @@ urlpatterns = [
     path("drafts/<int:pk>/submit/", review_views.submit, name="purchase-submit-for-review"),
     path("submitted/", review_views.submitted_purchases, name="submitted-purchases"),
     path("submitted/<int:pk>/assign-review/", review_views.assign_review, name="purchase-review-assign"),
+    path("submitted/<int:pk>/approve/", approval_views.approve, name="purchase-commercial-approve"),
+    path("approved/", approval_views.approved_purchases, name="commercially-approved-purchases"),
+    path("approved/<int:pk>/revoke/", approval_views.revoke, name="purchase-commercial-revoke"),
     path("submitted/<int:pk>/invoices/", evidence_views.attach_invoice, name="purchase-invoice-attach"),
     path("submitted/<int:pk>/invoices/<int:evidence_id>/", evidence_views.download_invoice, name="purchase-invoice-download"),
     path("submitted/<int:pk>/receipts/", evidence_views.attach_receipt, name="purchase-receipt-attach"),

@@ -3,6 +3,7 @@ from django.db.models import Case, Exists, OuterRef, Subquery, Value, When
 from rest_framework import status
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import api_view, authentication_classes, parser_classes, permission_classes
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.parsers import JSONParser
 from rest_framework.response import Response
 
@@ -13,9 +14,10 @@ from security.master_visibility import deny_scope, keeper_limited
 from security.operation_registry import BINDING_TARGET_PURCHASE, COLLECTION, OBJECT, OperationSpec, TARGET_URL_KWARG, erp_operations
 from security.permissions import HasErpOperation, IsAuthenticatedForERP, IsGMWithVerifiedMFA, RequireStrictRBAC
 
+from .approval import APPROVE_OPERATION, REVOKE_APPROVAL_OPERATION, active_purchase_approval
 from .draft_inputs import purchase_draft_edit_fields
 from .evidence import INVOICE_ATTACHED, PENDING_EVIDENCE, REQUIRED_PURCHASE_EVIDENCE, purchase_evidence
-from .models import Purchase, PurchaseEvidence, PurchaseReviewAssignment, PurchaseReviewReturn, PurchaseStatus
+from .models import Purchase, PurchaseApprovalRevocation, PurchaseEvidence, PurchaseReviewAssignment, PurchaseReviewReturn, PurchaseStatus
 from .review import (
     ASSIGN_REVIEW_OPERATION, ASSIGN_REVIEW_PERMISSION, RETURN_OPERATION, REVIEW_PERMISSION,
     assign_purchase_reviewer, can_review_purchase,
@@ -37,8 +39,9 @@ def _assignment_details(assignment):
 
 
 def purchase_submission_details(request, purchase, *, assignment=None):
-    can_attach = assignment is None and can_submit_purchase(request.user)
-    evidence = purchase_evidence(purchase, can_access_files=can_attach or assignment is not None)
+    can_read = assignment is not None or can_submit_purchase(request.user)
+    can_attach = assignment is None and can_read and purchase.status == PurchaseStatus.SUBMITTED
+    evidence = purchase_evidence(purchase, can_access_files=can_read)
     details = {
         "version": purchase.submitted_version,
         "submitted_at": purchase.submitted_at,
@@ -47,13 +50,28 @@ def purchase_submission_details(request, purchase, *, assignment=None):
         "freight": str(purchase.freight), "total": str(purchase.total),
         "evidence_state": evidence["state"],
         "evidence": evidence,
+        "can_read_evidence": can_read,
         "can_attach_evidence": can_attach,
     }
     if assignment is not None:
         details["assignment"] = _assignment_details(assignment)
-    elif (IsGMWithVerifiedMFA().has_permission(request, None)
-          and HasErpOperation.allows_projection_for_operation(request, ASSIGN_REVIEW_OPERATION)):
-        details["assign_review"] = {"current": _assignment_details(current_purchase_review_assignment(purchase))}
+    else:
+        is_gm = IsGMWithVerifiedMFA().has_permission(request, None)
+        if purchase.status == PurchaseStatus.SUBMITTED and is_gm:
+            if HasErpOperation.allows_projection_for_operation(request, ASSIGN_REVIEW_OPERATION):
+                details["assign_review"] = {"current": _assignment_details(current_purchase_review_assignment(purchase))}
+            if can_read and HasErpOperation.allows_projection_for_operation(request, APPROVE_OPERATION):
+                details["can_approve"] = True
+        elif purchase.status == PurchaseStatus.APPROVED:
+            approval = active_purchase_approval(purchase)
+            if approval is None:
+                raise PermissionDenied("The approved purchase version is unavailable.")
+            details["approval"] = {
+                "id": approval.pk, "approved_at": approval.approved_at,
+                "approved_by": approval.approved_by.get_username(), "invoice_id": approval.invoice_id,
+            }
+            if is_gm and HasErpOperation.allows_projection_for_operation(request, REVOKE_APPROVAL_OPERATION):
+                details["can_revoke_approval"] = True
     return details
 
 
@@ -61,17 +79,24 @@ def purchase_return_details(request, purchase):
     returned = PurchaseReviewReturn.objects.filter(assignment__purchase=purchase).select_related(
         "assignment__reviewer",
     ).defer("submitted_snapshot").order_by("-id").first()
-    if returned is None:
+    revoked = PurchaseApprovalRevocation.objects.filter(approval__purchase=purchase).select_related(
+        "approval", "revoked_by",
+    ).defer("approval__submitted_snapshot").order_by("-id").first()
+    if revoked is not None and (returned is None or revoked.revoked_at >= returned.returned_at):
+        details = {"version": revoked.approval.version, "reviewer": revoked.revoked_by.get_username(),
+                   "returned_at": revoked.revoked_at, "reason": revoked.reason, "approval_revoked": True}
+    elif returned is not None:
+        details = {"version": returned.assignment.version, "reviewer": returned.assignment.reviewer.get_username(),
+                   "returned_at": returned.returned_at, "reason": returned.reason}
+    else:
         return None
-    version = returned.assignment.version
-    return {
-        "version": version, "reviewer": returned.assignment.reviewer.get_username(),
-        "returned_at": returned.returned_at, "reason": returned.reason,
-        "evidence": purchase_evidence(purchase, can_access_files=can_submit_purchase(request.user), version=version),
-    }
+    details["evidence"] = purchase_evidence(
+        purchase, can_access_files=can_submit_purchase(request.user), version=details["version"],
+    )
+    return details
 
 
-def _review_queue(request, rows):
+def purchase_review_queue_page(request, rows, *, date="submitted_at"):
     invoices = PurchaseEvidence.objects.filter(
         purchase_id=OuterRef("pk"), version=OuterRef("submitted_version"), kind=REQUIRED_PURCHASE_EVIDENCE,
     )
@@ -79,7 +104,7 @@ def _review_queue(request, rows):
         When(Exists(invoices), then=Value(INVOICE_ATTACHED)), default=Value(PENDING_EVIDENCE),
     ))
     return document_register_page(request, rows, date_field="purchase_date", party_field="supplier",
-                                  order=("-submitted_at", "-pk"), extra_fields=("submitted_at", "evidence_state"))
+                                  order=(f"-{date}", "-pk"), extra_fields=(date, "evidence_state"))
 
 
 def _assigned_reference_labels(purchase):
@@ -128,7 +153,7 @@ def submit(request, pk):
 def submitted_purchases(request):
     if keeper_limited(request.user):
         deny_scope(request, "KEEPER_PURCHASE_REVIEW_RESTRICTED")
-    return _review_queue(request, Purchase.objects.filter(status=PurchaseStatus.SUBMITTED))
+    return purchase_review_queue_page(request, Purchase.objects.filter(status=PurchaseStatus.SUBMITTED))
 
 
 @erp_operations(POST=OperationSpec(
@@ -164,7 +189,7 @@ def assigned_purchases(request):
     rows = Purchase.objects.filter(status=PurchaseStatus.SUBMITTED).alias(
         active_reviewer_id=Subquery(latest.values("reviewer_id")[:1]),
     ).filter(active_reviewer_id=request.user.pk)
-    return _review_queue(request, rows)
+    return purchase_review_queue_page(request, rows)
 
 
 @erp_operations(GET=OperationSpec(

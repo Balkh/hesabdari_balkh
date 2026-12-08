@@ -76,6 +76,11 @@ async function chooseDraftReference(label, option) {
 async function waitText(text) {
   await until(() => evaluate('document.body.innerText.includes(' + literal(text) + ')'), text);
 }
+async function openDocumentWorkspace(name) {
+  await clickText(name);
+  await until(() => evaluate('document.querySelector(".draft-heading h2")?.textContent.trim() === ' + literal(name)),
+    name + ' workspace');
+}
 async function screenshot(name) {
   const r = await call('Page.captureScreenshot', { format: 'png' });
   await writeFile(join(evidence, name + '.png'), Buffer.from(r.data, 'base64'));
@@ -327,7 +332,7 @@ try {
   await screenshot('warehouses-fa');
   await clickText('English');
   console.log('REAL MASTER BROWSER PASS: product reference selectors and exact decimal editing, warehouse lifecycle, RTL/LTR.');
-  await clickText('Purchases');
+  await openDocumentWorkspace('Purchases');
   await clickText('New form');
   await fill('input[name="purchase_date"]', '2026-01-15');
   await fill('textarea[name="description"]', 'Incomplete browser purchase');
@@ -407,7 +412,7 @@ try {
   console.log('REAL PURCHASE SUBMISSION PASS: exact draft, read-only review and pending evidence on mobile.');
   console.log('REAL PURCHASE INVOICE PASS: optional receipt leaves the invoice pending; both files download exactly on mobile Dari.');
 
-  await clickText('Sales');
+  await openDocumentWorkspace('Sales');
   await clickText('New form');
   await fill('input[name="sale_date"]', '2026-01-15');
   await selectValue('select[name="channel"]', 'RETAIL');
@@ -570,7 +575,7 @@ try {
 
   await clickText('Sign out');
   await login('browser-gm');
-  await clickText('Purchases');
+  await openDocumentWorkspace('Purchases');
   await clickText('Submitted for review');
   await waitText(purchaseNumber);
   await clickText('Open document');
@@ -578,7 +583,7 @@ try {
   await fill('textarea[name="reason"]', 'Check the supplier invoice');
   await clickText('Assign review');
   await waitText('Review assignment saved.');
-  await clickText('Sales');
+  await openDocumentWorkspace('Sales');
   await clickText('Submitted for review');
   await fill('input[name="jalali_from"]', '1406/01/01');
   await clickText('Search');
@@ -672,7 +677,7 @@ try {
   await clickText('English');
   await clickText('Sign out');
   await login('browser-accountant');
-  await clickText('Purchases');
+  await openDocumentWorkspace('Purchases');
   await clickText('Draft documents');
   await waitText('Returned for correction');
   await clickText('Open document');
@@ -699,9 +704,17 @@ try {
   assert.match(revisedPurchaseVersion, /^[0-9a-f]{64}$/);
   assert.notEqual(revisedPurchaseVersion, originalPurchaseVersion);
   console.log('REAL PURCHASE CORRECTION PASS: assigned return, Dari history, corrected quantity, and a new version awaiting its invoice.');
+  const correctedPurchaseInvoiceName = 'فاکتور خرید اصلاح شده.pdf';
+  const correctedPurchaseInvoicePath = join(profile, correctedPurchaseInvoiceName);
+  const correctedPurchaseInvoiceBytes = fixtureInvoice(purchaseNumber + ' corrected');
+  await writeFile(correctedPurchaseInvoicePath, correctedPurchaseInvoiceBytes);
+  await chooseFixtureInvoice(correctedPurchaseInvoicePath);
+  await clickText('پیوست مدرک');
+  await waitText(correctedPurchaseInvoiceName);
+  await waitText('فاکتور پیوست شد');
   await call('Emulation.clearDeviceMetricsOverride');
   await clickText('English');
-  await clickText('Sales');
+  await openDocumentWorkspace('Sales');
   await clickText('Draft documents');
   await waitText('Returned for correction');
   await clickText('Open document');
@@ -729,7 +742,43 @@ try {
   await clickText('English');
   await clickText('Sign out');
   await login('browser-gm');
-  await clickText('Sales');
+  await openDocumentWorkspace('Purchases');
+  await clickText('Submitted for review');
+  await waitText(purchaseNumber);
+  await clickText('Open document');
+  await waitText('Approve this purchase version');
+  await waitText(correctedPurchaseInvoiceName);
+  assert.equal(await evaluate('document.querySelector(\'input[name="invoice_matches"]\').validity.valueMissing'), true);
+  await evaluate('document.querySelector(\'input[name="invoice_matches"]\').click()');
+  await clickText('Approve this purchase version');
+  await waitText('Commercial approval recorded.');
+  await until(() => evaluate('document.querySelector(".commercial-approval")?.dataset.approved === "true"'),
+    'approved purchase dossier');
+  assert.equal(await evaluate('Boolean(document.querySelector(\'input[type="file"]\'))'), false);
+  assert.equal(await evaluate('document.querySelector(\'.draft-stages button[aria-pressed="true"]\').textContent.trim()'),
+    'Approved purchases');
+  await call('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: purchaseReviewDownloads });
+  await evaluate('document.querySelector(".commercial-approval-facts a").click()');
+  const confirmedPurchaseInvoice = await until(() =>
+    readFile(join(purchaseReviewDownloads, correctedPurchaseInvoiceName)), 'approved purchase invoice download');
+  assert.deepEqual(confirmedPurchaseInvoice, correctedPurchaseInvoiceBytes);
+  await clickText('دری');
+  await call('Emulation.setDeviceMetricsOverride', { width: 360, height: 800, deviceScaleFactor: 1, mobile: false });
+  await until(() => evaluate('document.documentElement.scrollWidth <= innerWidth'), 'purchase approval fits narrow Dari screens');
+  await evaluate('document.querySelector(".commercial-approval").scrollIntoView({block:"center"})');
+  await screenshot('purchase-commercial-approved-mobile-dari');
+  await evaluate('document.querySelector(".commercial-revocation summary").click()');
+  const revokePurchaseReason = 'شرایط حمل خرید باید بازبینی شود.';
+  await fill('textarea[name="revoke_approval_reason"]', revokePurchaseReason);
+  await clickText('لغو تأیید و بازگرداندن خرید');
+  await waitText('آخرین لغو تأیید');
+  await waitText(revokePurchaseReason);
+  await until(() => evaluate('document.querySelector(\'textarea[name="description"]\')?.closest("fieldset")?.disabled === false'),
+    'the revoked purchase is editable again');
+  console.log('REAL PURCHASE APPROVAL PASS: exact supplier invoice alone, verified GM, mobile Dari, and revocation history.');
+  await call('Emulation.clearDeviceMetricsOverride');
+  await clickText('English');
+  await openDocumentWorkspace('Sales');
   await clickText('Submitted for review');
   await clickText('Open document');
   await waitText('Attach this version’s invoice before approving it.');
@@ -776,7 +825,7 @@ try {
   await clickText('English');
   await clickText('Sign out');
   await login('browser-accountant');
-  await clickText('Sales');
+  await openDocumentWorkspace('Sales');
   await clickText('Approved sales');
   await clickText('Open document');
   await waitText('Allocate warehouses and post');

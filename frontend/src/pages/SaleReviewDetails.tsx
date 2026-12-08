@@ -86,7 +86,8 @@ export function SaleReviewDetails({ document, submission, values, language, onSo
     </div>
     <CommercialApprovalPanel key={submission.approval ? `approved:${submission.approval.id}` :
       `choose-invoice:${submission.evidence.files[0]?.id ?? "empty"}`}
-      saleId={document.id} submission={submission} language={language} busy={busy} onApprove={onApprove} onRevoke={onRevoke} />
+      domain="sales" downloadUrl={file => saleEvidenceDownloadUrl(document.id, file.id, false)}
+      submission={submission} language={language} busy={busy} onApprove={onApprove} onRevoke={onRevoke} />
     {onPost && <SalePostingEditor language={language} lines={lines} references={document.references} busy={busy} onPost={onPost} />}
     {submission.posting && <SalePostingReceipt language={language} lines={lines} references={document.references}
       posting={submission.posting} />}

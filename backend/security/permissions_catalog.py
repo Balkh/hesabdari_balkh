@@ -1155,6 +1155,16 @@ SECURITY_PERMISSION_CATALOG: Tuple[Dict[str, object], ...] = (
         "status": 'SERVICE',
     },
     {
+        "key": 'purchases.document.approve',
+        "domain": 'purchases',
+        "resource": 'document',
+        "action": 'approve',
+        "description": 'GM commercially approves a submitted purchase version and its supplier invoice',
+        "is_sensitive": False,
+        "scope_policy": 'NONE',
+        "status": 'ENDPOINT',
+    },
+    {
         "key": 'purchases.document.assign_review',
         "domain": 'purchases',
         "resource": 'document',
@@ -1878,6 +1888,7 @@ GM_SEED_PERMISSION_KEYS: Tuple[str, ...] = (
     'products.product.edit',
     'products.product.export',
     'products.product.view',
+    'purchases.document.approve',
     'purchases.document.assign_review',
     'purchases.document.cancel',
     'purchases.document.create',
@@ -2109,19 +2120,19 @@ ROLE_SEEDS: Tuple[Tuple[str, str, str, str, Tuple[str, ...]], ...] = (
 
 # §15.4 exact totals enforced by validate_catalog().
 EXPECTED_CATALOG_TOTALS = {
-    "keys": 169,
+    "keys": 170,
     "domains": 20,
-    "scope_NONE": 147,
+    "scope_NONE": 148,
     "scope_WAREHOUSE_REQUIRED": 11,
     "scope_OBJECT_REQUIRED": 2,
     "scope_UNRESOLVED": 9,
-    "status_ENDPOINT": 19,
+    "status_ENDPOINT": 20,
     "status_SERVICE": 53,
     "status_MATRIX": 88,
     "status_RESERVED": 9,
     "status_UNRESOLVED": 0,
     "sensitive": 32,
-    "seed_GM": 160,
+    "seed_GM": 161,
     "seed_ACCOUNTANT": 103,
     "seed_WAREHOUSE_KEEPER": 12,
 }

@@ -2,10 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { ApiRequestError, invalidResponse } from "../services/api";
 import {
-  approveCommercialSale, assignDocumentReview, attachPurchaseEvidence, attachSaleEvidence, completeDraftForm, editDraftDocument, getApprovedSales,
+  approveCommercialDocument, assignDocumentReview, attachPurchaseEvidence, attachSaleEvidence, completeDraftForm, editDraftDocument, getApprovedDocuments,
   getAssignedDocument, getAssignedDocuments,
   getDraftDocument, getDraftDocuments, getDraftForm, getDraftForms, getPostedSales, getSubmittedDocuments, postApprovedSale,
-  returnDocumentReview, revokeCommercialSaleApproval, documentEvidenceLimits, purchaseEvidenceDownloadUrl, saleEvidenceDownloadUrl,
+  returnDocumentReview, revokeCommercialDocumentApproval, documentEvidenceLimits, purchaseEvidenceDownloadUrl, saleEvidenceDownloadUrl,
   saveDraftForm, submitDraftForReview,
 } from "../services/draftApi";
 import type { DocumentFilters, DraftDomain, DraftDocument, PostingAllocation, DocumentEvidenceKind, SavedForm } from "../services/draftApi";
@@ -19,6 +19,7 @@ import { SaleReviewDetails } from "./SaleReviewDetails";
 import { EvidenceStatus, DocumentEvidencePanel } from "./DocumentEvidencePanel";
 import { ReviewAssignmentPanel } from "./ReviewAssignmentPanel";
 import { ReviewReturnAction } from "./ReviewReturnAction";
+import { CommercialApprovalPanel } from "./CommercialApprovalPanel";
 import { displayDraftDate, draftChanges, draftIsComplete, draftPayload, readDraftValues } from "./draftForm";
 import type { DraftValues } from "./draftForm";
 
@@ -96,7 +97,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
       const filters = { page, page_size: size, ...query };
       const requests = {
         submitted: () => assignedOnly ? getAssignedDocuments(domain, filters, signal) : getSubmittedDocuments(domain, filters, signal),
-        approved: getApprovedSales,
+        approved: () => getApprovedDocuments(domain, filters, signal),
         posted: getPostedSales,
         documents: () => getDraftDocuments(domain, filters, signal),
       };
@@ -205,7 +206,9 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
       else if (error instanceof ApiRequestError && error.status === 409) {
         setNotice(["sale_review_conflict", "purchase_review_conflict"].includes(error.code) ? "reviewConflict" : "conflict");
       }
-      else if (error instanceof ApiRequestError && error.code === "sale_evidence_unavailable") setNotice("approvalInvalid");
+      else if (error instanceof ApiRequestError && ["sale_evidence_unavailable", "purchase_invoice_unavailable"].includes(error.code)) {
+        setNotice("approvalInvalid");
+      }
       else setNotice("uncertain");
     } finally {
       mutationRequest.current = null;
@@ -342,7 +345,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
     }, "evidenceInvalid");
   }
 
-  async function openAfterSaleDecision(id: number, next: "approved" | "documents" | "posted",
+  async function openAfterDecision(id: number, next: "approved" | "documents" | "posted",
     notice: "approvalSaved" | "approvalRevoked" | "postingSaved", signal: AbortSignal) {
     if (signal.aborted) return;
     closeEditor();
@@ -350,29 +353,31 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
     else selectTab(next);
     setNotice(notice);
     try {
-      const latest = await getDraftDocument("sales", id, signal);
+      const latest = await getDraftDocument(domain, id, signal);
       if (!signal.aborted) setEditor(documentPanel(latest));
     } catch { /* The refreshed register is still available after the decision. */ }
   }
 
   function approveVersion(invoiceId: number) {
     if (panel?.kind !== "document" || assignedOnly) return;
-    const { id, submission } = panel.document;
+    const { id, submission: sale, purchase_submission: purchase } = panel.document;
+    const submission = domain === "sales" ? sale : purchase;
     if (!submission?.can_approve) return;
-    void mutate(JSON.stringify(["commercial-approve", id, submission.version, invoiceId]), async (key, signal) => {
-      await approveCommercialSale(id, submission.version, invoiceId, key, signal);
-      await openAfterSaleDecision(id, "approved", "approvalSaved", signal);
+    void mutate(JSON.stringify([domain, "commercial-approve", id, submission.version, invoiceId]), async (key, signal) => {
+      await approveCommercialDocument(domain, id, submission.version, invoiceId, key, signal);
+      await openAfterDecision(id, "approved", "approvalSaved", signal);
     }, "approvalInvalid");
   }
 
   function revokeApproval(reason: string) {
     if (panel?.kind !== "document" || assignedOnly) return;
-    const { id, submission } = panel.document;
+    const { id, submission: sale, purchase_submission: purchase } = panel.document;
+    const submission = domain === "sales" ? sale : purchase;
     if (!submission?.approval || !submission.can_revoke_approval) return;
     const payload = { version: submission.version, approval_id: submission.approval.id, reason };
-    void mutate(JSON.stringify(["commercial-revoke", id, payload]), async (key, signal) => {
-      await revokeCommercialSaleApproval(id, payload, key, signal);
-      await openAfterSaleDecision(id, "documents", "approvalRevoked", signal);
+    void mutate(JSON.stringify([domain, "commercial-revoke", id, payload]), async (key, signal) => {
+      await revokeCommercialDocumentApproval(domain, id, payload, key, signal);
+      await openAfterDecision(id, "documents", "approvalRevoked", signal);
     }, "revokeInvalid");
   }
 
@@ -383,7 +388,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
     const payload = { version: submission.version, approval_id: submission.approval.id, allocations };
     void mutate(JSON.stringify(["financial-post", id, payload]), async (key, signal) => {
       await postApprovedSale(id, payload, key, signal);
-      await openAfterSaleDecision(id, "posted", "postingSaved", signal);
+      await openAfterDecision(id, "posted", "postingSaved", signal);
     }, "postingInvalid");
   }
 
@@ -391,7 +396,8 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
   const noticeText = notice === "denied" ? t.denied : notice === "unavailable" ? t.unavailable :
     notice === "uncertain" ? t.partyUncertain : notice === "noChange" ? t.partyNoChange :
     domain === "purchases" && notice === "returnSaved" ? d.purchaseReturnSaved :
-    domain === "purchases" && notice === "resubmittedSuccess" ? d.purchaseResubmitted : notice && d[notice];
+    domain === "purchases" && notice === "resubmittedSuccess" ? d.purchaseResubmitted :
+    domain === "purchases" && notice === "approvalInvalid" ? d.purchaseApprovalInvalid : notice && d[notice];
   const success = notice === "saved" || notice === "completed" || notice === "edited" ||
     notice === "submittedSuccess" || notice === "purchaseSubmitted" || notice === "resubmittedSuccess" || notice === "noChange" ||
     notice === "assignmentSaved" || notice === "returnSaved" || notice === "evidenceSaved" ||
@@ -404,8 +410,9 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
   const returned = document?.returned_review;
   const stages = [
     { id: "forms", label: d.forms }, { id: "documents", label: d.documents }, { id: "submitted", label: d.submitted },
+    { id: "approved", label: domain === "sales" ? d.approvedSales : d.approvedPurchases },
     ...(domain === "sales" ? [
-      { id: "approved", label: d.approvedSales }, { id: "posted", label: d.postedSales },
+      { id: "posted", label: d.postedSales },
     ] as const : []),
   ] as const;
   const count = list && list !== "error" ? new Intl.NumberFormat(language === "fa" ? "fa-AF" : "en").format(list.value.count) : null;
@@ -548,6 +555,13 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
         evidence={purchaseSubmission.evidence} language={language} busy={busy}
         downloadUrl={file => purchaseEvidenceDownloadUrl(document.id, file, assignedOnly)}
         onAttach={purchaseSubmission.can_attach_evidence ? attachEvidence : undefined} />}
+      {document && purchaseSubmission && <CommercialApprovalPanel domain="purchases"
+        key={purchaseSubmission.approval ? `approved:${purchaseSubmission.approval.id}` :
+          `invoice:${purchaseSubmission.version}:${purchaseSubmission.evidence.files[0]?.id ?? "empty"}`}
+        downloadUrl={file => purchaseEvidenceDownloadUrl(document.id, file, false)}
+        submission={purchaseSubmission} language={language} busy={busy}
+        onApprove={purchaseSubmission.can_approve ? approveVersion : undefined}
+        onRevoke={purchaseSubmission.can_revoke_approval ? revokeApproval : undefined} />}
       {panel.values && (document && submission ?
         <SaleReviewDetails key={submission.version} document={document} submission={submission} values={panel.values} language={language}
           onAssign={assignedOnly ? undefined : assignReviewer} onReturn={assignedOnly ? returnForCorrection : undefined}

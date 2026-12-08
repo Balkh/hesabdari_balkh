@@ -28,8 +28,8 @@ from parties.services import create_party
 from party_ledger.models import PartyLedgerAttribution
 from products.services import create_product
 from purchases.models import (
-    Purchase, PurchaseDeliveryMode, PurchaseEvidence, PurchaseEvidenceKind, PurchaseLine, PurchaseReviewAssignment,
-    PurchaseReviewReturn, PurchaseStatus,
+    Purchase, PurchaseApprovalRevocation, PurchaseCommercialApproval, PurchaseDeliveryMode, PurchaseEvidence,
+    PurchaseEvidenceKind, PurchaseLine, PurchaseReviewAssignment, PurchaseReviewReturn, PurchaseStatus,
 )
 from purchases.services import PurchaseValidationError, create_purchase, post_purchase
 from sales.models import (
@@ -564,6 +564,98 @@ class DraftDocumentApiTests(TestCase):
         self.assertEqual(reviewer.get(assigned).data["submission"]["evidence"]["files"], [])
         self.assertEqual(reviewer.get(assigned + invoice).status_code, 403)
         self.assertEqual(tuple(model.objects.count() for model in finance), before)
+        self.assertTrue(verify_audit_chain()["valid"])
+
+    def test_purchase_commercial_approval_binds_supplier_invoice_and_can_be_revoked_before_posting(self):
+        writer, author = self.session("purchase-approval-writer", "ACCOUNTANT")
+        gm, manager, gm_session = self.gm_session("purchase-approval-gm")
+        grant = Permission.objects.get(key="purchases.document.approve")
+        UserPermissionOverride.objects.create(user=author, permission=grant, effect="ALLOW")
+        draft = f"/api/v1/purchases/drafts/{self.purchase.pk}/"
+        submitted = f"/api/v1/purchases/submitted/{self.purchase.pk}/"
+        approved_queue = "/api/v1/purchases/approved/"
+        revoke = f"{approved_queue}{self.purchase.pk}/revoke/"
+
+        def send(client, url, payload, token):
+            return client.post(url, payload, format="json", HTTP_IDEMPOTENCY_KEY=token)
+
+        version = writer.get(draft).data["review_version"]
+        self.assertEqual(send(writer, draft + "submit/", {"version": version}, "approval-submit").status_code, 200)
+        receipt_bytes = b"%PDF-1.4\n1 0 obj\n(Receipt only)\nendobj\n%%EOF\n"
+        invoice_bytes = b"%PDF-1.4\n1 0 obj\n(Supplier invoice)\nendobj\n%%EOF\n"
+
+        def attach(path, name, file_bytes):
+            response = writer.post(submitted + path, {
+                "version": version, "file": SimpleUploadedFile(name, file_bytes),
+            }, format="multipart")
+            self.assertEqual(response.status_code, 200, response.data)
+            return response.data["id"]
+
+        payload = {"version": version, "invoice_id": attach("receipts/", "receipt.pdf", receipt_bytes),
+                   "invoice_check": "MATCHED"}
+        approval_path = submitted + "approve/"
+        self.assertEqual(send(writer, approval_path, payload, "deny-employee").status_code, 403)
+        self.assertEqual(send(gm, approval_path, payload, "deny-unverified").status_code, 403)
+        gm_session.mfa_verified_at = timezone.now()
+        gm_session.save(update_fields=["mfa_verified_at"])
+        self.assertTrue(gm.get(draft).data["submission"]["can_approve"])
+        self.assertEqual(send(gm, approval_path, payload, "receipt-required-invoice").status_code, 400)
+        invoice_id = attach("invoices/", "supplier-invoice.pdf", invoice_bytes)
+        payload["invoice_id"] = invoice_id
+        self.assertEqual(send(gm, approval_path, {**payload, "invoice_check": "UNCHECKED"}, "unchecked").status_code, 400)
+        self.assertEqual(send(gm, approval_path, {**payload, "version": "0" * 64}, "obsolete").status_code, 409)
+        PurchaseEvidence._base_manager.filter(pk=invoice_id).update(content=b"x" * len(invoice_bytes))
+        self.assertEqual(send(gm, approval_path, payload, "corrupt-invoice").status_code, 503)
+        PurchaseEvidence._base_manager.filter(pk=invoice_id).update(content=invoice_bytes)
+        with patch("purchases.approval.record_audit_event", side_effect=RuntimeError("fixture approval rollback")):
+            self.assertEqual(send(gm, approval_path, payload, "approve-version").status_code, 500)
+        self.assertFalse(PurchaseCommercialApproval.objects.exists())
+        self.assertEqual(writer.get(draft).data["status"], "SUBMITTED")
+        ledger_models = (JournalEntry, StockMovement, PartyLedgerAttribution)
+        before = tuple(model.objects.count() for model in ledger_models)
+        for _ in range(2):
+            self.assertEqual(send(gm, approval_path, payload, "approve-version").status_code, 200)
+        approval = PurchaseCommercialApproval.objects.get()
+        self.assertEqual((approval.purchase_id, approval.approved_by, approval.invoice_id, approval.version),
+                         (self.purchase.pk, manager, invoice_id, version))
+        self.assertEqual(approval.submitted_snapshot["status"], PurchaseStatus.SUBMITTED)
+        self.assertEqual(approval.submitted_snapshot["submitted_version"], version)
+        self.assertEqual(AuditEvent.objects.get(entity="PurchaseCommercialApproval").new_state["invoice_sha256"],
+                         hashlib.sha256(invoice_bytes).hexdigest())
+        with self.assertRaises(PostedImmutabilityError):
+            approval.delete()
+        self.assertEqual(send(gm, approval_path, payload, "double-approve").status_code, 409)
+        self.assertEqual(gm.get(approved_queue).data["results"][0]["status"], PurchaseStatus.APPROVED)
+        self.assertEqual(writer.get("/api/v1/purchases/submitted/").data["count"], 0)
+        details = gm.get(draft).data
+        self.assertEqual(details["submission"]["approval"]["invoice_id"], invoice_id)
+        self.assertTrue(details["submission"]["can_revoke_approval"])
+        self.assertFalse(details["submission"]["can_attach_evidence"])
+        self.assertNotIn("edit_fields", details)
+        self.assertEqual(writer.get(f"{submitted}invoices/{invoice_id}/").content, invoice_bytes)
+        self.purchase.refresh_from_db()
+        with self.assertRaises(PurchaseValidationError):
+            post_purchase(purchase=self.purchase, user=author)
+
+        revocation_payload = {"version": version, "approval_id": approval.pk, "reason": "Verify the freight terms"}
+        self.assertEqual(send(writer, revoke, revocation_payload, "deny-employee-revoke").status_code, 403)
+        self.assertEqual(send(gm, revoke, {**revocation_payload, "approval_id": approval.pk + 1}, "stale-revoke").status_code, 409)
+        self.assertEqual(send(gm, revoke, revocation_payload, "revoke-approved-purchase").status_code, 200)
+        revocation = PurchaseApprovalRevocation.objects.get(approval=approval)
+        self.assertEqual((revocation.revoked_by, revocation.reason), (manager, revocation_payload["reason"]))
+        returned = writer.get(draft).data
+        self.assertEqual(returned["status"], PurchaseStatus.RETURNED)
+        self.assertTrue(returned["returned_review"]["approval_revoked"])
+        self.assertEqual(returned["returned_review"]["reason"], revocation.reason)
+        self.assertEqual(send(writer, draft + "submit/", {"version": returned["review_version"]},
+                              "resubmit-revoked-purchase").status_code, 200)
+        new = writer.get(draft).data
+        self.assertEqual(new["submission"]["evidence"]["state"], "PENDING_EVIDENCE")
+        self.assertEqual(send(gm, approval_path, {**payload, "version": new["submission"]["version"]},
+                              "prior-version-invoice").status_code, 400)
+        self.assertEqual(writer.get(f"{submitted}invoices/{invoice_id}/").content, invoice_bytes)
+        self.assertEqual(writer.get(approved_queue).data["count"], 0)
+        self.assertEqual(tuple(model.objects.count() for model in ledger_models), before)
         self.assertTrue(verify_audit_chain()["valid"])
 
     def test_sale_submission_freezes_the_audited_version_and_lists_it_for_review(self):

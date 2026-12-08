@@ -9,7 +9,7 @@ from core.evidence_files import MAX_EVIDENCE_FILES, EvidenceFileInvalid, read_ev
 from security.models import AuditAction
 from security.services import record_audit_event
 
-from .models import Purchase, PurchaseEvidence, PurchaseEvidenceKind, PurchaseReviewReturn, PurchaseStatus
+from .models import Purchase, PurchaseApprovalRevocation, PurchaseEvidence, PurchaseEvidenceKind, PurchaseReviewReturn, PurchaseStatus
 from .review import PurchaseReviewConflict, PurchaseReviewForbidden, can_submit_purchase, require_purchase_assignment
 
 
@@ -25,6 +25,22 @@ logger = logging.getLogger("core.requests")
 
 class PurchaseEvidenceUnavailable(RuntimeError):
     pass
+
+
+def _verified_evidence_bytes(item):
+    content = bytes(item.content)
+    if len(content) != item.size_bytes or hashlib.sha256(content).hexdigest() != item.sha256:
+        logger.error("Purchase evidence integrity check failed purchase_id=%s evidence_id=%s", item.purchase_id, item.pk)
+        raise PurchaseEvidenceUnavailable()
+    return content
+
+
+def verified_purchase_invoice(purchase, invoice_id):
+    invoice = _evidence_files(purchase).filter(pk=invoice_id, kind=REQUIRED_PURCHASE_EVIDENCE).first()
+    if invoice is None:
+        raise ValueError("Select a supplier invoice attached to this exact purchase version.")
+    _verified_evidence_bytes(invoice)
+    return invoice
 
 
 def _evidence_files(purchase):
@@ -87,7 +103,9 @@ def attach_purchase_evidence(purchase_id, *, version, kind, upload, actor):
 def read_purchase_evidence(purchase_id, evidence_id, *, kind, actor, download, assigned_only=False):
     if not assigned_only and not can_submit_purchase(actor):
         raise PurchaseReviewForbidden()
-    statuses = (PurchaseStatus.SUBMITTED,) if assigned_only else (PurchaseStatus.SUBMITTED, PurchaseStatus.RETURNED)
+    statuses = (PurchaseStatus.SUBMITTED,) if assigned_only else (
+        PurchaseStatus.SUBMITTED, PurchaseStatus.APPROVED, PurchaseStatus.RETURNED,
+    )
     purchase = Purchase.objects.select_for_update().filter(pk=purchase_id, status__in=statuses).first()
     if purchase is None:
         raise PurchaseReviewForbidden()
@@ -96,8 +114,9 @@ def read_purchase_evidence(purchase_id, evidence_id, *, kind, actor, download, a
         files = _evidence_files(purchase)
     else:
         returned = PurchaseReviewReturn.objects.filter(assignment__purchase_id=purchase.pk).values("assignment__version")
-        files = purchase.evidence_files.filter(Q(version=purchase.submitted_version) | Q(version__in=returned))
-    fields = ["id", "version", "filename", "size_bytes", "sha256"]
+        revoked = PurchaseApprovalRevocation.objects.filter(approval__purchase_id=purchase.pk).values("approval__version")
+        files = purchase.evidence_files.filter(Q(version=purchase.submitted_version) | Q(version__in=returned) | Q(version__in=revoked))
+    fields = ["id", "purchase_id", "version", "filename", "size_bytes", "sha256"]
     if download:
         fields.append("content")
     item = files.only(*fields).filter(pk=evidence_id, kind=kind).first()
@@ -105,10 +124,7 @@ def read_purchase_evidence(purchase_id, evidence_id, *, kind, actor, download, a
         raise PurchaseReviewForbidden()
     if not download:
         return item, b""
-    content = bytes(item.content)
-    if len(content) != item.size_bytes or hashlib.sha256(content).hexdigest() != item.sha256:
-        logger.error("Purchase evidence integrity check failed purchase_id=%s evidence_id=%s", purchase_id, evidence_id)
-        raise PurchaseEvidenceUnavailable()
+    content = _verified_evidence_bytes(item)
     record_audit_event(
         user=actor, action=AuditAction.ACCESS_GRANTED, entity=AUDIT_ENTITIES[kind], entity_id=item.pk,
         reference=purchase.document_number, reason=f"{PurchaseEvidenceKind(kind).label} download authorized",
