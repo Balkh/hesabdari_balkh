@@ -9,6 +9,7 @@ from security.operation_registry import BINDING_TARGET_PURCHASE
 from . import approval_views, evidence_views, landed_cost_views, posting_views, review_views
 from .draft_inputs import PurchaseDraftInput, PurchaseDraftPatch, edit_purchase_draft, purchase_draft_edit_fields
 from .models import Purchase, PurchaseStatus
+from .physical_return_views import purchase_returns
 from .posting import POST_OPERATION, workflow_posting_exists
 from .review import purchase_review_version
 from .services import create_purchase
@@ -59,4 +60,5 @@ urlpatterns = [
     path("landed-costs/<int:pk>/", landed_cost_views.landed_cost_detail, name="landed-cost-detail"),
     path("landed-costs/<int:pk>/post/", landed_cost_views.landed_cost_post, name="landed-cost-post"),
     path("landed-costs/<int:pk>/reverse/", landed_cost_views.landed_cost_reverse, name="landed-cost-reverse"),
+    path("posted/<int:pk>/returns/", purchase_returns, name="posted-purchase-returns"),
 ]

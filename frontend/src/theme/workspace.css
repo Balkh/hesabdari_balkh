@@ -481,13 +481,15 @@ body { margin: 0; background: var(--canvas); }
 .commercial-revocation { border-block-start: 1px solid var(--border); padding-block-start: .65rem; }
 .commercial-revocation summary { cursor: pointer; color: var(--warning); font-weight: 700; }
 .commercial-revocation form { margin-block-start: .7rem; }
-.sale-posting, .purchase-posting {
+.sale-posting, .purchase-posting, .purchase-returns {
   padding: .85rem 1rem;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   background: var(--surface-quiet);
 }
-.sale-posting summary, .purchase-posting summary { cursor: pointer; font-weight: 740; color: var(--primary-strong); }
+.sale-posting summary, .purchase-posting summary, .purchase-return-action summary {
+  cursor: pointer; font-weight: 740; color: var(--primary-strong);
+}
 .posting-form, .posting-line { display: grid; grid-template-columns: minmax(0, 1fr); gap: .65rem; }
 .posting-form { margin-block-start: .75rem; }
 .posting-form .button { justify-self: start; white-space: normal; }
@@ -513,6 +515,11 @@ body { margin: 0; background: var(--canvas); }
 .warehouse-execution-quantities { display: flex; flex-wrap: wrap; gap: .55rem 1.4rem; margin: 0; }
 .warehouse-execution-quantities dd { margin: 0; font-variant-numeric: tabular-nums; }
 .warehouse-execution-list progress { width: 100%; height: .4rem; accent-color: var(--primary); }
+.purchase-returns h4, .purchase-returns h5, .purchase-return-history li p { margin: 0; }
+.purchase-return-history { display: grid; gap: .65rem; }
+.purchase-return-history li p { overflow-wrap: anywhere; white-space: pre-wrap; }
+.purchase-return-action form { max-inline-size: 32rem; }
+.purchase-return-action label { display: grid; grid-template-columns: minmax(0, 1fr); gap: .3rem; }
 
 @media (max-width: 65rem) {
   .review-layout { grid-template-columns: minmax(0, 1fr); }

@@ -1201,6 +1201,14 @@ def _resolve_return_retry(idempotency_key, fingerprint):
     return InventoryReturn.objects.get(pk=body["return_id"])
 
 
+def returned_units_by_source(source_ids):
+    # Reversed sales returns release the entitlement from the original issue.
+    rows = InventoryReturn.objects.filter(source_movement_id__in=source_ids).exclude(
+        sales_return__status="REVERSED",
+    ).order_by().values("source_movement_id").annotate(total=Sum("quantity"))
+    return {row["source_movement_id"]: row["total"] for row in rows}
+
+
 def _post_return(*, return_type, source_type, movement_type, party_role,
                  source_movement, party, product, warehouse, quantity,
                  source_document, movement_date, description, actor,
@@ -1238,14 +1246,7 @@ def _post_return(*, return_type, source_type, movement_type, party_role,
     )
     if units > source.quantity.__abs__():
         raise InventoryValidationError("Return quantity exceeds the source quantity.")
-    # A reversed SalesReturn no longer consumes the source issue's
-    # returnable quantity; the compensating outbound movement restores it.
-    already = InventoryReturn.objects.filter(
-        source_movement=source
-    ).exclude(sales_return__status="REVERSED").aggregate(
-        total=Sum("quantity")
-    )["total"] or 0
-    remaining = abs(source.quantity) - int(already)
+    remaining = abs(source.quantity) - returned_units_by_source([source.pk]).get(source.pk, 0)
     if units > remaining:
         raise InventoryValidationError(
             f"Return quantity exceeds remaining returnable quantity ({remaining})."
