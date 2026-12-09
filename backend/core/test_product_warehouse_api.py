@@ -1,0 +1,233 @@
+"""Real authenticated API regressions for product privacy and warehouse scope."""
+from datetime import timedelta
+from unittest.mock import patch
+
+from django.contrib.auth import get_user_model
+from django.test import TestCase, override_settings
+from django.utils import timezone
+from rest_framework.test import APIClient
+
+from accounting.models import JournalEntry
+from categories.models import Category
+from inventory.models import StockMovement
+from party_ledger.models import PartyLedgerAttribution
+from products.models import Product
+from security.audit_chain import verify_audit_chain
+from security.models import AuditChainHead, AuditEvent, Permission, Role, UserPermissionOverride, UserRoleAssignment, UserWarehouseScope
+from security.session_service import register_login_session
+from uom.models import UnitOfMeasure
+from warehouses.models import Warehouse
+
+
+@override_settings(ERP_RBAC_ENFORCEMENT=True)
+class ProductWarehouseApiTests(TestCase):
+    password = "master-fixture-only"
+    minimum = {"id", "code", "name", "name_fa", "primary_uom_id", "secondary_uom_id"}
+
+    def setUp(self):
+        self.category = Category.objects.create(name="Fixture category")
+        self.unit = UnitOfMeasure.objects.create(name="Fixture unit")
+
+    def client_for(self, name, role):
+        user = get_user_model().objects.create_user(username=name, password=self.password)
+        assignment = UserRoleAssignment.objects.create(user=user, role=Role.objects.get(code=role))
+        if role == "GM":
+            from security.gm_slot import claim_gm_slot
+            claim_gm_slot(assignment)
+        client = APIClient()
+        self.assertTrue(client.login(username=name, password=self.password))
+        register_login_session(user, client.session.session_key,
+                               mfa_verified_at=timezone.now() if role == "GM" else None)
+        return client, user
+
+    def grant(self, user, key, effect="ALLOW"):
+        return UserPermissionOverride.objects.create(user=user,
+            permission=Permission.objects.get(key=key), effect=effect)
+
+    def payload(self, **extra):
+        return {"code": "ITEM-01", "name": "Fixture product", "name_fa": "کالا",
+                "category": self.category.pk, "primary_uom": self.unit.pk,
+                "conversion_factor": "1.2500", "ref_purchase_price": "123.4567",
+                "ref_sales_price": "234.5678", "min_stock": "2.125", **extra}
+
+    def seed_product(self):
+        from products.services import create_product
+        return create_product(**self.payload())
+
+    def financial_counts(self):
+        return tuple(model.objects.count() for model in (JournalEntry, StockMovement, PartyLedgerAttribution))
+
+    def test_product_workflow_decimal_contract_and_no_financial_effect(self):
+        client, user = self.client_for("product-accountant", "ACCOUNTANT")
+        before = self.financial_counts()
+        url = "/api/v1/products/"
+        response = client.post(url, self.payload(), format="json")
+        self.assertEqual(response.status_code, 201, response.data)
+        pk = response.data["id"]
+        detail = f"{url}{pk}/"
+        listing = client.get(url, {"q": "ITEM-01", "page_size": 1})
+        self.assertEqual(listing.status_code, 200)
+        self.assertEqual(listing.data["count"], 1)
+        self.assertNotIn("ref_purchase_price", listing.data["results"][0])
+        row = client.get(detail)
+        self.assertEqual(row.status_code, 200)
+        self.assertEqual(row.data["ref_purchase_price"], "123.4567")
+        self.assertEqual(row.data["conversion_factor"], "1.2500")
+        self.assertEqual(client.patch(detail, {"name_fa": "جدید", "ref_sales_price": "345.6789"}, format="json").status_code, 200)
+        self.assertEqual(client.post(detail + "active/", {"is_active": False}, format="json").status_code, 200)
+        self.assertEqual(client.get(url, {"active": "false"}).data["count"], 1)
+        self.assertEqual(client.post(detail + "active/", {"is_active": True}, format="json").status_code, 200)
+        self.assertEqual(client.get(detail).data["ref_sales_price"], "345.6789")
+        self.assertNotIn(client.delete(detail).status_code, (200, 204))
+        self.assertEqual(Product.objects.get(pk=pk).name_fa, "جدید")
+        self.assertEqual(AuditEvent.objects.filter(entity="Product", entity_id=str(pk), user=user).count(), 4)
+        self.assertEqual(self.financial_counts(), before)
+        self.assertTrue(verify_audit_chain()["valid"])
+
+    def test_product_keeper_projection_mixed_roles_and_edit_deny(self):
+        product = self.seed_product()
+        url = "/api/v1/products/"
+        detail = f"{url}{product.pk}/"
+        keeper, user = self.client_for("product-keeper", "WAREHOUSE_KEEPER")
+        UserRoleAssignment.objects.create(user=user, role=Role.objects.get(code="ACCOUNTANT"))
+        for response in (keeper.get(url), keeper.get(detail)):
+            self.assertEqual(response.status_code, 200)
+            row = response.data["results"][0] if "results" in response.data else response.data
+            self.assertEqual(set(row), self.minimum)
+        empty = keeper.get(url, {"q": "not-present"}).data
+        self.assertEqual(empty["results"], [])
+        self.assertFalse(empty["can_filter_active"])
+        self.assertFalse(empty["can_create"])
+        self.assertEqual(keeper.get(url, {"q": "123.4567"}).data["count"], 0)
+        self.assertEqual(keeper.get(url, {"active": "true"}).status_code, 400)
+        for method, path, body in ((keeper.post, url, self.payload(code="DENIED")),
+                                   (keeper.patch, detail, {"ref_purchase_price": "1.0000"}),
+                                   (keeper.post, detail+"active/", {"is_active": False})):
+            self.assertEqual(method(path, body, format="json").status_code, 403)
+        accountant, user = self.client_for("product-viewonly", "ACCOUNTANT")
+        self.grant(user, "products.product.edit", "DENY")
+        self.assertNotIn("ref_purchase_price", accountant.get(detail).data)
+        self.assertEqual(accountant.patch(detail, {"name": "Denied"}, format="json").status_code, 403)
+        product.refresh_from_db()
+        self.assertEqual(str(product.ref_purchase_price), "123.4567")
+        self.assertTrue(product.is_active)
+
+    def test_product_reference_labels_and_independent_controls_follow_live_grants(self):
+        self.category.name_fa = "دسته"
+        self.category.save(update_fields=["name_fa"])
+        client, user = self.client_for("product-capabilities", "ACCOUNTANT")
+        url = "/api/v1/products/"
+        product = self.seed_product()
+        detail_url = f"{url}{product.pk}/"
+        listing = client.get(url).data
+        row = listing["results"][0]
+        self.assertTrue(listing["can_filter_active"])
+        self.assertTrue(listing["can_create"])
+        self.assertEqual(row["category_label"], {"name": "Fixture category", "name_fa": "دسته"})
+        self.assertEqual(row["primary_uom_label"]["name"], self.unit.name)
+        self.assertIsNone(row["secondary_uom_label"])
+        self.assertTrue(client.get(detail_url).data["can_set_active"])
+
+        self.grant(user, "catalog.uom.view", "DENY")
+        self.grant(user, "products.product.create", "DENY")
+        self.grant(user, "products.product.edit", "DENY")
+        listing = client.get(url).data
+        self.assertFalse(listing["can_create"])
+        self.assertIn("category_label", listing["results"][0])
+        self.assertNotIn("primary_uom_label", listing["results"][0])
+        detail = client.get(detail_url).data
+        self.assertNotIn("primary_uom_label", detail)
+        self.assertNotIn("ref_purchase_price", detail)
+        self.assertTrue(detail["can_set_active"])
+        self.grant(user, "products.product.deactivate", "DENY")
+        self.assertFalse(client.get(detail_url).data["can_set_active"])
+
+    def test_product_strict_inputs_and_transaction_rollback(self):
+        client, _ = self.client_for("product-invalid", "ACCOUNTANT")
+        product = self.seed_product()
+        url = "/api/v1/products/"
+        detail = f"{url}{product.pk}/"
+        for payload in ([], self.payload(code="OTHER", ref_purchase_price=1.25),
+                        self.payload(code="OTHER", primary_uom=True), self.payload(code="OTHER", conversion_factor="0"),
+                        self.payload(code="OTHER", category=999999999), self.payload(code="OTHER", min_stock="-1.000"),
+                        self.payload(code="OTHER", is_active=False), self.payload(code="OTHER", ref_sales_price="NaN"),
+                        self.payload(code="OTHER", ref_sales_price="1.23456"), self.payload()):
+            self.assertEqual(client.post(url, payload, format="json").status_code, 400)
+        for payload in ({}, {"id": product.pk}, {"is_active": False}, {"code": ""}):
+            self.assertEqual(client.patch(detail, payload, format="json").status_code, 400)
+        for query in ("q=a&q=b", "page_size=101", "ref_purchase_price=1"):
+            self.assertEqual(client.get(url+"?"+query).status_code, 400)
+        chain = verify_audit_chain()
+        with patch.object(AuditChainHead, "save", side_effect=RuntimeError("test rollback")):
+            self.assertEqual(client.post(url, self.payload(code="FAIL"), format="json").status_code, 500)
+            self.assertEqual(client.patch(detail, {"name": "FAIL"}, format="json").status_code, 500)
+            self.assertEqual(client.post(detail+"active/", {"is_active": False}, format="json").status_code, 500)
+        self.assertEqual(Product.objects.count(), 1)
+        product.refresh_from_db()
+        self.assertEqual(product.name, "Fixture product")
+        self.assertTrue(product.is_active)
+        self.assertEqual(verify_audit_chain(), chain)
+
+    def test_warehouse_keeper_scope_counts_search_expiry_and_revocation(self):
+        url = "/api/v1/warehouses/"
+        first = Warehouse.objects.create(name="Assigned")
+        other = Warehouse.objects.create(name="Restricted")
+        expired = Warehouse.objects.create(name="Expired")
+        future = Warehouse.objects.create(name="Future")
+        keeper, user = self.client_for("warehouse-keeper", "WAREHOUSE_KEEPER")
+        UserRoleAssignment.objects.create(user=user, role=Role.objects.get(code="ACCOUNTANT"))
+        at = timezone.now()
+        scope = UserWarehouseScope.objects.create(user=user, warehouse=first)
+        UserWarehouseScope.objects.create(user=user, warehouse=expired,
+            start_at=at-timedelta(days=2), end_at=at-timedelta(days=1))
+        UserWarehouseScope.objects.create(user=user, warehouse=future, start_at=at+timedelta(days=1))
+        listing = keeper.get(url)
+        self.assertEqual(listing.status_code, 200)
+        self.assertEqual(listing.data["count"], 1)
+        self.assertEqual([row["id"] for row in listing.data["results"]], [first.pk])
+        self.assertEqual(keeper.get(url, {"q": "Restricted"}).data["count"], 0)
+        for row in (other, expired, future):
+            self.assertEqual(keeper.get(f"{url}{row.pk}/").status_code, 403)
+        self.assertEqual(keeper.get(f"{url}{first.pk}/").status_code, 200)
+        self.grant(user, "warehouses.warehouse.edit")
+        self.grant(user, "warehouses.warehouse.create")
+        self.grant(user, "warehouses.warehouse.deactivate")
+        self.assertFalse(keeper.get(url).data["can_create"])
+        keeper_detail = keeper.get(f"{url}{first.pk}/").data
+        self.assertFalse(keeper_detail["can_edit"])
+        self.assertFalse(keeper_detail["can_set_active"])
+        self.assertEqual(keeper.patch(f"{url}{first.pk}/", {"name": "Denied"}, format="json").status_code, 403)
+        self.assertEqual(keeper.post(url, {"name": "Denied"}, format="json").status_code, 403)
+        self.assertEqual(keeper.post(f"{url}{first.pk}/active/", {"is_active": False}, format="json").status_code, 403)
+        scope.revoked_at = timezone.now()
+        scope.save(update_fields=["revoked_at"])
+        self.assertEqual(keeper.get(url).data["count"], 0)
+        self.assertEqual(keeper.get(f"{url}{first.pk}/").status_code, 403)
+        self.assertTrue(AuditEvent.objects.filter(action="PERMISSION_DENIED", reason="WAREHOUSE_SCOPE_DENIED").exists())
+        self.assertTrue(verify_audit_chain()["valid"])
+
+    def test_warehouse_gm_management_and_accountant_read_only(self):
+        gm, user = self.client_for("warehouse-gm", "GM")
+        url = "/api/v1/warehouses/"
+        before = self.financial_counts()
+        response = gm.post(url, {"name": "Warehouse", "name_fa": "گدام"}, format="json")
+        self.assertEqual(response.status_code, 201, response.data)
+        pk = response.data["id"]
+        detail = f"{url}{pk}/"
+        self.assertEqual(gm.patch(detail, {"name": "Renamed"}, format="json").status_code, 200)
+        self.assertEqual(gm.post(detail+"active/", {"is_active": False}, format="json").status_code, 200)
+        self.assertEqual(gm.post(detail+"active/", {"is_active": True}, format="json").status_code, 200)
+        accountant, _ = self.client_for("warehouse-accountant", "ACCOUNTANT")
+        accountant_page = accountant.get(url).data
+        self.assertEqual(accountant_page["count"], 1)
+        self.assertFalse(accountant_page["can_create"])
+        accountant_detail = accountant.get(detail).data
+        self.assertFalse(accountant_detail["can_edit"])
+        self.assertFalse(accountant_detail["can_set_active"])
+        self.assertEqual(accountant.patch(detail, {"name": "Denied"}, format="json").status_code, 403)
+        self.assertEqual(accountant.post(url, {"name": "Denied"}, format="json").status_code, 403)
+        self.assertEqual(accountant.post(detail+"active/", {"is_active": False}, format="json").status_code, 403)
+        self.assertNotIn(gm.delete(detail).status_code, (200, 204))
+        self.assertEqual(Warehouse.objects.get(pk=pk).name, "Renamed")
+        self.assertEqual(self.financial_counts(), before)
+        self.assertTrue(verify_audit_chain()["valid"])

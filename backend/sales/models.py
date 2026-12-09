@@ -23,7 +23,68 @@ class SaleType(models.TextChoices):
 
 class SaleStatus(models.TextChoices):
     DRAFT = "DRAFT", "Draft"
+    SUBMITTED = "SUBMITTED", "Submitted for review"
+    APPROVED = "APPROVED", "Commercially approved"
+    RETURNED = "RETURNED", "Returned for correction"
     FINALIZED = "FINALIZED", "Finalized"
+
+
+EDITABLE_SALE_STATUSES = (SaleStatus.DRAFT, SaleStatus.RETURNED)
+_SALE_LOCKED_STATES = (SaleStatus.SUBMITTED, SaleStatus.APPROVED, SaleStatus.FINALIZED)
+_REVIEW_TRANSITIONS = {
+    SaleStatus.SUBMITTED: (SaleStatus.APPROVED, SaleStatus.RETURNED),
+    SaleStatus.APPROVED: (SaleStatus.RETURNED,),
+}
+
+
+class SaleQuerySet(models.QuerySet):
+    def _transition_review_version(self, *, pk, version, expected_status, new_status):
+        if new_status not in _REVIEW_TRANSITIONS.get(expected_status, ()):
+            raise PostedImmutabilityError("This sale transition is outside the review workflow")
+        locked_version = self.filter(pk=pk, status=expected_status, submitted_version=version)
+        return super(SaleQuerySet, locked_version).update(status=new_status)
+
+    def _post_approved_version(self, *, pk, version, journal_id, finalized_at):
+        approved = self.filter(
+            pk=pk, status=SaleStatus.APPROVED, submitted_version=version,
+            journal_entry__isnull=True, finalized_at__isnull=True,
+        )
+        return super(SaleQuerySet, approved).update(
+            status=SaleStatus.FINALIZED, finalized_at=finalized_at, journal_entry_id=journal_id,
+        )
+
+    def update(self, **kwargs):
+        if "status" in kwargs or self.filter(status__in=_SALE_LOCKED_STATES).exists():
+            raise PostedImmutabilityError("Sale workflow state and locked sales require the domain service")
+        return super().update(**kwargs)
+
+    def delete(self):
+        if self.filter(status__in=_SALE_LOCKED_STATES).exists():
+            raise PostedImmutabilityError("A locked sale cannot be deleted")
+        return super().delete()
+
+
+class SaleLineQuerySet(models.QuerySet):
+    def bulk_create(self, objs, *args, **kwargs):
+        objs = list(objs)
+        parents = models.Q(pk__in={obj.sale_id for obj in objs}) | models.Q(lines__pk__in={obj.pk for obj in objs})
+        if Sale.objects.filter(parents, status__in=_SALE_LOCKED_STATES).exists():
+            raise PostedImmutabilityError("Lines cannot be added to a locked sale")
+        return super().bulk_create(objs, *args, **kwargs)
+
+    def update(self, **kwargs):
+        target = kwargs.get("sale_id", kwargs.get("sale"))
+        if (self.filter(sale__status__in=_SALE_LOCKED_STATES).exists()
+                or (target is not None and Sale.objects.filter(
+                    pk=getattr(target, "pk", target), status__in=_SALE_LOCKED_STATES,
+                ).exists())):
+            raise PostedImmutabilityError("Lines of a locked sale cannot be changed")
+        return super().update(**kwargs)
+
+    def delete(self):
+        if self.filter(sale__status__in=_SALE_LOCKED_STATES).exists():
+            raise PostedImmutabilityError("Lines of a locked sale cannot be deleted")
+        return super().delete()
 
 
 class CheckStatus(models.TextChoices):
@@ -47,21 +108,126 @@ class Sale(models.Model):
     status = models.CharField(max_length=10, choices=SaleStatus.choices, default=SaleStatus.DRAFT)
     journal_entry = models.ForeignKey("accounting.JournalEntry", null=True, blank=True, on_delete=models.PROTECT, related_name="sales")
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="sales_created")
+    submitted_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="sales_submitted")
+    submitted_at = models.DateTimeField(null=True, blank=True)
+    submitted_version = models.CharField(max_length=64, blank=True, default="")
     finalized_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
+    objects = SaleQuerySet.as_manager()
+
     class Meta:
         ordering = ["sale_date", "document_number"]
+        constraints = [
+            models.CheckConstraint(
+                condition=~models.Q(status__in=(SaleStatus.SUBMITTED, SaleStatus.APPROVED, SaleStatus.RETURNED)) | (
+                    models.Q(submitted_by__isnull=False, submitted_at__isnull=False,
+                             journal_entry__isnull=True, finalized_at__isnull=True)
+                    & ~models.Q(submitted_version="")
+                ),
+                name="submitted_sale_requires_review_snapshot",
+            ),
+        ]
 
     def save(self, *args, **kwargs):
-        if self.pk is not None and Sale.objects.filter(pk=self.pk, status=SaleStatus.FINALIZED).exists():
-            raise PostedImmutabilityError("Finalized sales are immutable")
+        if self.pk is not None and Sale.objects.filter(pk=self.pk, status__in=_SALE_LOCKED_STATES).exists():
+            raise PostedImmutabilityError("A locked sale is immutable")
         return super().save(*args, **kwargs)
 
     def delete(self, *args, **kwargs):
-        if self.pk is not None and Sale.objects.filter(pk=self.pk, status=SaleStatus.FINALIZED).exists():
-            raise PostedImmutabilityError("Finalized sales cannot be deleted")
+        if self.pk is not None and Sale.objects.filter(pk=self.pk, status__in=_SALE_LOCKED_STATES).exists():
+            raise PostedImmutabilityError("A locked sale cannot be deleted")
         return super().delete(*args, **kwargs)
+
+
+class SaleReviewHistoryQuerySet(models.QuerySet):
+    def bulk_create(self, objs, *args, **kwargs):
+        raise PostedImmutabilityError("Create sale review history through the domain service")
+
+    def update(self, **kwargs):
+        raise PostedImmutabilityError("Sale review history is immutable")
+
+    def delete(self):
+        raise PostedImmutabilityError("Sale review history cannot be deleted")
+
+
+class SaleReviewHistory(models.Model):
+    objects = SaleReviewHistoryQuerySet.as_manager()
+
+    class Meta:
+        abstract = True
+
+    def save(self, *args, **kwargs):
+        if self.pk is not None:
+            raise PostedImmutabilityError("Sale review history is immutable")
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise PostedImmutabilityError("Sale review history cannot be deleted")
+
+
+class SaleReviewAssignment(SaleReviewHistory):
+    sale = models.ForeignKey(Sale, on_delete=models.PROTECT, related_name="review_assignments")
+    version = models.CharField(max_length=64)
+    reviewer = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="assigned_sale_reviews")
+    assigned_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="sale_reviews_assigned")
+    assigned_at = models.DateTimeField(auto_now_add=True)
+    reason = models.CharField(max_length=500)
+
+    class Meta:
+        ordering = ["-id"]
+        indexes = [models.Index(fields=["sale", "version", "-id"], name="sale_review_version_latest")]
+
+class SaleReviewReturn(SaleReviewHistory):
+    assignment = models.OneToOneField(SaleReviewAssignment, on_delete=models.PROTECT, related_name="returned_review")
+    submitted_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    submitted_at = models.DateTimeField()
+    returned_at = models.DateTimeField(auto_now_add=True)
+    reason = models.CharField(max_length=500)
+    submitted_snapshot = models.JSONField()
+
+
+class SaleEvidenceKind(models.TextChoices):
+    INVOICE = "INVOICE", "Sales invoice"
+    SUPPORTING = "SUPPORTING", "Other supporting evidence"
+
+
+class SaleEvidence(SaleReviewHistory):
+    sale = models.ForeignKey(Sale, on_delete=models.PROTECT, related_name="evidence_files")
+    version = models.CharField(max_length=64)
+    kind = models.CharField(max_length=12, choices=SaleEvidenceKind.choices)
+    filename = models.CharField(max_length=180)
+    size_bytes = models.PositiveIntegerField()
+    sha256 = models.CharField(max_length=64)
+    uploaded_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    uploaded_at = models.DateTimeField(auto_now_add=True)
+    content = models.BinaryField(editable=False)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["sale", "version", "kind", "sha256"], name="sale_evidence_unique_file"),
+        ]
+
+
+class SaleCommercialApproval(SaleReviewHistory):
+    sale = models.ForeignKey(Sale, on_delete=models.PROTECT, related_name="commercial_approvals")
+    version = models.CharField(max_length=64)
+    invoice = models.ForeignKey(SaleEvidence, on_delete=models.PROTECT, related_name="commercial_approvals")
+    approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    approved_at = models.DateTimeField(auto_now_add=True)
+    submitted_snapshot = models.JSONField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["sale", "version"], name="one_commercial_approval_per_sale_version"),
+        ]
+
+
+class SaleApprovalRevocation(SaleReviewHistory):
+    approval = models.OneToOneField(SaleCommercialApproval, on_delete=models.PROTECT, related_name="revocation")
+    revoked_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    revoked_at = models.DateTimeField(auto_now_add=True)
+    reason = models.CharField(max_length=500)
 
 
 class SaleLine(models.Model):
@@ -75,18 +241,23 @@ class SaleLine(models.Model):
     net_total = models.DecimalField(max_digits=20, decimal_places=2)
     transit_lot = models.ForeignKey("goods_in_transit.GoodsInTransitLot", null=True, blank=True, on_delete=models.PROTECT, related_name="sale_lines")
 
+    objects = SaleLineQuerySet.as_manager()
+
     class Meta:
         ordering = ["id"]
         constraints = [models.CheckConstraint(condition=models.Q(quantity__gt=0), name="sale_line_qty_gt0")]
 
     def save(self, *args, **kwargs):
-        if self.sale_id and Sale.objects.filter(pk=self.sale_id, status=SaleStatus.FINALIZED).exists():
-            raise PostedImmutabilityError("Finalized sale lines are immutable")
+        parents = models.Q(pk=self.sale_id)
+        if self.pk is not None:
+            parents |= models.Q(lines__pk=self.pk)
+        if Sale.objects.filter(parents, status__in=_SALE_LOCKED_STATES).exists():
+            raise PostedImmutabilityError("Lines of a locked sale are immutable")
         return super().save(*args, **kwargs)
 
     def delete(self, *args, **kwargs):
-        if self.sale_id and Sale.objects.filter(pk=self.sale_id, status=SaleStatus.FINALIZED).exists():
-            raise PostedImmutabilityError("Finalized sale lines cannot be deleted")
+        if self.pk and SaleLine.objects.filter(pk=self.pk, sale__status__in=_SALE_LOCKED_STATES).exists():
+            raise PostedImmutabilityError("Lines of a locked sale cannot be deleted")
         return super().delete(*args, **kwargs)
 
 
@@ -96,6 +267,7 @@ class WarehouseCheck(models.Model):
     sale_line = models.ForeignKey(SaleLine, on_delete=models.PROTECT, related_name="warehouse_checks")
     warehouse = models.ForeignKey("warehouses.Warehouse", on_delete=models.PROTECT, related_name="warehouse_checks")
     quantity = models.IntegerField()
+    requires_handover = models.BooleanField(default=False, editable=False)
     status = models.CharField(max_length=10, choices=CheckStatus.choices, default=CheckStatus.DRAFT)
     stock_movement = models.ForeignKey("inventory.StockMovement", null=True, blank=True, on_delete=models.PROTECT, related_name="warehouse_checks")
     cogs_journal = models.ForeignKey("accounting.JournalEntry", null=True, blank=True, on_delete=models.PROTECT, related_name="warehouse_check_cogs")
@@ -110,6 +282,14 @@ class WarehouseCheck(models.Model):
         if self.pk is not None and WarehouseCheck.objects.filter(pk=self.pk, status=CheckStatus.FINALIZED).exists():
             raise PostedImmutabilityError("Finalized Warehouse Checks are immutable")
         return super().save(*args, **kwargs)
+
+
+class WarehouseCheckHandover(SaleReviewHistory):
+    """Immutable confirmation that the quantity on an issued check was handed over."""
+
+    warehouse_check = models.OneToOneField(WarehouseCheck, on_delete=models.PROTECT, related_name="handover")
+    confirmed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    confirmed_at = models.DateTimeField(auto_now_add=True)
 
 
 class WarehouseCheckReversal(models.Model):

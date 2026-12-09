@@ -273,9 +273,9 @@ class ProtectedGmAuthorityTests(ResolverTestBase):
         not protected for it: falls through to candidate discovery."""
         user = User.objects.create_user(username="gm-limited")
         grant_role(user, "GM")
-        # sales.document.approve is RESERVED -> granted to no one, not in
+        # documents.document.approve is RESERVED -> granted to no one, not in
         # the GM capability set.
-        decision = self.resolve(user, "sales.document.approve")
+        decision = self.resolve(user, "documents.document.approve")
         self.assertEqual(decision.reason, "NO_GRANT")
 
     def test_inactive_gm_role_assignment_does_not_protect(self):

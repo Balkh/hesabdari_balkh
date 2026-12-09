@@ -34,6 +34,18 @@ Required fields and document-specific validations must be checked before submiss
 
 The GM assigns reviewers/approvers according to document type and the approved workflow configuration. Assignment and reassignment must be recorded.
 
+### Ordinary purchase review assignment
+
+The active General Manager assigns the submitted purchase version through a verified MFA session. An active account with the independent purchase review permission can access the version currently assigned to that account, including its invoice and any optional warehouse receipt. Each assignment records the manager, reviewer, version, time, and reason. The new assignment takes effect when a reviewer is replaced.
+
+### Ordinary purchase commercial approval
+
+The active General Manager uses the dedicated purchase approval grant and a verified MFA session to confirm that the supplier invoice matches the submitted version. The approval preserves the chosen invoice and submitted terms. Before posting, the General Manager can revoke approval with a recorded reason and return the purchase for correction.
+
+### Ordinary sale approval (owner decision, 2026-12-04)
+
+The active General Manager with a verified MFA session holds commercial approval authority for ordinary sales. Review remains a separate permission. The GM approves an exact submitted version by selecting its attached sales invoice and confirming the match. The GM may revoke that approval before posting by recording a reason, which returns the sale for correction.
+
 ## 5. Self-approval and GM authority
 
 A creator may approve their own document only when the creator has the explicit permission for that document/action. The GM may create and approve the GM's own operations; no second approver is required for the GM. These rules do not override any hard accounting, evidence, or posted-history invariant.
@@ -42,6 +54,8 @@ A creator may approve their own document only when the creator has the explicit 
 
 A reviewer/approver may reject or return a document with a recorded reason. The authorized creator/user may correct it and resubmit it. The workflow must preserve prior submissions, decisions, reasons, and actors rather than erasing the history.
 
+For ordinary purchases, the current assigned reviewer records a reason when returning the submitted version. A user with purchase draft edit permission saves corrections against the returned version. Resubmission creates a new review version, with its own reviewer assignment and supplier invoice evidence. The earlier return, terms, and evidence remain in the document history.
+
 ## 7. Editing an approved but unposted document
 
 An approved but not-yet-posted document may not be edited while its approval remains effective. The approval must first be revoked through the authorized workflow, and the document must be returned to correction/review before edits are made. The revocation, reason, and subsequent review must be recorded.
@@ -49,6 +63,8 @@ An approved but not-yet-posted document may not be edited while its approval rem
 ## 8. Approval versus accounting posting
 
 Approval is separate from accounting posting. An approved document is not necessarily posted. Posting requires its own authorization, validation, evidence, period, idempotency, and accounting/domain controls.
+
+For an ordinary purchase with immediate warehouse receipt, the financial posting permission authorizes posting the current approved version in an open fiscal period. The supplier invoice used for approval is checked again. The purchase engine records the journal, supplier payable and stock receipt in one transaction and links the journal to the approval. The posted register preserves the approval and posting record.
 
 ## 9. Posted-document immutability
 
@@ -64,6 +80,10 @@ A POSTED document is locked and must not be directly edited, overwritten, or del
 ## 11. Partial operations
 
 The workflow must support partial execution where the document type permits it. Each completed portion must be traceable and idempotent. Remaining quantities/amounts must be derived without duplicating or overwriting completed events.
+
+### Ordinary sale warehouse handover
+
+The active General Manager with a verified MFA session confirms physical handover through the dedicated handover permission. Each confirmation records the actor and time for the full quantity on one issued warehouse check. Smaller checks support partial deliveries of the same sale. A confirmed handover closes the pre-delivery cancellation path. Returns against newly issued checks require confirmed handover in the source warehouse. Accounting and stock effects already recorded at invoice finalization remain traceable through the original allocation.
 
 ## 12. Related-document linkage
 

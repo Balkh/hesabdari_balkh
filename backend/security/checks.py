@@ -24,6 +24,14 @@ CATALOG_DRIFT_CHECK_ID = "security.E001"
 CATALOG_INVALID_CHECK_ID = "security.E002"
 
 _COMPARED_FIELDS = ("domain", "resource", "action", "description", "is_sensitive")
+_ADDITIVE_PERMISSION_SEEDS = {
+    ("security", "0019_sale_review_permissions"): {"sales.document.assign_review", "sales.document.review"},
+    ("security", "0021_sale_warehouse_check_permission"): {"sales.warehousecheck.issue"},
+    ("security", "0022_sale_warehouse_handover_permission"): {"sales.warehousecheck.confirm_handover"},
+    ("security", "0023_purchase_submission_permission"): {"purchases.document.submit"},
+    ("security", "0024_purchase_review_permissions"): {"purchases.document.assign_review", "purchases.document.review"},
+    ("security", "0025_purchase_approval_permission"): {"purchases.document.approve"},
+}
 
 
 def _registry_errors():
@@ -51,7 +59,8 @@ def _catalog_table_exists(alias):
 
 
 def _drift_errors_for_alias(alias):
-    from django.db import router
+    from django.db import connections, router
+    from django.db.migrations.recorder import MigrationRecorder
     from security.models import Permission
 
     if not router.allow_migrate_model(alias, Permission):
@@ -69,7 +78,15 @@ def _drift_errors_for_alias(alias):
     db_keys = set(db_rows)
     registry_keys = set(CATALOG_BY_KEY)
 
-    missing = sorted(registry_keys - db_keys)
+    missing_keys = registry_keys - db_keys
+    if missing_keys:
+        applied = MigrationRecorder(connections[alias]).applied_migrations()
+        # Only a pending additive seed can account for a known missing key.
+        if ("security", "0003_seed_rbac_catalog") in applied:
+            for migration, keys in _ADDITIVE_PERMISSION_SEEDS.items():
+                if migration not in applied:
+                    missing_keys -= keys
+    missing = sorted(missing_keys)
     extra = sorted(db_keys - registry_keys)
     if missing:
         errors.append(

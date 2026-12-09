@@ -1,7 +1,7 @@
 """W0-2A / R1 — permission catalog registry tests (Checkpoint B).
 
 These tests pin the approved registry invariants of W0-2A §15/§15A/§15.4:
-162 keys, 20 domains, exact scope classification, exact status mix, exact
+170 keys, 20 domains, exact scope classification, exact status mix, exact
 seed totals, and fail-closed validation. The registry is the single source
 of truth; the database only mirrors it and the drift check enforces parity.
 """
@@ -33,7 +33,7 @@ EXPECTED_WAREHOUSE_REQUIRED = frozenset({
     "inventory.movement.view", "inventory.movement.create", "inventory.movement.export",
     "inventory.count.view", "inventory.count.create", "inventory.count.export",
     "inventory.adjustment.view", "inventory.adjustment.create", "inventory.adjustment.post",
-    "inventory.adjustment.export",
+    "inventory.adjustment.export", "sales.warehousecheck.issue",
 })
 EXPECTED_OBJECT_REQUIRED = frozenset({
     "security.account.view_own", "security.mfa.enroll_own",
@@ -42,10 +42,10 @@ EXPECTED_UNRESOLVED = frozenset(
     {f"documents.document.{a}" for a in (
         "view", "create", "edit_draft", "delete_draft", "submit", "approve",
         "post", "cancel", "export")}
-    | {"sales.document.approve"}
 )
 
 EXPECTED_SENSITIVE = frozenset({
+    "purchases.document.assign_review", "sales.document.assign_review", "sales.warehousecheck.confirm_handover",
     # security domain (18)
     "security.account.view", "security.account.create", "security.account.activate",
     "security.account.deactivate", "security.account.reset_password", "security.account.unlock",
@@ -67,10 +67,10 @@ EXPECTED_SENSITIVE = frozenset({
 
 
 class RegistryShapeTests(TestCase):
-    def test_exactly_162_unique_entries(self):
-        self.assertEqual(len(SECURITY_PERMISSION_CATALOG), 162)
-        self.assertEqual(len(ALL_KEYS), 162)
-        self.assertEqual(len(CATALOG_BY_KEY), 162)
+    def test_exactly_170_unique_entries(self):
+        self.assertEqual(len(SECURITY_PERMISSION_CATALOG), 170)
+        self.assertEqual(len(ALL_KEYS), 170)
+        self.assertEqual(len(CATALOG_BY_KEY), 170)
 
     def test_every_key_matches_approved_literal_format(self):
         for key in ALL_KEYS:
@@ -95,7 +95,7 @@ class RegistryShapeTests(TestCase):
             "accounting": 12, "allocations": 4, "audit": 2, "cash": 5,
             "catalog": 10, "currencies": 4, "documents": 9, "exchange": 9,
             "fiscal": 6, "inventory": 12, "parties": 5, "payments": 10,
-            "products": 5, "purchases": 17, "reporting": 1, "sales": 17,
+            "products": 5, "purchases": 21, "reporting": 1, "sales": 21,
             "security": 20, "supplier_advances": 4, "treasury": 5,
             "warehouses": 5,
         })
@@ -122,13 +122,13 @@ class ScopeClassificationTests(TestCase):
         for entry in SECURITY_PERMISSION_CATALOG:
             counts[entry["scope_policy"]] = counts.get(entry["scope_policy"], 0) + 1
         self.assertEqual(counts, {
-            "NONE": 140,
-            "WAREHOUSE_REQUIRED": 10,
+            "NONE": 148,
+            "WAREHOUSE_REQUIRED": 11,
             "OBJECT_REQUIRED": 2,
-            "UNRESOLVED": 10,
+            "UNRESOLVED": 9,
         })
 
-    def test_warehouse_required_keys_are_exactly_the_ten_inventory_keys(self):
+    def test_warehouse_required_keys_match_the_inventory_and_sale_keys(self):
         actual = {e["key"] for e in SECURITY_PERMISSION_CATALOG
                   if e["scope_policy"] == "WAREHOUSE_REQUIRED"}
         self.assertEqual(actual, EXPECTED_WAREHOUSE_REQUIRED)
@@ -158,20 +158,20 @@ class StatusAndSensitivityTests(TestCase):
         self.assertEqual(
             {s: counts.get(s, 0) for s in CATALOG_STATUSES},
             {
-                "ENDPOINT": 11, "SERVICE": 53, "MATRIX": 88,
-                "RESERVED": 10, "UNRESOLVED": 0,
+                "ENDPOINT": 20, "SERVICE": 53, "MATRIX": 88,
+                "RESERVED": 9, "UNRESOLVED": 0,
             },
         )
 
-    def test_reserved_keys_are_documents_and_sales_approve(self):
+    def test_reserved_keys_are_generic_document_keys(self):
         reserved = {e["key"] for e in SECURITY_PERMISSION_CATALOG
                     if e["status"] == "RESERVED"}
         self.assertEqual(reserved, EXPECTED_UNRESOLVED)
 
-    def test_exactly_29_sensitive_keys(self):
+    def test_exactly_31_sensitive_keys(self):
         sensitive = {e["key"] for e in SECURITY_PERMISSION_CATALOG
                      if e["is_sensitive"]}
-        self.assertEqual(len(sensitive), 29)
+        self.assertEqual(len(sensitive), 32)
         self.assertEqual(sensitive, EXPECTED_SENSITIVE)
 
 
@@ -179,11 +179,11 @@ class SeedTotalsTests(TestCase):
     def test_gm_seed_is_every_endpoint_service_matrix_key(self):
         gm = {e["key"] for e in SECURITY_PERMISSION_CATALOG
               if e["status"] in {"ENDPOINT", "SERVICE", "MATRIX"}}
-        self.assertEqual(len(gm), 152)
+        self.assertEqual(len(gm), 161)
         self.assertEqual(set(GM_SEED_PERMISSION_KEYS), gm)
 
-    def test_accountant_seed_exactly_102(self):
-        self.assertEqual(len(ACCOUNTANT_SEED_PERMISSION_KEYS), 102)
+    def test_accountant_seed_exactly_103(self):
+        self.assertEqual(len(ACCOUNTANT_SEED_PERMISSION_KEYS), 103)
         self.assertEqual(set(ACCOUNTANT_SEED_PERMISSION_KEYS), set(ACCOUNTANT_SEED_PERMISSION_KEYS))
 
     def test_warehouse_keeper_seed_exactly_the_twelve_approved_keys(self):
@@ -221,15 +221,35 @@ class ValidateCatalogTests(TestCase):
     def test_validate_catalog_passes(self):
         validate_catalog()  # must not raise
 
+    def test_known_additive_keys_may_be_missing_only_before_their_seed_migration(self):
+        from django.db import connection
+        from django.db.migrations.recorder import MigrationRecorder
+
+        for key, migration in (
+            ("sales.document.review", "0019_sale_review_permissions"),
+            ("sales.warehousecheck.issue", "0021_sale_warehouse_check_permission"),
+            ("sales.warehousecheck.confirm_handover", "0022_sale_warehouse_handover_permission"),
+            ("purchases.document.submit", "0023_purchase_submission_permission"),
+            ("purchases.document.review", "0024_purchase_review_permissions"),
+            ("purchases.document.approve", "0025_purchase_approval_permission"),
+        ):
+            RolePermission.objects.filter(permission__key=key).delete()
+            Permission.objects.filter(key=key).delete()
+            self.assertIn(key, checks.check_permission_catalog_sync_for_alias("default")[0].msg)
+            MigrationRecorder(connection).record_unapplied("security", migration)
+            self.assertEqual(checks.check_permission_catalog_sync_for_alias("default"), [])
+        Permission.objects.filter(key="documents.document.view").delete()
+        self.assertIn("documents.document.view", checks.check_permission_catalog_sync_for_alias("default")[0].msg)
+
     def test_expected_totals_constant_matches_approved_figures(self):
         self.assertEqual(EXPECTED_CATALOG_TOTALS, {
-            "keys": 162, "domains": 20,
-            "scope_NONE": 140, "scope_WAREHOUSE_REQUIRED": 10,
-            "scope_OBJECT_REQUIRED": 2, "scope_UNRESOLVED": 10,
-            "status_ENDPOINT": 11, "status_SERVICE": 53, "status_MATRIX": 88,
-            "status_RESERVED": 10, "status_UNRESOLVED": 0,
-            "sensitive": 29,
-            "seed_GM": 152, "seed_ACCOUNTANT": 102, "seed_WAREHOUSE_KEEPER": 12,
+            "keys": 170, "domains": 20,
+            "scope_NONE": 148, "scope_WAREHOUSE_REQUIRED": 11,
+            "scope_OBJECT_REQUIRED": 2, "scope_UNRESOLVED": 9,
+            "status_ENDPOINT": 20, "status_SERVICE": 53, "status_MATRIX": 88,
+            "status_RESERVED": 9, "status_UNRESOLVED": 0,
+            "sensitive": 32,
+            "seed_GM": 161, "seed_ACCOUNTANT": 103, "seed_WAREHOUSE_KEEPER": 12,
         })
 
     def _tampered_catalog(self):
@@ -284,9 +304,9 @@ class DriftCheckTests(TestCase):
         # RolePermission); the missing-row drift class is simulated with a
         # RESERVED key that is granted to no one.
         self.assertFalse(
-            RolePermission.objects.filter(permission__key="sales.document.approve").exists()
+            RolePermission.objects.filter(permission__key="documents.document.approve").exists()
         )
-        Permission.objects.filter(key="sales.document.approve").delete()
+        Permission.objects.filter(key="documents.document.approve").delete()
         errors = checks.check_permission_catalog_sync_for_alias("default")
         self.assertTrue(any("missing from" in e.msg for e in errors))
 
@@ -323,9 +343,9 @@ class DriftCheckTests(TestCase):
             permission_model=Permission,
             role_permission_model=RolePermission,
         )
-        self.assertEqual(summary["permissions_total"], 162)
+        self.assertEqual(summary["permissions_total"], 170)
         self.assertEqual(summary["roles_total"], 3)
         self.assertEqual(summary["role_permissions_created"], 0)
-        self.assertEqual(Permission.objects.count(), 162)
+        self.assertEqual(Permission.objects.count(), 170)
         self.assertEqual(Role.objects.count(), 3)
-        self.assertEqual(RolePermission.objects.count(), 266)
+        self.assertEqual(RolePermission.objects.count(), 276)

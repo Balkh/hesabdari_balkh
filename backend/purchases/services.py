@@ -30,7 +30,9 @@ from security.services import record_audit_event
 from warehouses.models import Warehouse
 from warehouses.services import WarehouseValidationError, resolve_warehouse
 
-from .models import Purchase, PurchaseDeliveryMode, PurchaseLine, PurchaseStatus
+from .models import (
+    EDITABLE_PURCHASE_STATUSES, Purchase, PurchaseDeliveryMode, PurchaseFinancialPosting, PurchaseLine, PurchaseStatus,
+)
 
 
 class PurchaseValidationError(ValueError):
@@ -197,6 +199,11 @@ def _snapshot(purchase):
     }
 
 
+def _commercial_snapshot(purchase):
+    return {**_snapshot(purchase), "description": purchase.description, "exchange_rate": str(purchase.exchange_rate),
+            "rate_date": purchase.rate_date.isoformat()}
+
+
 def _prepare_lines(lines):
     if not isinstance(lines, (list, tuple)) or not lines:
         raise PurchaseValidationError("A purchase requires at least one line.")
@@ -300,16 +307,20 @@ _UNSET = object()
 def update_purchase(purchase, *, supplier=_UNSET, purchase_date=_UNSET, currency=_UNSET,
                     warehouse=_UNSET, delivery_mode=_UNSET, description=_UNSET,
                     discount=_UNSET, freight=_UNSET, rate=_UNSET, rate_date=_UNSET,
-                    lines=_UNSET, user=None):
-    """Edit a commercial Purchase only while it is DRAFT and recalculate its totals."""
+                    lines=_UNSET, correction_version=None, user=None):
+    """Recalculate draft terms or edit an ordinary purchase returned for correction."""
     actor = _actor(user)
     try:
         purchase_id = purchase.pk if isinstance(purchase, Purchase) else purchase
         with transaction.atomic():
             current = Purchase.objects.select_for_update().get(pk=purchase_id)
-            if current.status != PurchaseStatus.DRAFT:
+            if current.status not in EDITABLE_PURCHASE_STATUSES:
                 raise PurchaseValidationError("Only a draft purchase can be edited.")
-            old_state = _snapshot(current)
+            correcting = current.status == PurchaseStatus.RETURNED
+            if (current.submitted_version if correcting else None) != correction_version:
+                raise PurchaseValidationError("Reload the returned purchase before saving corrections.")
+            snapshot = _commercial_snapshot if correcting else _snapshot
+            old_state = snapshot(current)
             supplier = current.supplier if supplier is _UNSET else _resolve_supplier(supplier)
             warehouse = current.warehouse if warehouse is _UNSET else _resolve_warehouse(warehouse)
             delivery_mode = current.delivery_mode if delivery_mode is _UNSET else delivery_mode
@@ -317,6 +328,9 @@ def update_purchase(purchase, *, supplier=_UNSET, purchase_date=_UNSET, currency
                 delivery_mode = PurchaseDeliveryMode(delivery_mode)
             except ValueError as exc:
                 raise PurchaseValidationError("Invalid purchase delivery mode.") from exc
+            if correcting and (current.delivery_mode != PurchaseDeliveryMode.IMMEDIATE
+                               or delivery_mode != PurchaseDeliveryMode.IMMEDIATE):
+                raise PurchaseValidationError("Corrections must preserve the ordinary purchase delivery mode.")
             purchase_day = current.purchase_date if purchase_date is _UNSET else _date(purchase_date, "purchase_date")
             currency = current.currency if currency is _UNSET else resolve_currency(currency)
             if not currency.is_active:
@@ -354,9 +368,13 @@ def update_purchase(purchase, *, supplier=_UNSET, purchase_date=_UNSET, currency
                     discount_allocated=row["discount"], net_total=row["net"],
                     measured_weight_kg=row["measured_weight_kg"], freight_allocated=row["freight_allocated"],
                 )
+            new_state = snapshot(current)
+            if correcting:
+                old_state["submitted_version"] = new_state["submitted_version"] = correction_version
             record_audit_event(user=actor, action=AuditAction.UPDATE, entity="Purchase",
                                entity_id=current.pk, reference=current.document_number,
-                               previous_state=old_state, new_state=_snapshot(current), reason="")
+                               previous_state=old_state, new_state=new_state,
+                               reason="Corrected a returned purchase" if correcting else "")
             return current
     except Purchase.DoesNotExist as exc:
         raise PurchaseValidationError("Purchase does not exist.") from exc
@@ -453,13 +471,27 @@ def _existing_retry(key, fingerprint):
     return Purchase.objects.get(pk=purchase_id)
 
 
+def _lock_receipt_inventory(purchase):
+    # Match the inventory and sale posting lock order before writing financial effects.
+    products = Product.objects.select_for_update().filter(pk__in=purchase.lines.values("product_id")).order_by("pk")
+    list(products.values_list("pk", flat=True))
+    Warehouse.objects.select_for_update().only("pk").get(pk=purchase.warehouse_id)
+
+
 @transaction.atomic
-def _post_effects(purchase, actor, idempotency_key):
-    purchase = Purchase.objects.select_for_update().select_related("supplier", "currency", "warehouse").get(pk=purchase.pk)
-    if purchase.status == PurchaseStatus.POSTED:
-        return purchase
-    if purchase.status != PurchaseStatus.DRAFT:
-        raise PurchaseValidationError("Only a draft purchase can be posted.")
+def _post_effects(purchase, actor, idempotency_key, *, approval=None):
+    if approval is None:
+        purchase = Purchase.objects.select_for_update().select_related("supplier", "currency").get(pk=purchase.pk)
+        if purchase.status == PurchaseStatus.POSTED:
+            return purchase
+        if purchase.status != PurchaseStatus.DRAFT:
+            raise PurchaseValidationError("Only a draft purchase can be posted.")
+        _lock_receipt_inventory(purchase)
+    elif (
+        purchase.status != PurchaseStatus.APPROVED or purchase.pk != approval.purchase_id
+        or purchase.submitted_version != approval.version
+    ):
+        raise PurchaseValidationError("Only the approved purchase version can be posted.")
     validate_purchase(purchase)
     assert_posting_date_open(purchase.purchase_date)
     from inventory.services import resolve_warehouse_account
@@ -513,7 +545,15 @@ def _post_effects(purchase, actor, idempotency_key):
     previous = _snapshot(purchase)
     purchase.status = PurchaseStatus.POSTED
     purchase.posted_at = timezone.now()
-    purchase.save(update_fields=["status", "posted_at", "created_at"])
+    if approval is None:
+        purchase.save(update_fields=["status", "posted_at", "created_at"])
+    else:
+        updated = Purchase.objects.all()._post_approved_version(
+            pk=purchase.pk, version=approval.version, posted_at=purchase.posted_at,
+        )
+        if not updated:
+            raise PurchaseValidationError("The approved purchase changed during posting.")
+        PurchaseFinancialPosting.objects.create(approval=approval, journal_entry=journal, posted_by=actor)
     posted_state = _snapshot(purchase)
     posted_state.update({
         "journal_entry_id": journal.pk,
@@ -522,6 +562,10 @@ def _post_effects(purchase, actor, idempotency_key):
         "stock_movement_references": movement_references,
         "transit_lot_ids": transit_lot_ids,
     })
+    if approval is not None:
+        posted_state.update({
+            "approval_id": approval.pk, "submitted_version": approval.version, "invoice_id": approval.invoice_id,
+        })
     record_audit_event(user=actor, action=AuditAction.POST, entity="Purchase", entity_id=purchase.pk,
                        reference=purchase.document_number, previous_state=previous,
                        new_state=posted_state, reason="")

@@ -136,7 +136,14 @@ BINDING_TARGET_WAREHOUSE = "WAREHOUSE"
 BINDING_TARGET_SELF_USER = "SELF_USER"
 BINDING_TARGET_USER = "USER"
 BINDING_TARGET_FISCAL_PERIOD = "FISCAL_PERIOD"
+BINDING_TARGET_PARTY = "PARTY"
+BINDING_TARGET_CATEGORY = "CATEGORY"
+BINDING_TARGET_UOM = "UOM"
+BINDING_TARGET_PRODUCT = "PRODUCT"
 BINDING_TARGET_LANDED_COST_DOCUMENT = "LANDED_COST_DOCUMENT"
+BINDING_TARGET_PURCHASE = "PURCHASE"
+BINDING_TARGET_SALE = "SALE"
+BINDING_TARGET_DRAFT_FORM = "DRAFT_FORM"
 
 # Binding status vocabulary (server-owned operation metadata).
 BINDING_STATUS_DECLARED = "DECLARED"
@@ -352,6 +359,9 @@ _OPERATION_RESOURCE_BINDINGS = {
     "inventory.movement.view": _ResourceBinding(
         is_target_bound=True, target_kind=BINDING_TARGET_WAREHOUSE
     ),
+    "sales.warehousecheck.issue": _ResourceBinding(
+        is_target_bound=True, target_kind=BINDING_TARGET_WAREHOUSE
+    ),
     "security.account.view_own": _ResourceBinding(
         is_target_bound=True, target_kind=BINDING_TARGET_SELF_USER
     ),
@@ -388,6 +398,22 @@ def _binding_target_model(kind):
         from django.contrib.auth import get_user_model
 
         return get_user_model()
+    if kind == BINDING_TARGET_PRODUCT:
+        from products.models import Product
+
+        return Product
+    if kind == BINDING_TARGET_CATEGORY:
+        from categories.models import Category
+
+        return Category
+    if kind == BINDING_TARGET_UOM:
+        from uom.models import UnitOfMeasure
+
+        return UnitOfMeasure
+    if kind == BINDING_TARGET_PARTY:
+        from parties.models import Party
+
+        return Party
     if kind == BINDING_TARGET_FISCAL_PERIOD:
         from fiscal_periods.models import FiscalPeriod
 
@@ -396,6 +422,18 @@ def _binding_target_model(kind):
         from purchases.models import LandedCostDocument
 
         return LandedCostDocument
+    if kind == BINDING_TARGET_PURCHASE:
+        from purchases.models import Purchase
+
+        return Purchase
+    if kind == BINDING_TARGET_SALE:
+        from sales.models import Sale
+
+        return Sale
+    if kind == BINDING_TARGET_DRAFT_FORM:
+        from documents.models import DraftForm
+
+        return DraftForm
     model = _BINDING_TARGET_MODELS.get(kind)
     if model is None:
         raise LookupError(kind)
@@ -683,6 +721,25 @@ def _gm_capability_keys():
             role__is_active=True,
             permission__is_active=True,
         ).values_list("permission__key", flat=True)
+    )
+
+
+def has_live_unscoped_grant(user, permission_key, *, at=None):
+    """Check prospective assignment eligibility, without asserting a session or access."""
+    at = at or timezone.now()
+    if not user.is_active or CATALOG_BY_KEY.get(permission_key, {}).get("scope_policy") != "NONE":
+        return False
+    permission = Permission.objects.filter(key=permission_key, is_active=True).first()
+    if permission is None:
+        return False
+    gm_assignment = _singleton_gm_assignment_id(user)
+    if gm_assignment and _linked_gm_assignment_is_active(user, gm_assignment, at):
+        if permission_key in _gm_capability_keys():
+            return True
+    overrides = _live_overrides(user, permission, at)
+    return not overrides.filter(effect=OverrideEffect.DENY).exists() and (
+        overrides.filter(effect=OverrideEffect.ALLOW).exists() or
+        permission_key in _union_of_active_role_permission_keys(user, at)
     )
 
 

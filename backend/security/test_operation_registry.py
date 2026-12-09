@@ -9,6 +9,7 @@ import security.mfa_views
 import security.audit_views
 import fiscal_periods.views
 import purchases.landed_cost_views
+import parties.views
 
 from security.operation_registry import (
     COLLECTION,
@@ -69,13 +70,21 @@ class OperationSpecValidationTests(SimpleTestCase):
 
     def test_warehouse_required_permission_is_rejected_until_target_binding_exists(self):
         with self.assertRaisesMessage(
-            ValueError, "no warehouse-target API operation"
+            ValueError, "No warehouse-target API operation"
         ):
             OperationSpec(
                 operation_id="test.inventory.view.collection",
                 permission_key="inventory.movement.view",
                 binding_kind=COLLECTION,
             )
+
+    def test_warehouse_check_rejects_collection_and_nonwarehouse_targets(self):
+        for binding in (
+            {"binding_kind": COLLECTION},
+            {"binding_kind": OBJECT, "target_kind": "SALE", "target_source": TARGET_URL_KWARG, "target_kwarg": "pk"},
+        ):
+            with self.subTest(binding=binding), self.assertRaisesMessage(ValueError, "must bind a warehouse URL target"):
+                OperationSpec(operation_id="test.warehousecheck", permission_key="sales.warehousecheck.issue", **binding)
 
     def test_request_user_cannot_choose_another_model(self):
         with self.assertRaises(ValueError):
@@ -94,7 +103,7 @@ class OperationSpecValidationTests(SimpleTestCase):
         self.assertEqual(operation.target_source, TARGET_URL_KWARG)
         self.assertEqual(operation.target_kwarg, "user_id")
 
-    def test_mounted_route_inventory_has_twenty_three_unique_operations(self):
+    def test_mounted_route_inventory_matches_declared_operations(self):
         expected = {
             "security.me.retrieve",
             "security.auth.logout_own",
@@ -116,12 +125,92 @@ class OperationSpecValidationTests(SimpleTestCase):
             "purchases.landedcost.object.retrieve",
             "purchases.landedcost.object.post",
             "purchases.landedcost.object.reverse",
+            "purchases.document.drafts.list",
+            "purchases.document.drafts.retrieve",
+            "purchases.document.drafts.create",
+            "purchases.document.drafts.edit",
+            "purchases.document.review.submit",
+            "purchases.document.review.list",
+            "purchases.document.review.assign",
+            "purchases.document.review.assigned_list",
+            "purchases.document.review.assigned_detail",
+            "purchases.document.review.return",
+            "purchases.document.commercial.approve",
+            "purchases.document.commercial.revoke_approval",
+            "purchases.document.commercial.list",
+            "purchases.document.financial.post",
+            "purchases.document.financial.list",
+            "purchases.document.invoice.attach",
+            "purchases.document.invoice.download",
+            "purchases.document.invoice.assigned_download",
+            "purchases.document.receipt.attach",
+            "purchases.document.receipt.download",
+            "purchases.document.receipt.assigned_download",
+            "purchases.document.draft_forms.list",
+            "purchases.document.draft_forms.create",
+            "purchases.document.draft_forms.retrieve",
+            "purchases.document.draft_forms.replace",
+            "purchases.document.draft_forms.complete",
+            "purchases.document.draft_forms.currencies",
+            "sales.document.drafts.list",
+            "sales.document.drafts.retrieve",
+            "sales.document.drafts.create",
+            "sales.document.drafts.edit",
+            "sales.document.review.submit",
+            "sales.document.review.list",
+            "sales.document.review.assign",
+            "sales.document.review.assigned_list",
+            "sales.document.review.assigned_detail",
+            "sales.document.review.return",
+            "sales.document.commercial.approve",
+            "sales.document.commercial.revoke_approval",
+            "sales.document.commercial.list",
+            "sales.document.financial.post",
+            "sales.document.financial.list",
+            "sales.warehousecheck.allocations.list",
+            "sales.warehousecheck.object.issue",
+            "sales.warehousecheck.handovers.list",
+            "sales.warehousecheck.object.confirm_handover",
+            "sales.document.evidence.attach",
+            "sales.document.evidence.download",
+            "sales.document.evidence.assigned_download",
+            "sales.document.draft_forms.list",
+            "sales.document.draft_forms.create",
+            "sales.document.draft_forms.retrieve",
+            "sales.document.draft_forms.replace",
+            "sales.document.draft_forms.complete",
+            "sales.document.draft_forms.currencies",
             "security.audit.events.list",
             "security.audit.integrity.view",
             "security.audit.events.export",
+            "parties.party.collection.create",
+            "parties.party.collection.list",
+            "parties.party.object.retrieve",
+            "parties.party.object.edit",
+            "parties.party.object.set_active",
+            "catalog.category.collection.list",
+            "catalog.category.collection.create",
+            "catalog.category.object.retrieve",
+            "catalog.category.object.edit",
+            "catalog.category.object.set_active",
+            "catalog.uom.collection.list",
+            "catalog.uom.collection.create",
+            "catalog.uom.object.retrieve",
+            "catalog.uom.object.edit",
+            "catalog.uom.object.set_active",
+            "warehouses.warehouse.collection.list",
+            "warehouses.warehouse.collection.create",
+            "warehouses.warehouse.object.retrieve",
+            "warehouses.warehouse.object.edit",
+            "warehouses.warehouse.object.set_active",
+            "products.product.collection.list",
+            "products.product.collection.create",
+            "products.product.object.retrieve",
+            "products.product.object.edit",
+            "products.product.object.set_active",
         }
         self.assertEqual(set(OPERATION_SPECS), expected)
-        self.assertEqual(len(OPERATION_SPECS), 23)
+        self.assertEqual(len(OPERATION_SPECS), 103)
 
     def test_shared_permission_key_can_have_distinct_collection_and_object_operations(self):
         collection = OPERATION_SPECS["purchases.landedcost.collection.list"]

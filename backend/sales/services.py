@@ -1,7 +1,9 @@
 from datetime import date
 import hashlib
+import json
 from decimal import Decimal
 
+from django.contrib.auth import get_user_model
 from django.db import models, transaction
 from django.utils import timezone
 
@@ -16,16 +18,20 @@ from customer_custody.services import create_ownership_entitlement, custody_bala
 from party_ledger.services import attribute_journal_line
 from parties.services import resolve_party
 from products.services import resolve_product
+from security.audit_chain import canonical_json_bytes
+from security.authorization import has_live_unscoped_grant
+from security.master_visibility import keeper_limited
+from security.mfa_policy import is_active_gm_holder
 from uom.models import UnitOfMeasure
 from warehouses.services import resolve_warehouse
 from security.models import AuditAction
 from security.services import record_audit_event
 
 from .models import (
-    COGSAdjustment, CheckStatus, NegativeCOGSObligation,
+    COGSAdjustment, CheckStatus, EDITABLE_SALE_STATUSES, NegativeCOGSObligation,
     NegativeCOGSReceiptAllocation,
-    PaymentMode, Sale, SaleLine, SaleLineWarehouseAllocation, SaleStatus,
-    SalesChannel, SaleType, WarehouseCheck, WarehouseCheckReversal,
+    PaymentMode, Sale, SaleLine, SaleLineWarehouseAllocation, SaleReviewAssignment, SaleReviewReturn, SaleStatus,
+    SalesChannel, SaleType, WarehouseCheck, WarehouseCheckHandover, WarehouseCheckReversal,
 )
 
 
@@ -37,6 +43,18 @@ COGS_ACCOUNT = "5100"
 
 class SalesValidationError(ValueError):
     pass
+
+
+class SaleReviewConflict(RuntimeError):
+    pass
+
+
+class SaleReviewForbidden(RuntimeError):
+    pass
+
+
+SALE_REVIEW_PERMISSION = "sales.document.review"
+SALE_ASSIGN_REVIEW_PERMISSION = "sales.document.assign_review"
 
 
 def _date(value):
@@ -158,6 +176,34 @@ def _sale_audit_snapshot(sale):
     }
 
 
+def _sale_totals(rows):
+    return {
+        "subtotal": sum((row["gross"] for row in rows), Decimal("0.00")),
+        "total_discount": sum((row["discount"] for row in rows), Decimal("0.00")),
+        "total": sum((row["net"] for row in rows), Decimal("0.00")),
+    }
+
+
+def _sale_line_values(row):
+    return {
+        "product": row["product"], "unit": row["unit"], "quantity": row["quantity"],
+        "unit_price": row["unit_price"], "discount": row["discount"],
+        "line_total": row["gross"], "net_total": row["net"], "transit_lot": row["transit_lot"],
+    }
+
+
+def _review_version(sale, snapshot):
+    payload = {
+        "sale_id": sale.pk,
+        "document_number": sale.document_number,
+        "snapshot": snapshot,
+    }
+    if sale.status == SaleStatus.RETURNED:
+        # Each correction cycle receives a fresh version, even with identical terms.
+        payload["previous_submitted_version"] = sale.submitted_version
+    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+
+
 def _check_audit_snapshot(check):
     return {
         "status": check.status, "sale_id": check.sale_id, "sale_line_id": check.sale_line_id,
@@ -199,15 +245,10 @@ def create_sale(*, customer, sale_date, currency, channel, payment_mode,
             document_number=document_number, customer=customer, sale_date=sale_day,
             currency=currency, exchange_rate=rate_value, rate_date=rate_day,
             sale_type=sale_type, channel=channel, payment_mode=payment_mode,
-            subtotal=sum((r["gross"] for r in rows), Decimal("0.00")),
-            total_discount=sum((r["discount"] for r in rows), Decimal("0.00")),
-            total=sum((r["net"] for r in rows), Decimal("0.00")), created_by=actor,
+            created_by=actor, **_sale_totals(rows),
         )
         for row in rows:
-            line = SaleLine.objects.create(sale=sale, product=row["product"], unit=row["unit"],
-                                    quantity=row["quantity"], unit_price=row["unit_price"],
-                                    discount=row["discount"], line_total=row["gross"], net_total=row["net"],
-                                    transit_lot=row["transit_lot"])
+            line = SaleLine.objects.create(sale=sale, **_sale_line_values(row))
             for alloc in row["allocations"]:
                 SaleLineWarehouseAllocation.objects.create(
                     sale_line=line, warehouse=alloc["warehouse"],
@@ -220,10 +261,228 @@ def create_sale(*, customer, sale_date, currency, channel, payment_mode,
     return sale
 
 
+def can_edit_ordinary_sale_draft(sale):
+    return (
+        sale.status in EDITABLE_SALE_STATUSES
+        and sale.sale_type == SaleType.AVAILABLE
+        and sale.journal_entry_id is None
+        and sale.finalized_at is None
+        and not sale.lines.filter(
+            models.Q(transit_lot__isnull=False)
+            | models.Q(warehouse_allocations__isnull=False)
+            | models.Q(warehouse_checks__isnull=False)
+            | models.Q(transit_allocation__isnull=False)
+        ).exists()
+    )
+
+
+def sale_review_version(sale):
+    if can_edit_ordinary_sale_draft(sale):
+        return _review_version(sale, _sale_audit_snapshot(sale))
+    return None
+
+
+@transaction.atomic
+def submit_sale_for_review(sale, *, version, user):
+    actor = _actor(user)
+    if actor is None:
+        raise SalesValidationError("An authenticated submitter is required.")
+    current = Sale.objects.select_for_update().get(pk=getattr(sale, "pk", sale))
+    if current.status == SaleStatus.SUBMITTED and current.submitted_version == version:
+        return current
+    if not can_edit_ordinary_sale_draft(current):
+        raise SaleReviewConflict("Only ordinary sales still in draft can enter review.")
+    before = _sale_audit_snapshot(current)
+    if version != _review_version(current, before):
+        raise SaleReviewConflict("The draft changed. Reload it before submitting for review.")
+
+    _customer(current.customer)
+    day = _date(current.sale_date)
+    currency = _currency(current.currency.code)
+    _rate(currency, current.exchange_rate, current.rate_date, day)
+    SalesChannel(current.channel)
+    PaymentMode(current.payment_mode)
+    original_lines = before["lines"]
+    rows = _line_rows([{
+        "product": line["product_id"], "unit": line["unit_id"], "quantity": line["quantity"],
+        "unit_price": line["unit_price"], "discount": line["discount"],
+    } for line in original_lines])
+    if any(line["line_total"] != row["gross"] or line["net_total"] != row["net"]
+           for line, row in zip(original_lines, rows, strict=True)):
+        raise SalesValidationError("Sale line amounts are inconsistent.")
+    if any(getattr(current, field) != amount for field, amount in _sale_totals(rows).items()):
+        raise SalesValidationError("Sale totals are inconsistent.")
+
+    previous_version = current.submitted_version
+    current.status = SaleStatus.SUBMITTED
+    current.submitted_by = actor
+    current.submitted_at = timezone.now()
+    current.submitted_version = version
+    current.save(update_fields=["status", "submitted_by", "submitted_at", "submitted_version"])
+    after = {**before, "status": current.status, "submitted_by_id": actor.pk,
+             "submitted_at": current.submitted_at, "submitted_version": version}
+    if previous_version:
+        before["submitted_version"] = previous_version
+    record_audit_event(
+        user=actor, action=AuditAction.UPDATE, entity="Sale", entity_id=current.pk,
+        reference=current.document_number,
+        reason="Resubmitted for review" if previous_version else "Submitted for review",
+        previous_state=before, new_state=after,
+    )
+    return current
+
+
+def current_sale_review_assignment(sale):
+    return sale.review_assignments.filter(version=sale.submitted_version).select_related("reviewer").first()
+
+
+@transaction.atomic
+def assign_sale_reviewer(sale, *, version, previous_assignment_id, reviewer_username, reason, user):
+    actor = _actor(user)
+    if actor is None or not is_active_gm_holder(actor):
+        raise SalesValidationError("An active General Manager is required to assign a reviewer.")
+    current = Sale.objects.select_for_update().get(pk=getattr(sale, "pk", sale))
+    if current.status != SaleStatus.SUBMITTED or current.submitted_version != version:
+        raise SaleReviewConflict("Reload the submitted sale before assigning a reviewer.")
+    previous = current_sale_review_assignment(current)
+    if previous_assignment_id != (previous.pk if previous is not None else None):
+        raise SaleReviewConflict("The reviewer changed. Reload the sale before assigning it again.")
+
+    reviewer = get_user_model().objects.filter(username=reviewer_username, is_active=True).first()
+    if reviewer is None or keeper_limited(reviewer) or not has_live_unscoped_grant(reviewer, SALE_REVIEW_PERMISSION):
+        raise SalesValidationError("Choose an active account with permission to review sales.")
+    if previous is not None and previous.reviewer_id == reviewer.pk:
+        return previous
+
+    assignment = SaleReviewAssignment.objects.create(
+        sale=current, version=version, reviewer=reviewer, assigned_by=actor, reason=reason,
+    )
+    record_audit_event(
+        user=actor, action=AuditAction.CREATE, entity="SaleReviewAssignment", entity_id=assignment.pk,
+        reference=current.document_number, reason=reason,
+        previous_state={"assignment_id": previous.pk, "reviewer_id": previous.reviewer_id} if previous else None,
+        new_state={"sale_id": current.pk, "submitted_version": version, "reviewer_id": reviewer.pk},
+    )
+    return assignment
+
+
+@transaction.atomic
+def return_sale_for_correction(sale, *, version, assignment_id, reason, user):
+    actor = _actor(user)
+    if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 500:
+        raise SalesValidationError("Enter a return reason of up to 500 characters.")
+    reason = reason.strip()
+    current = Sale.objects.select_for_update().filter(pk=getattr(sale, "pk", sale), status=SaleStatus.SUBMITTED).first()
+    assignment = current_sale_review_assignment(current) if current is not None else None
+    if (actor is None or assignment is None or assignment.reviewer_id != actor.pk
+            or keeper_limited(actor) or not has_live_unscoped_grant(actor, SALE_REVIEW_PERMISSION)):
+        raise SaleReviewForbidden("Only the active assigned reviewer can return a sale.")
+    if current.submitted_version != version or assignment.pk != assignment_id:
+        raise SaleReviewConflict("The review changed. Reload the assigned sale before returning it.")
+
+    returned = SaleReviewReturn.objects.create(
+        assignment=assignment, submitted_by_id=current.submitted_by_id, submitted_at=current.submitted_at,
+        reason=reason, submitted_snapshot=json.loads(canonical_json_bytes(_sale_audit_snapshot(current))),
+    )
+    if not Sale.objects.all()._transition_review_version(
+        pk=current.pk, version=version, expected_status=SaleStatus.SUBMITTED, new_status=SaleStatus.RETURNED,
+    ):
+        raise SaleReviewConflict("The review changed. Reload the assigned sale before returning it.")
+    before = {"status": current.status, "assignment_id": assignment.pk, "submitted_version": version}
+    record_audit_event(
+        user=actor, action=AuditAction.UPDATE, entity="Sale", entity_id=current.pk,
+        reference=current.document_number, reason=reason, previous_state=before,
+        new_state={**before, "status": SaleStatus.RETURNED, "review_return_id": returned.pk},
+    )
+    current.status = SaleStatus.RETURNED
+    return current
+
+
+_UNCHANGED_RATE = object()
+
+
+@transaction.atomic
+def update_sale_draft(sale, *, customer=None, sale_date=None, currency=None, channel=None,
+                      payment_mode=None, rate=_UNCHANGED_RATE, rate_date=_UNCHANGED_RATE,
+                      lines=None, removed_lines=(), correction_version=None, user=None):
+    """Recalculate an ordinary draft while preserving identities of retained lines."""
+    actor = _actor(user)
+    current = Sale.objects.select_for_update().get(pk=getattr(sale, "pk", sale))
+    if not can_edit_ordinary_sale_draft(current):
+        raise SalesValidationError("Only ordinary drafts without linked stock operations can be edited here.")
+    if (current.submitted_version if current.status == SaleStatus.RETURNED else None) != correction_version:
+        raise SalesValidationError("Reload the sale before saving a correction.")
+
+    before = _sale_audit_snapshot(current)
+    customer = current.customer if customer is None else _customer(customer)
+    sale_day = current.sale_date if sale_date is None else _date(sale_date)
+    currency = _currency(current.currency.code if currency is None else currency)
+    same_currency = currency.pk == current.currency_id
+    try:
+        channel = SalesChannel(current.channel if channel is None else channel)
+        payment_mode = PaymentMode(current.payment_mode if payment_mode is None else payment_mode)
+    except ValueError as exc:
+        raise SalesValidationError("Invalid channel or payment mode") from exc
+    if rate is _UNCHANGED_RATE:
+        rate = current.exchange_rate if same_currency else None
+    if rate_date is _UNCHANGED_RATE:
+        rate_date = current.rate_date if same_currency else None
+    rate, rate_date = _rate(currency, rate, rate_date, sale_day)
+    changes = {
+        "customer": customer, "sale_date": sale_day, "currency": currency,
+        "channel": channel, "payment_mode": payment_mode, "exchange_rate": rate, "rate_date": rate_date,
+    }
+
+    if removed_lines and lines is None:
+        raise SalesValidationError("Include the retained lines when removing draft lines.")
+    if lines is not None:
+        rows = _line_rows(lines)
+        if any(row["allocations"] or row["transit_lot"] is not None for row in rows):
+            raise SalesValidationError("Draft line edits accept ordinary stock lines only.")
+        existing = current.lines.in_bulk()
+        kept = [line["id"] for line in lines if "id" in line]
+        if len(kept) != len(set(kept)) or any(line_id not in existing for line_id in kept):
+            raise SalesValidationError("A retained line must belong to this draft and appear once.")
+        removed = [line["id"] for line in removed_lines]
+        if len(removed) != len(set(removed)) or set(removed) != existing.keys() - set(kept):
+            raise SalesValidationError("Identify each omitted draft line explicitly for removal.")
+        if removed:
+            current.lines.filter(pk__in=removed).delete()
+        for item, row in zip(lines, rows, strict=True):
+            values = _sale_line_values(row)
+            line_id = item.get("id")
+            if line_id is None:
+                SaleLine.objects.create(sale=current, **values)
+            else:
+                line = existing[line_id]
+                for field, value in values.items():
+                    setattr(line, field, value)
+                line.save(update_fields=list(values))
+        changes.update(_sale_totals(rows))
+
+    for field, value in changes.items():
+        setattr(current, field, value)
+    current.save(update_fields=list(changes))
+    record_audit_event(user=actor, action=AuditAction.UPDATE, entity="Sale",
+                       entity_id=current.pk, reference=current.document_number,
+                       previous_state=before, new_state=_sale_audit_snapshot(current))
+    return current
+
+
 def finalize_sale(*, sale, user=None, idempotency_key=None, allocations=None,
                   acknowledge_negative=False, temporary_unit_cost=None,
                   temporary_currency=None, temporary_rate=None,
                   temporary_rate_date=None):
+    return _finalize_sale(
+        sale=sale, user=user, idempotency_key=idempotency_key, allocations=allocations,
+        acknowledge_negative=acknowledge_negative, temporary_unit_cost=temporary_unit_cost,
+        temporary_currency=temporary_currency, temporary_rate=temporary_rate, temporary_rate_date=temporary_rate_date,
+    )
+
+
+def _finalize_sale(*, sale, user, allocations, approval=None, idempotency_key=None,
+                   acknowledge_negative=False, temporary_unit_cost=None, temporary_currency=None,
+                   temporary_rate=None, temporary_rate_date=None):
     """Finalize a Sale: revenue, invoice-time COGS for ordinary stock, ownership.
 
     Ordinary AVAILABLE (non-Transit) lines require explicit warehouse
@@ -237,10 +496,14 @@ def finalize_sale(*, sale, user=None, idempotency_key=None, allocations=None,
     actor = _actor(user)
     with transaction.atomic():
         sale = Sale.objects.select_for_update().select_related("customer", "currency").get(pk=getattr(sale, "pk", sale))
-        if sale.status == SaleStatus.FINALIZED:
-            return sale
-        if sale.status != SaleStatus.DRAFT:
-            raise SalesValidationError("Only draft Sales can be finalized")
+        if approval is None:
+            if sale.status == SaleStatus.FINALIZED:
+                return sale
+            if sale.status != SaleStatus.DRAFT:
+                raise SalesValidationError("Only draft Sales can be finalized")
+        elif (sale.status != SaleStatus.APPROVED or sale.pk != approval.sale_id
+              or sale.submitted_version != approval.version):
+            raise SaleReviewConflict("The approval or sale version changed.")
         before = _sale_audit_snapshot(sale)
         assert_posting_date_open(sale.sale_date)
         revenue = Account.objects.get(code=REVENUE_ACCOUNTS[sale.channel])
@@ -398,7 +661,12 @@ def finalize_sale(*, sale, user=None, idempotency_key=None, allocations=None,
         sale.status = SaleStatus.FINALIZED
         sale.finalized_at = timezone.now()
         sale.journal_entry = journal
-        sale.save(update_fields=["status", "finalized_at", "journal_entry"])
+        if approval is None:
+            sale.save(update_fields=["status", "finalized_at", "journal_entry"])
+        elif not Sale.objects.all()._post_approved_version(
+            pk=sale.pk, version=approval.version, journal_id=journal.pk, finalized_at=sale.finalized_at,
+        ):
+            raise SaleReviewConflict("The approval or sale version changed.")
         if sale.sale_type == SaleType.AVAILABLE:
             for line in SaleLine.objects.filter(sale=sale).order_by("id"):
                 entitlement = create_ownership_entitlement(
@@ -406,9 +674,11 @@ def finalize_sale(*, sale, user=None, idempotency_key=None, allocations=None,
                     user=actor,
                     idempotency_key=f"sale:{sale.pk}:line:{line.pk}:ownership",
                 )
-        record_audit_event(user=actor, action=AuditAction.POST, entity="Sale",
-                           entity_id=sale.pk, reference=sale.document_number,
-                           previous_state=before, new_state=_sale_audit_snapshot(sale))
+        after = _sale_audit_snapshot(sale)
+        if approval is not None:
+            after.update(approval_id=approval.pk, submitted_version=approval.version, invoice_id=approval.invoice_id)
+        record_audit_event(user=actor, action=AuditAction.POST, entity="Sale", entity_id=sale.pk,
+                           reference=sale.document_number, previous_state=before, new_state=after)
     return sale
 
 
@@ -420,7 +690,7 @@ def remaining_quantity(line):
 
 
 @transaction.atomic
-def prepare_warehouse_check(*, sale_line, warehouse, quantity=None, number=None, user=None):
+def prepare_warehouse_check(*, sale_line, warehouse, quantity=None, number=None, user=None, requires_handover=False):
     actor = _actor(user)
     line = SaleLine.objects.select_for_update().get(pk=getattr(sale_line, "pk", sale_line))
     warehouse = resolve_warehouse(warehouse)
@@ -436,7 +706,7 @@ def prepare_warehouse_check(*, sale_line, warehouse, quantity=None, number=None,
     if not number:
         number = f"WC-{line.sale.document_number}-{line.pk}-{line.warehouse_checks.count()+1}"
     check = WarehouseCheck.objects.create(number=number, sale=line.sale, sale_line=line,
-                                          warehouse=warehouse, quantity=quantity)
+                                          warehouse=warehouse, quantity=quantity, requires_handover=requires_handover)
     record_audit_event(user=actor, action=AuditAction.CREATE, entity="WarehouseCheck",
                        entity_id=check.pk, reference=check.number,
                        new_state=_check_audit_snapshot(check))
@@ -449,7 +719,7 @@ def finalize_warehouse_check(*, check, user=None, acknowledge_negative=False,
                              idempotency_key=None):
     actor = _actor(user)
     with transaction.atomic():
-        check = WarehouseCheck.objects.select_for_update().select_related(
+        check = WarehouseCheck.objects.select_for_update(of=("self",)).select_related(
             "sale", "sale_line__product", "sale_line__unit", "sale__customer"
         ).get(pk=getattr(check, "pk", check))
         if WarehouseCheckReversal.objects.filter(warehouse_check=check).exists():
@@ -641,7 +911,7 @@ def cancel_warehouse_check(*, check, reversal_date, reason, user=None,
     assert_posting_date_open(day)
 
     with transaction.atomic():
-        locked = WarehouseCheck.objects.select_for_update().select_related(
+        locked = WarehouseCheck.objects.select_for_update(of=("self",)).select_related(
             "sale", "sale_line__product", "sale__customer", "warehouse"
         ).get(pk=getattr(check, "pk", check))
         existing = WarehouseCheckReversal.objects.filter(
@@ -657,6 +927,8 @@ def cancel_warehouse_check(*, check, reversal_date, reason, user=None,
             raise SalesValidationError("This Warehouse Check has already been cancelled")
         if locked.status != CheckStatus.FINALIZED:
             raise SalesValidationError("Only a finalized Warehouse Check can be cancelled")
+        if WarehouseCheckHandover.objects.filter(warehouse_check=locked).exists():
+            raise SalesValidationError("This Warehouse Check has a confirmed physical handover")
         # Serialize cancellation with check finalization and Sales Return creation.
         SaleLine.objects.select_for_update().get(pk=locked.sale_line_id)
 
