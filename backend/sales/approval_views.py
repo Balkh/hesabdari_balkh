@@ -6,7 +6,7 @@ from rest_framework.parsers import JSONParser
 from rest_framework.response import Response
 
 from core.draft_documents_api import save_draft_once
-from core.draft_inputs import ApprovalRevocationInput, CommercialApprovalInput
+from core.draft_inputs import ApprovalReasonInput, CommercialApprovalInput
 from security.master_visibility import deny_scope, keeper_limited
 from security.operation_registry import BINDING_TARGET_SALE, OperationSpec, TARGET_URL_KWARG, erp_operations
 from security.permissions import HasErpOperation, IsAuthenticatedForERP, IsGMWithVerifiedMFA, RequireStrictRBAC
@@ -58,7 +58,7 @@ def approve(request, pk):
 @parser_classes([JSONParser])
 @permission_classes(GM_PERMISSIONS)
 def revoke_approval(request, pk):
-    return _apply(request, pk, ApprovalRevocationInput, REVOKE_APPROVAL_OPERATION, revoke_sale_approval)
+    return _apply(request, pk, ApprovalReasonInput, REVOKE_APPROVAL_OPERATION, revoke_sale_approval)
 
 
 @erp_operations(GET=OperationSpec(

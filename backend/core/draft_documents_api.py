@@ -63,7 +63,7 @@ def save_draft_once(request, input_class, service, *, operation, success_status,
 def draft_document_views(*, domain, model, draft_status, target_kind, date_field, party_field, detail_fields,
                          create, create_input, update=None, update_input=None, edit_fields=None,
                          submitted_statuses=(), review_version=None, review_fields=None, submitted_details=None,
-                         correction_status=None, return_details=None, submitted_filter=None, inspect_submission_operation=None):
+                         correction_status=None, return_details=None, submitted_filter=None, inspect_submission_operations=()):
     permission_key = f"{domain}.document.view"
     editable_statuses = (draft_status, correction_status) if correction_status else (draft_status,)
     submitted_clause = Q(status__in=submitted_statuses)
@@ -145,9 +145,9 @@ def draft_document_views(*, domain, model, draft_status, target_kind, date_field
         may_submit = review_version is not None and HasErpOperation.allows_projection_for_operation(
             request, f"{domain}.document.review.submit",
         )
-        may_inspect = bool(inspect_submission_operation and HasErpOperation.allows_projection_for_operation(
-            request, inspect_submission_operation,
-        ))
+        may_inspect = any(
+            HasErpOperation.allows_projection_for_operation(request, operation) for operation in inspect_submission_operations
+        )
         # The editable fields and correction or submission token must describe the same version.
         lock_document = may_submit or may_inspect or (return_details is not None and may_edit)
         with transaction.atomic() if lock_document else nullcontext():

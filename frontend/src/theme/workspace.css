@@ -390,6 +390,7 @@ body { margin: 0; background: var(--canvas); }
 .review-trace code { display: block; overflow-wrap: anywhere; margin-block-start: .35rem; }
 .review-assignment { border-block-start: 1px solid var(--border); padding-block-start: .7rem; }
 .review-return-action > summary { color: var(--warning); font-weight: 700; }
+.purchase-cancellation > summary { color: var(--danger); }
 .review-return-action form { display: grid; gap: .6rem; margin-block-start: .7rem; }
 .review-return-action textarea { display: block; }
 .review-return-action button { justify-self: start; white-space: normal; }

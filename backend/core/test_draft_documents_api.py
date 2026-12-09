@@ -28,7 +28,7 @@ from parties.services import create_party
 from party_ledger.models import PartyLedgerAttribution
 from products.services import create_product
 from purchases.models import (
-    Purchase, PurchaseApprovalRevocation, PurchaseCommercialApproval, PurchaseDeliveryMode, PurchaseEvidence,
+    Purchase, PurchaseApprovalRevocation, PurchaseCancellation, PurchaseCommercialApproval, PurchaseDeliveryMode, PurchaseEvidence,
     PurchaseEvidenceKind, PurchaseFinancialPosting, PurchaseLine, PurchaseReviewAssignment, PurchaseReviewReturn, PurchaseStatus,
 )
 from purchases.services import PurchaseValidationError, create_purchase, post_purchase
@@ -756,6 +756,93 @@ class DraftDocumentApiTests(TestCase):
         audit = AuditEvent.objects.get(entity="Purchase", action="POST")
         self.assertEqual((audit.new_state["approval_id"], audit.new_state["invoice_id"], audit.new_state["submitted_version"]),
                          (approval.pk, invoice_id, version))
+        self.assertTrue(verify_audit_chain()["valid"])
+
+    def test_approved_purchase_cancellation_is_terminal_permissioned_and_audited(self):
+        writer, _ = self.session("cancel-purchase-writer", "ACCOUNTANT")
+        gm, _, gm_session = self.gm_session("cancel-purchase-gm")
+        gm_session.mfa_verified_at = timezone.now()
+        gm_session.save(update_fields=["mfa_verified_at"])
+        cancel_key = "purchases.document.cancel"
+        operator, actor, _ = self.reviewer_session("cancel-purchase-operator", cancel_key)
+        UserPermissionOverride.objects.create(
+            user=actor, permission=Permission.objects.get(key="purchases.document.view"), effect="ALLOW",
+        )
+        viewer, _, _ = self.reviewer_session("cancel-purchase-viewer", "purchases.document.view")
+        keeper, keeper_user = self.session("cancel-purchase-keeper", "WAREHOUSE_KEEPER")
+        UserPermissionOverride.objects.create(
+            user=keeper_user, permission=Permission.objects.get(key=cancel_key), effect="ALLOW",
+        )
+        draft = f"/api/v1/purchases/drafts/{self.purchase.pk}/"
+        submitted = f"/api/v1/purchases/submitted/{self.purchase.pk}/"
+        approved = f"/api/v1/purchases/approved/{self.purchase.pk}/"
+        version = writer.get(draft).data["review_version"]
+        values = {"version": version, "approval_id": 1, "reason": " Supplier withdrew this order. "}
+
+        def send(client, path, body, key):
+            return client.post(path, body, format="json", HTTP_IDEMPOTENCY_KEY=key)
+
+        self.assertEqual(send(operator, approved + "cancel/", values, "draft").status_code, 409)
+        self.assertEqual(send(writer, draft + "submit/", {"version": version}, "submit").status_code, 200)
+        self.assertEqual(send(operator, approved + "cancel/", values, "submitted").status_code, 409)
+        invoice_bytes = b"%PDF-1.4\n1 0 obj\n(Cancelled purchase invoice)\nendobj\n%%EOF\n"
+        upload = writer.post(submitted + "invoices/", {
+            "version": version, "file": SimpleUploadedFile("invoice.pdf", invoice_bytes),
+        }, format="multipart")
+        self.assertEqual(upload.status_code, 200, upload.data)
+        invoice_id = upload.data["id"]
+        invoice_url = f"{submitted}invoices/{invoice_id}/"
+        approval_response = send(gm, submitted + "approve/", {
+            "version": version, "invoice_id": invoice_id, "invoice_check": "MATCHED",
+        }, "approve")
+        self.assertEqual(approval_response.status_code, 200, approval_response.data)
+        approval = PurchaseCommercialApproval.objects.get()
+        values["approval_id"] = approval.pk
+        self.assertTrue(operator.get(draft).data["submission"]["can_cancel"])
+        self.assertNotIn("can_post", operator.get(draft).data["submission"])
+        for client in (viewer, keeper):
+            self.assertEqual(send(client, approved + "cancel/", values, "denied").status_code, 403)
+        self.assertEqual(send(operator, approved + "cancel/", {**values, "reason": " "}, "blank").status_code, 400)
+        self.assertEqual(send(operator, approved + "cancel/", {**values, "approval_id": approval.pk + 1},
+                              "stale-approval").status_code, 409)
+        self.assertEqual(send(operator, approved + "cancel/", {**values, "version": "0" * 64}, "stale-version").status_code, 409)
+        with patch("purchases.approval.record_audit_event", side_effect=RuntimeError("fixture cancellation rollback")):
+            self.assertEqual(send(operator, approved + "cancel/", values, "cancel-once").status_code, 500)
+        self.assertFalse(PurchaseCancellation.objects.exists())
+        self.assertEqual(operator.get(draft).data["status"], PurchaseStatus.APPROVED)
+        for _ in range(2):
+            self.assertEqual(send(operator, approved + "cancel/", values, "cancel-once").status_code, 200)
+        self.assertEqual(send(operator, approved + "cancel/", values, "cancel-again").status_code, 409)
+        self.assertEqual(send(gm, approved + "revoke/", values, "revoke-cancelled").status_code, 409)
+        self.assertEqual(send(writer, approved + "post/", {"version": version, "approval_id": approval.pk},
+                              "post-cancelled").status_code, 409)
+        self.assertEqual(send(writer, draft + "submit/", {"version": version}, "resubmit-cancelled").status_code, 409)
+        self.assertEqual(writer.patch(draft, {"description": "Changed"}, format="json", HTTP_IDEMPOTENCY_KEY="edit").status_code, 403)
+        self.purchase.refresh_from_db()
+        self.assertIsNone(self.purchase.posted_at)
+        cancellation = PurchaseCancellation.objects.get(approval=approval)
+        self.assertEqual((cancellation.cancelled_by, cancellation.reason), (actor, values["reason"].strip()))
+        with self.assertRaises(PostedImmutabilityError):
+            cancellation.delete()
+        with self.assertRaises(PostedImmutabilityError):
+            self.purchase.delete()
+        detail = operator.get(draft).data
+        self.assertEqual(detail["status"], PurchaseStatus.CANCELLED)
+        self.assertNotIn("edit_fields", detail)
+        self.assertEqual(detail["submission"]["approval"]["invoice_id"], invoice_id)
+        self.assertEqual(detail["submission"]["cancellation"]["reason"], cancellation.reason)
+        self.assertNotIn("can_cancel", detail["submission"])
+        self.assertEqual(operator.get(invoice_url).content, invoice_bytes)
+        self.assertEqual(viewer.get(invoice_url).status_code, 403)
+        cancelled_rows = operator.get("/api/v1/purchases/cancelled/", {"q": self.purchase.document_number}).data["results"]
+        self.assertEqual([(row["id"], row["status"]) for row in cancelled_rows], [(self.purchase.pk, PurchaseStatus.CANCELLED)])
+        self.assertEqual(keeper.get("/api/v1/purchases/cancelled/").status_code, 403)
+        self.assertEqual(writer.get("/api/v1/purchases/approved/").data["count"], 0)
+        self.assertEqual(writer.get("/api/v1/purchases/posted/").data["count"], 0)
+        for model in (JournalEntry, StockMovement, PartyLedgerAttribution, PurchaseFinancialPosting, PurchaseApprovalRevocation):
+            self.assertFalse(model.objects.exists(), model)
+        audit = AuditEvent.objects.get(entity="PurchaseCancellation", action="UPDATE")
+        self.assertEqual((audit.user, audit.reason, audit.new_state["approval_id"]), (actor, cancellation.reason, approval.pk))
         self.assertTrue(verify_audit_chain()["valid"])
 
     def test_sale_submission_freezes_the_audited_version_and_lists_it_for_review(self):

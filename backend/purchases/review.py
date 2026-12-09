@@ -23,6 +23,7 @@ from .services import _commercial_snapshot, validate_purchase
 
 SUBMIT_PERMISSION = "purchases.document.submit"
 POST_PERMISSION = "purchases.document.post"
+CANCEL_PERMISSION = "purchases.document.cancel"
 SUBMIT_OPERATION = "purchases.document.review.submit"
 ASSIGN_REVIEW_PERMISSION = "purchases.document.assign_review"
 ASSIGN_REVIEW_OPERATION = "purchases.document.review.assign"
@@ -80,20 +81,24 @@ def purchase_review_version(purchase):
     return _review_version(purchase, snapshot) if snapshot is not None else None
 
 
-def can_submit_purchase(actor):
+def _can_run_purchase_operation(actor, permission):
     return bool(
         actor and getattr(actor, "is_authenticated", False) and not keeper_limited(actor)
         and has_live_unscoped_grant(actor, "purchases.document.view")
-        and has_live_unscoped_grant(actor, SUBMIT_PERMISSION)
+        and has_live_unscoped_grant(actor, permission)
     )
+
+
+def can_submit_purchase(actor):
+    return _can_run_purchase_operation(actor, SUBMIT_PERMISSION)
 
 
 def can_post_purchase(actor):
-    return bool(
-        actor and getattr(actor, "is_authenticated", False) and not keeper_limited(actor)
-        and has_live_unscoped_grant(actor, "purchases.document.view")
-        and has_live_unscoped_grant(actor, POST_PERMISSION)
-    )
+    return _can_run_purchase_operation(actor, POST_PERMISSION)
+
+
+def can_cancel_purchase(actor):
+    return _can_run_purchase_operation(actor, CANCEL_PERMISSION)
 
 
 @transaction.atomic

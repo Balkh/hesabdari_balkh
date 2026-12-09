@@ -13,14 +13,15 @@ class PurchaseStatus(models.TextChoices):
     APPROVED = "APPROVED", "Commercially approved"
     RETURNED = "RETURNED", "Returned for correction"
     POSTED = "POSTED", "Posted"
+    CANCELLED = "CANCELLED", "Cancelled before posting"
 
 
 EDITABLE_PURCHASE_STATUSES = (PurchaseStatus.DRAFT, PurchaseStatus.RETURNED)
-_LOCKED_PURCHASE_STATUSES = (PurchaseStatus.SUBMITTED, PurchaseStatus.APPROVED, PurchaseStatus.POSTED)
+_LOCKED_PURCHASE_STATUSES = (PurchaseStatus.SUBMITTED, PurchaseStatus.APPROVED, PurchaseStatus.POSTED, PurchaseStatus.CANCELLED)
 _RETAINED_PURCHASE_STATUSES = (*_LOCKED_PURCHASE_STATUSES, PurchaseStatus.RETURNED)
 _PURCHASE_REVIEW_TRANSITIONS = {
     PurchaseStatus.SUBMITTED: (PurchaseStatus.APPROVED, PurchaseStatus.RETURNED),
-    PurchaseStatus.APPROVED: (PurchaseStatus.RETURNED,),
+    PurchaseStatus.APPROVED: (PurchaseStatus.RETURNED, PurchaseStatus.CANCELLED),
 }
 
 
@@ -121,7 +122,9 @@ class Purchase(models.Model):
     class Meta:
         ordering = ["purchase_date", "document_number"]
         constraints = [models.CheckConstraint(
-            condition=(~models.Q(status__in=(PurchaseStatus.SUBMITTED, PurchaseStatus.APPROVED, PurchaseStatus.RETURNED)) | (
+            condition=(~models.Q(status__in=(
+                PurchaseStatus.SUBMITTED, PurchaseStatus.APPROVED, PurchaseStatus.RETURNED, PurchaseStatus.CANCELLED,
+            )) | (
                 models.Q(submitted_at__isnull=False, submitted_by__isnull=False, posted_at__isnull=True)
                 & ~models.Q(submitted_version="")
             )),
@@ -240,6 +243,13 @@ class PurchaseFinancialPosting(PurchaseWorkflowHistory):
     approval = models.OneToOneField(PurchaseCommercialApproval, on_delete=models.PROTECT, related_name="posting")
     journal_entry = models.OneToOneField("accounting.JournalEntry", on_delete=models.PROTECT, related_name="+")
     posted_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+
+
+class PurchaseCancellation(PurchaseWorkflowHistory):
+    approval = models.OneToOneField(PurchaseCommercialApproval, on_delete=models.PROTECT, related_name="cancellation")
+    cancelled_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    cancelled_at = models.DateTimeField(auto_now_add=True)
+    reason = models.CharField(max_length=500)
 
 
 class PurchaseLine(models.Model):
