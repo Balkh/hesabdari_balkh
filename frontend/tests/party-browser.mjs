@@ -76,9 +76,9 @@ async function chooseDraftReference(label, option) {
 async function waitText(text) {
   await until(() => evaluate('document.body.innerText.includes(' + literal(text) + ')'), text);
 }
-async function openDocumentWorkspace(name) {
+async function openWorkspace(name) {
   await clickText(name);
-  await until(() => evaluate('document.querySelector(".draft-heading h2")?.textContent.trim() === ' + literal(name)),
+  await until(() => evaluate('document.querySelector("main h2")?.textContent.trim() === ' + literal(name)),
     name + ' workspace');
 }
 async function screenshot(name) {
@@ -127,8 +127,10 @@ async function login(username) {
   await waitText(username);
 }
 async function chooseFixtureInvoice(path) {
+  const selector = 'input[type="file"][name="file"]:not(:disabled)';
+  await until(() => evaluate('Boolean(document.querySelector(' + literal(selector) + '))'), 'invoice upload input');
   const { root } = await call('DOM.getDocument');
-  const { nodeId } = await call('DOM.querySelector', { nodeId: root.nodeId, selector: 'input[type="file"][name="file"]' });
+  const { nodeId } = await call('DOM.querySelector', { nodeId: root.nodeId, selector });
   assert.ok(nodeId);
   await call('DOM.setFileInputFiles', { nodeId, files: [path] });
 }
@@ -226,7 +228,7 @@ try {
   await screenshot('party-workspace-fa');
   await clickText('English');
   for (const [label, resource, name] of [['Categories', 'categories', 'Browser category'], ['Units of measure', 'uom', 'Browser unit']]) {
-    await clickText(label);
+    await openWorkspace(label);
     await clickText('New record');
     await fill('fieldset input[required]', name);
     await clickText('Save');
@@ -261,9 +263,7 @@ try {
     await waitText(name);
   }
   console.log('REAL CATALOG BROWSER PASS: both identity workspaces, edit/status, search, RTL/LTR.');
-  await clickText('Products');
-  await until(() => evaluate('location.pathname === "/products" && ' +
-    'Array.from(document.querySelectorAll("main h2")).some(heading => heading.textContent.trim() === "Products")'), 'products workspace');
+  await openWorkspace('Products');
   await clickText('New record');
   await fill('input[name="code"]', 'BROWSER-ITEM');
   await fill('input[name="name"]', 'Browser product');
@@ -314,7 +314,7 @@ try {
   assert.equal(await evaluate('document.querySelector("main").dir'), 'rtl');
   await screenshot('products-fa');
   await clickText('English');
-  await clickText('Warehouses');
+  await openWorkspace('Warehouses');
   await clickText('New record');
   await fill('fieldset input[required]', 'Browser warehouse');
   await clickText('Save');
@@ -332,7 +332,7 @@ try {
   await screenshot('warehouses-fa');
   await clickText('English');
   console.log('REAL MASTER BROWSER PASS: product reference selectors and exact decimal editing, warehouse lifecycle, RTL/LTR.');
-  await openDocumentWorkspace('Purchases');
+  await openWorkspace('Purchases');
   await clickText('New form');
   await fill('input[name="purchase_date"]', '2026-01-15');
   await fill('textarea[name="description"]', 'Incomplete browser purchase');
@@ -412,7 +412,7 @@ try {
   console.log('REAL PURCHASE SUBMISSION PASS: exact draft, read-only review and pending evidence on mobile.');
   console.log('REAL PURCHASE INVOICE PASS: optional receipt leaves the invoice pending; both files download exactly on mobile Dari.');
 
-  await openDocumentWorkspace('Sales');
+  await openWorkspace('Sales');
   await clickText('New form');
   await fill('input[name="sale_date"]', '2026-01-15');
   await selectValue('select[name="channel"]', 'RETAIL');
@@ -575,7 +575,7 @@ try {
 
   await clickText('Sign out');
   await login('browser-gm');
-  await openDocumentWorkspace('Purchases');
+  await openWorkspace('Purchases');
   await clickText('Submitted for review');
   await waitText(purchaseNumber);
   await clickText('Open document');
@@ -583,7 +583,7 @@ try {
   await fill('textarea[name="reason"]', 'Check the supplier invoice');
   await clickText('Assign review');
   await waitText('Review assignment saved.');
-  await openDocumentWorkspace('Sales');
+  await openWorkspace('Sales');
   await clickText('Submitted for review');
   await fill('input[name="jalali_from"]', '1406/01/01');
   await clickText('Search');
@@ -677,7 +677,7 @@ try {
   await clickText('English');
   await clickText('Sign out');
   await login('browser-accountant');
-  await openDocumentWorkspace('Purchases');
+  await openWorkspace('Purchases');
   await clickText('Draft documents');
   await waitText('Returned for correction');
   await clickText('Open document');
@@ -714,7 +714,7 @@ try {
   await waitText('فاکتور پیوست شد');
   await call('Emulation.clearDeviceMetricsOverride');
   await clickText('English');
-  await openDocumentWorkspace('Sales');
+  await openWorkspace('Sales');
   await clickText('Draft documents');
   await waitText('Returned for correction');
   await clickText('Open document');
@@ -742,7 +742,7 @@ try {
   await clickText('English');
   await clickText('Sign out');
   await login('browser-gm');
-  await openDocumentWorkspace('Purchases');
+  await openWorkspace('Purchases');
   await clickText('Submitted for review');
   await waitText(purchaseNumber);
   await clickText('Open document');
@@ -776,9 +776,21 @@ try {
   await until(() => evaluate('document.querySelector(\'textarea[name="description"]\')?.closest("fieldset")?.disabled === false'),
     'the revoked purchase is editable again');
   console.log('REAL PURCHASE APPROVAL PASS: exact supplier invoice alone, verified GM, mobile Dari, and revocation history.');
+  await clickText('ارسال دوباره برای بررسی');
+  await waitText('در انتظار فاکتور تأمین‌کننده');
+  const finalPurchaseInvoice = join(profile, 'فاکتور خرید نهایی.pdf');
+  await writeFile(finalPurchaseInvoice, fixtureInvoice(purchaseNumber + ' final'));
+  await chooseFixtureInvoice(finalPurchaseInvoice);
+  await clickText('پیوست مدرک');
+  await until(() => evaluate('Boolean(document.querySelector(\'input[name="invoice_matches"]\'))'),
+    'supplier invoice ready for the final purchase approval');
+  await evaluate('document.querySelector(\'input[name="invoice_matches"]\').click()');
+  await clickText('تأیید تجاری این خرید');
+  await until(() => evaluate('document.querySelector(".commercial-approval")?.dataset.approved === "true"'),
+    'final purchase approved');
   await call('Emulation.clearDeviceMetricsOverride');
   await clickText('English');
-  await openDocumentWorkspace('Sales');
+  await openWorkspace('Sales');
   await clickText('Submitted for review');
   await clickText('Open document');
   await waitText('Attach this version’s invoice before approving it.');
@@ -825,7 +837,7 @@ try {
   await clickText('English');
   await clickText('Sign out');
   await login('browser-accountant');
-  await openDocumentWorkspace('Sales');
+  await openWorkspace('Sales');
   await clickText('Approved sales');
   await clickText('Open document');
   await waitText('Allocate warehouses and post');
@@ -862,6 +874,32 @@ try {
   await waitText('Warehouse check progress');
   await waitText('Remaining to check');
   console.log('REAL FINANCIAL SALE POSTING PASS: accountant authorization, fiscal-period rejection, split allocation in RTL, and journal receipt.');
+  await openWorkspace('Purchases');
+  await clickText('Approved purchases');
+  await waitText(purchaseNumber);
+  await clickText('Open document');
+  await waitText('Financial purchase posting');
+  await waitText('فاکتور خرید نهایی.pdf');
+  assert.equal(await evaluate('Boolean(document.querySelector(".commercial-revocation"))'), false);
+  await clickText('دری');
+  await evaluate('document.querySelector(".purchase-posting summary").click()');
+  await call('Emulation.setDeviceMetricsOverride', { width: 360, height: 800, deviceScaleFactor: 1, mobile: false });
+  await until(() => evaluate('document.documentElement.scrollWidth <= innerWidth'), 'purchase posting fits narrow Dari screens');
+  await evaluate('document.querySelector(".purchase-posting").scrollIntoView({block:"center"})');
+  await screenshot('purchase-posting-mobile-dari');
+  await clickText('ثبت مالی این خرید');
+  await waitText('خرید ثبت مالی شد.');
+  await until(() => evaluate('Boolean(document.querySelector(".purchase-posting.posting-receipt"))'), 'posted purchase receipt');
+  assert.equal(await evaluate('document.querySelector(\'.draft-stages button[aria-pressed="true"]\').textContent.trim()'),
+    'خریدهای ثبت‌شده');
+  assert.match(await evaluate('document.querySelector(".purchase-posting .commercial-approval-facts").textContent'), /JE-/);
+  assert.equal(await evaluate('Boolean(document.querySelector(".purchase-posting form, .commercial-revocation"))'), false);
+  await evaluate('document.querySelector(".purchase-posting").scrollIntoView({block:"center"})');
+  await screenshot('purchase-posted-mobile-dari');
+  await call('Emulation.clearDeviceMetricsOverride');
+  await clickText('English');
+  await waitText('Posted purchases');
+  console.log('REAL FINANCIAL PURCHASE POSTING PASS: supplier invoice alone, accountant posting, mobile Dari and journal receipt.');
   await clickText('Sign out');
   await login('browser-keeper');
   await clickText('Warehouses');

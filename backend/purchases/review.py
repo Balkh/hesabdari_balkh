@@ -22,6 +22,7 @@ from .models import (
 from .services import _commercial_snapshot, validate_purchase
 
 SUBMIT_PERMISSION = "purchases.document.submit"
+POST_PERMISSION = "purchases.document.post"
 SUBMIT_OPERATION = "purchases.document.review.submit"
 ASSIGN_REVIEW_PERMISSION = "purchases.document.assign_review"
 ASSIGN_REVIEW_OPERATION = "purchases.document.review.assign"
@@ -84,6 +85,14 @@ def can_submit_purchase(actor):
         actor and getattr(actor, "is_authenticated", False) and not keeper_limited(actor)
         and has_live_unscoped_grant(actor, "purchases.document.view")
         and has_live_unscoped_grant(actor, SUBMIT_PERMISSION)
+    )
+
+
+def can_post_purchase(actor):
+    return bool(
+        actor and getattr(actor, "is_authenticated", False) and not keeper_limited(actor)
+        and has_live_unscoped_grant(actor, "purchases.document.view")
+        and has_live_unscoped_grant(actor, POST_PERMISSION)
     )
 
 

@@ -22,14 +22,14 @@ from customer_custody.models import CustomerCustodyEvent, CustomerOwnershipEntit
 from documents.models import NumberSequence
 from fiscal_periods.services import close_period, create_period, reopen_period
 from inventory.models import StockMovement
-from inventory.services import assign_warehouse_account, receive_stock
+from inventory.services import InventoryValidationError, assign_warehouse_account, receive_stock
 from inventory.stock import stock_for
 from parties.services import create_party
 from party_ledger.models import PartyLedgerAttribution
 from products.services import create_product
 from purchases.models import (
     Purchase, PurchaseApprovalRevocation, PurchaseCommercialApproval, PurchaseDeliveryMode, PurchaseEvidence,
-    PurchaseEvidenceKind, PurchaseLine, PurchaseReviewAssignment, PurchaseReviewReturn, PurchaseStatus,
+    PurchaseEvidenceKind, PurchaseFinancialPosting, PurchaseLine, PurchaseReviewAssignment, PurchaseReviewReturn, PurchaseStatus,
 )
 from purchases.services import PurchaseValidationError, create_purchase, post_purchase
 from sales.models import (
@@ -656,6 +656,106 @@ class DraftDocumentApiTests(TestCase):
         self.assertEqual(writer.get(f"{submitted}invoices/{invoice_id}/").content, invoice_bytes)
         self.assertEqual(writer.get(approved_queue).data["count"], 0)
         self.assertEqual(tuple(model.objects.count() for model in ledger_models), before)
+        self.assertTrue(verify_audit_chain()["valid"])
+
+    def test_purchase_financial_posting_is_versioned_authorized_atomic_and_traceable(self):
+        accountant, author = self.session("purchase-post-accountant", "ACCOUNTANT")
+        keeper, keeper_user = self.session("purchase-post-keeper", "WAREHOUSE_KEEPER")
+        gm, manager, gm_session = self.gm_session("purchase-post-gm")
+        gm_session.mfa_verified_at = timezone.now()
+        gm_session.save(update_fields=["mfa_verified_at"])
+        post_key = "purchases.document.post"
+        poster, poster_user, _ = self.reviewer_session("purchase-post-only", post_key)
+        view_key = Permission.objects.get(key="purchases.document.view")
+        for user in (keeper_user, poster_user):
+            UserPermissionOverride.objects.create(user=user, permission=view_key, effect="ALLOW")
+        UserPermissionOverride.objects.create(user=keeper_user, permission=Permission.objects.get(key=post_key), effect="ALLOW")
+        draft = f"/api/v1/purchases/drafts/{self.purchase.pk}/"
+        submitted = f"/api/v1/purchases/submitted/{self.purchase.pk}/"
+        approved = f"/api/v1/purchases/approved/{self.purchase.pk}/"
+        version = accountant.get(draft).data["review_version"]
+        payload = {"version": version, "approval_id": 1}
+
+        def send(client, url, body, key):
+            return client.post(url, body, format="json", HTTP_IDEMPOTENCY_KEY=key)
+
+        self.assertEqual(send(accountant, approved + "post/", payload, "draft-post").status_code, 409)
+        self.assertEqual(send(accountant, draft + "submit/", {"version": version}, "posting-submit").status_code, 200)
+        self.assertEqual(send(accountant, approved + "post/", payload, "submitted-post").status_code, 409)
+        invoice_bytes = b"%PDF-1.4\n1 0 obj\n(Approved supplier invoice)\nendobj\n%%EOF\n"
+        invoice = accountant.post(submitted + "invoices/", {
+            "version": version, "file": SimpleUploadedFile("invoice.pdf", invoice_bytes),
+        }, format="multipart")
+        self.assertEqual(invoice.status_code, 200, invoice.data)
+        invoice_id = invoice.data["id"]
+        result = send(gm, submitted + "approve/", {
+            "version": version, "invoice_id": invoice_id, "invoice_check": "MATCHED",
+        }, "approve-for-posting")
+        self.assertEqual(result.status_code, 200, result.data)
+        approval = PurchaseCommercialApproval.objects.get()
+        payload["approval_id"] = approval.pk
+        self.assertTrue(poster.get(draft).data["submission"]["can_post"])
+        self.assertEqual(poster.get(f"{submitted}invoices/{invoice_id}/").content, invoice_bytes)
+        self.assertEqual(send(keeper, approved + "post/", payload, "keeper-post").status_code, 403)
+        self.assertEqual(keeper.get("/api/v1/purchases/posted/").status_code, 403)
+        self.assertEqual(send(poster, approved + "post/", {**payload, "approval_id": approval.pk + 1},
+                              "old-approval").status_code, 409)
+        self.assertEqual(send(poster, approved + "post/", {**payload, "version": "0" * 64},
+                              "old-version").status_code, 409)
+        missing_period = send(accountant, approved + "post/", payload, "financial-post")
+        self.assertEqual((missing_period.status_code, missing_period.data["error"]["code"]), (409, "purchase_post_period"))
+        day = self.purchase.purchase_date
+        period = create_period(name="Purchase posting", start_date=day, end_date=day)
+        close_period(period, user=manager, reason="Verify the period guard")
+        closed_period = send(accountant, approved + "post/", payload, "financial-post")
+        self.assertEqual(closed_period.status_code, 409)
+        reopen_period(period, user=manager, reason="Post the purchase fixture")
+        seed_chart_of_accounts()
+        unmapped = send(accountant, approved + "post/", payload, "financial-post")
+        self.assertEqual((unmapped.status_code, unmapped.data["error"]["code"]), (409, "purchase_post_setup"))
+        assign_warehouse_account(warehouse=self.warehouse, account=Account.objects.get(code="1410"))
+        PurchaseEvidence._base_manager.filter(pk=invoice_id).update(content=b"x" * len(invoice_bytes))
+        corrupt = send(accountant, approved + "post/", payload, "financial-post")
+        self.assertEqual((corrupt.status_code, corrupt.data["error"]["code"]), (503, "purchase_post_invoice"))
+        PurchaseEvidence._base_manager.filter(pk=invoice_id).update(content=invoice_bytes)
+        with patch("purchases.services.receive_stock", side_effect=InventoryValidationError("fixture receipt rollback")):
+            self.assertEqual(send(accountant, approved + "post/", payload, "financial-post").status_code, 409)
+        for model in (JournalEntry, StockMovement, PartyLedgerAttribution, PurchaseFinancialPosting):
+            self.assertFalse(model.objects.exists(), model)
+        self.assertEqual(accountant.get(draft).data["status"], PurchaseStatus.APPROVED)
+        for _ in range(2):
+            posted = send(accountant, approved + "post/", payload, "financial-post")
+            self.assertEqual(posted.status_code, 200, posted.data)
+        self.assertEqual(send(accountant, approved + "post/", payload, "second-post").status_code, 409)
+        self.assertEqual(send(gm, approved + "revoke/", {**payload, "reason": "Already posted"},
+                              "post-revoke").status_code, 409)
+        self.purchase.refresh_from_db()
+        self.assertEqual(self.purchase.status, PurchaseStatus.POSTED)
+        posting = PurchaseFinancialPosting.objects.get(approval=approval)
+        journal = JournalEntry.objects.get()
+        self.assertEqual((posting.journal_entry, posting.posted_by), (journal, author))
+        self.assertEqual(journal.source_id, self.purchase.document_number)
+        self.assertEqual(journal.lines.get(account__code="1410").debit, Decimal("24.69"))
+        payable = journal.lines.get(account__code="2110")
+        self.assertEqual(payable.credit, Decimal("24.69"))
+        self.assertEqual(PartyLedgerAttribution.objects.get().party, self.supplier)
+        self.assertEqual(StockMovement.objects.get().reference, f"{self.purchase.document_number}:LINE:{self.purchase.lines.get().pk}")
+        self.assertEqual(stock_for(self.product, self.warehouse), 2)
+        self.assertEqual(accountant.get("/api/v1/purchases/approved/").data["count"], 0)
+        posted_row, = accountant.get("/api/v1/purchases/posted/").data["results"]
+        self.assertEqual((posted_row["id"], posted_row["status"]), (self.purchase.pk, PurchaseStatus.POSTED))
+        self.assertEqual(accountant.get(f"/api/v1/purchases/drafts/{self.posted.pk}/").status_code, 403)
+        detail = accountant.get(draft).data
+        self.assertNotIn("edit_fields", detail)
+        self.assertNotIn("can_post", detail["submission"])
+        self.assertEqual(detail["submission"]["posting"]["journal_number"], journal.number)
+        self.assertNotIn("journal_number", poster.get(draft).data["submission"]["posting"])
+        self.assertEqual(poster.get(f"{submitted}invoices/{invoice_id}/").content, invoice_bytes)
+        with self.assertRaises(PostedImmutabilityError):
+            posting.delete()
+        audit = AuditEvent.objects.get(entity="Purchase", action="POST")
+        self.assertEqual((audit.new_state["approval_id"], audit.new_state["invoice_id"], audit.new_state["submitted_version"]),
+                         (approval.pk, invoice_id, version))
         self.assertTrue(verify_audit_chain()["valid"])
 
     def test_sale_submission_freezes_the_audited_version_and_lists_it_for_review(self):

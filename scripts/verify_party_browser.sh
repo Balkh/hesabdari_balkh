@@ -54,6 +54,7 @@ sale = Sale.objects.get(status=SaleStatus.APPROVED)
 assert not JournalEntry.objects.exists() and not StockMovement.objects.exists()
 seed_chart_of_accounts()
 create_period(name="Browser posting fixture", start_date=date(2026, 1, 1), end_date=date(2026, 12, 31))
+assign_warehouse_account(warehouse=Warehouse.objects.get(name="Browser warehouse"), account="1410")
 line = sale.lines.get()
 for warehouse_name, account, cost in (
     ("Keeper assigned warehouse", "1410", "4.0000"),
@@ -188,7 +189,7 @@ from inventory.models import StockMovement
 from inventory.stock import stock_for
 from party_ledger.models import PartyLedgerAttribution
 from documents.models import DraftForm
-from purchases.models import Purchase, PurchaseApprovalRevocation, PurchaseCommercialApproval, PurchaseEvidence, PurchaseEvidenceKind, PurchaseReviewAssignment, PurchaseReviewReturn, PurchaseStatus
+from purchases.models import Purchase, PurchaseApprovalRevocation, PurchaseCommercialApproval, PurchaseEvidence, PurchaseEvidenceKind, PurchaseFinancialPosting, PurchaseReviewAssignment, PurchaseReviewReturn, PurchaseStatus
 from sales.models import CheckStatus, Sale, SaleApprovalRevocation, SaleCommercialApproval, SaleEvidence, SaleLineWarehouseAllocation, SaleReviewAssignment, SaleReviewReturn, SaleStatus, WarehouseCheck, WarehouseCheckHandover
 from security.audit_chain import verify_audit_chain
 from security.models import AuditEvent
@@ -204,21 +205,21 @@ assert product.is_active and product.category.name == "Browser category" and pro
 warehouse = Warehouse.objects.get(name="Browser warehouse")
 assert warehouse.name_fa == "گدام آزمایشی" and warehouse.is_active
 purchase = Purchase.objects.get()
-assert purchase.status == PurchaseStatus.RETURNED and purchase.supplier.name == "Browser seed"
-assert purchase.submitted_by.username == "browser-accountant" and purchase.submitted_at and len(purchase.submitted_version) == 64
+assert purchase.status == PurchaseStatus.POSTED and purchase.supplier.name == "Browser seed"
+assert purchase.submitted_by.username == "browser-gm" and purchase.posted_at and len(purchase.submitted_version) == 64
 assert AuditEvent.objects.filter(entity="Purchase", entity_id=str(purchase.pk), reason="Submitted for review").count() == 1
-assert AuditEvent.objects.filter(entity="Purchase", entity_id=str(purchase.pk), reason="Resubmitted for review").count() == 1
+assert AuditEvent.objects.filter(entity="Purchase", entity_id=str(purchase.pk), reason="Resubmitted for review").count() == 2
 assert purchase.warehouse == warehouse and purchase.description == "Corrected purchase after review"
 assert purchase.lines.get().quantity == 3 and str(purchase.total) == "37.04"
 assert str(purchase.lines.get().unit_price) == "12.3456"
-invoice = PurchaseEvidence.objects.filter(purchase=purchase, kind=PurchaseEvidenceKind.INVOICE).exclude(version=purchase.submitted_version).get()
+invoice = PurchaseEvidence.objects.get(purchase=purchase, kind=PurchaseEvidenceKind.INVOICE, filename="فاکتور خرید نمونه.pdf")
 assert invoice.version != purchase.submitted_version and invoice.filename == "فاکتور خرید نمونه.pdf"
-assert invoice.uploaded_by == purchase.submitted_by and len(invoice.content) == invoice.size_bytes
+assert invoice.uploaded_by.username == "browser-accountant" and len(invoice.content) == invoice.size_bytes
 assert AuditEvent.objects.filter(entity="PurchaseInvoice", entity_id=str(invoice.pk), action="CREATE").count() == 1
 assert AuditEvent.objects.filter(entity="PurchaseInvoice", entity_id=str(invoice.pk), action="ACCESS_GRANTED").count() == 2
 receipt = PurchaseEvidence.objects.get(purchase=purchase, kind=PurchaseEvidenceKind.WAREHOUSE_RECEIPT)
 assert receipt.version == invoice.version and receipt.filename == "رسید گدام نمونه.pdf"
-assert receipt.uploaded_by == purchase.submitted_by and len(receipt.content) == receipt.size_bytes
+assert receipt.uploaded_by == invoice.uploaded_by and len(receipt.content) == receipt.size_bytes
 assert AuditEvent.objects.filter(entity="PurchaseWarehouseReceipt", entity_id=str(receipt.pk), action="CREATE").count() == 1
 assert AuditEvent.objects.filter(entity="PurchaseWarehouseReceipt", entity_id=str(receipt.pk), action="ACCESS_GRANTED").count() == 2
 for entity, item in (("PurchaseInvoice", invoice), ("PurchaseWarehouseReceipt", receipt)):
@@ -234,16 +235,27 @@ assert purchase_return.submitted_by.username == "browser-accountant"
 assert purchase_return.submitted_snapshot["lines"][0]["quantity"] == 2
 assert purchase_return.submitted_snapshot["description"] == "Reviewed purchase draft"
 approved_invoice = PurchaseEvidence.objects.get(purchase=purchase, version=purchase.submitted_version)
-assert approved_invoice.kind == PurchaseEvidenceKind.INVOICE and approved_invoice.filename == "فاکتور خرید اصلاح شده.pdf"
-purchase_approval = PurchaseCommercialApproval.objects.get(purchase=purchase)
+assert approved_invoice.kind == PurchaseEvidenceKind.INVOICE and approved_invoice.filename == "فاکتور خرید نهایی.pdf"
+purchase_approval = PurchaseCommercialApproval.objects.get(purchase=purchase, version=purchase.submitted_version)
 assert purchase_approval.version == purchase.submitted_version and purchase_approval.invoice_id == approved_invoice.pk
 assert purchase_approval.approved_by.username == "browser-gm"
 assert purchase_approval.submitted_snapshot["lines"][0]["quantity"] == 3
 assert purchase_approval.submitted_snapshot["total"] == "37.04"
-purchase_revocation = PurchaseApprovalRevocation.objects.get(approval=purchase_approval)
+purchase_revocation = PurchaseApprovalRevocation.objects.get(approval__purchase=purchase)
+assert purchase_revocation.approval.invoice.filename == "فاکتور خرید اصلاح شده.pdf"
 assert purchase_revocation.revoked_by.username == "browser-gm" and purchase_revocation.reason == "شرایط حمل خرید باید بازبینی شود."
 assert AuditEvent.objects.filter(entity="PurchaseCommercialApproval", entity_id=str(purchase_approval.pk), action="APPROVE").count() == 1
-assert AuditEvent.objects.filter(entity="PurchaseCommercialApproval", entity_id=str(purchase_approval.pk), action="UPDATE").count() == 1
+assert AuditEvent.objects.filter(entity="PurchaseCommercialApproval", entity_id=str(purchase_revocation.approval_id), action="UPDATE").count() == 1
+posting = PurchaseFinancialPosting.objects.get(approval=purchase_approval)
+assert posting.posted_by.username == "browser-accountant" and purchase.posted_at >= purchase_approval.approved_at
+assert posting.journal_entry == JournalEntry.objects.get(source_type="PURCHASE", source_id=purchase.document_number)
+assert posting.journal_entry.lines.get(account__code="1410").debit == Decimal("37.04")
+assert posting.journal_entry.lines.get(account__code="2110").credit == Decimal("37.04")
+assert PartyLedgerAttribution.objects.filter(party=purchase.supplier).count() == 1
+assert StockMovement.objects.get(reference=f"{purchase.document_number}:LINE:{purchase.lines.get().pk}").quantity == 3
+assert stock_for(product, warehouse) == 3
+purchase_post = AuditEvent.objects.get(entity="Purchase", entity_id=str(purchase.pk), action="POST")
+assert purchase_post.new_state["approval_id"] == purchase_approval.pk and purchase_post.new_state["invoice_id"] == approved_invoice.pk
 sale = Sale.objects.get()
 assert sale.status == SaleStatus.FINALIZED and sale.customer == party
 assert sale.submitted_by.username == "browser-gm" and sale.submitted_at and len(sale.submitted_version) == 64

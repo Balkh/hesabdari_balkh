@@ -27,6 +27,14 @@ def active_purchase_approval(purchase):
     ).defer("submitted_snapshot").first()
 
 
+def approved_purchase_terms(purchase):
+    snapshot = {
+        **_commercial_snapshot(purchase), "status": PurchaseStatus.SUBMITTED, "submitted_by_id": purchase.submitted_by_id,
+        "submitted_at": purchase.submitted_at, "submitted_version": purchase.submitted_version,
+    }
+    return json.loads(canonical_json_bytes(snapshot))
+
+
 def _locked_version(purchase_id, *, version, expected_status, actor):
     if not is_active_gm_holder(actor) or not has_live_unscoped_grant(actor, APPROVAL_PERMISSION):
         raise PurchaseReviewForbidden()
@@ -52,13 +60,9 @@ def approve_purchase_version(purchase_id, *, version, invoice_id, invoice_check,
     if invoice_check != INVOICE_MATCHED:
         raise ValueError("Confirm that the supplier invoice matches the submitted purchase.")
     invoice = verified_purchase_invoice(purchase, invoice_id)
-    snapshot = {
-        **_commercial_snapshot(purchase), "submitted_by_id": purchase.submitted_by_id,
-        "submitted_at": purchase.submitted_at, "submitted_version": version,
-    }
     approval = PurchaseCommercialApproval.objects.create(
         purchase=purchase, version=version, invoice=invoice, approved_by=actor,
-        submitted_snapshot=json.loads(canonical_json_bytes(snapshot)),
+        submitted_snapshot=approved_purchase_terms(purchase),
     )
     _set_status(purchase, PurchaseStatus.APPROVED)
     record_audit_event(

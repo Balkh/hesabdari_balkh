@@ -138,6 +138,17 @@ def assert_posting_date_open(value):
     return None
 
 
+def lock_open_posting_period(day):
+    """Lock the required open period for a workflow's posting transaction."""
+    period = assert_posting_date_open(day)
+    if period is None:
+        raise PeriodValidationError("An open fiscal period is required for financial posting.")
+    locked = FiscalPeriod.objects.select_for_update().filter(pk=period.pk, status=PeriodStatus.OPEN).first()
+    if locked is None:
+        raise PeriodValidationError("The fiscal period is no longer open.")
+    return locked
+
+
 # ---------------------------------------------------------------------------
 # Lifecycle (all transitions atomic + audited)
 # ---------------------------------------------------------------------------

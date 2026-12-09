@@ -10,7 +10,7 @@ from security.models import AuditAction
 from security.services import record_audit_event
 
 from .models import Purchase, PurchaseApprovalRevocation, PurchaseEvidence, PurchaseEvidenceKind, PurchaseReviewReturn, PurchaseStatus
-from .review import PurchaseReviewConflict, PurchaseReviewForbidden, can_submit_purchase, require_purchase_assignment
+from .review import PurchaseReviewConflict, PurchaseReviewForbidden, can_post_purchase, can_submit_purchase, require_purchase_assignment
 
 
 PENDING_EVIDENCE = "PENDING_EVIDENCE"
@@ -101,18 +101,22 @@ def attach_purchase_evidence(purchase_id, *, version, kind, upload, actor):
 
 @transaction.atomic
 def read_purchase_evidence(purchase_id, evidence_id, *, kind, actor, download, assigned_only=False):
-    if not assigned_only and not can_submit_purchase(actor):
+    can_read_history = not assigned_only and can_submit_purchase(actor)
+    if not assigned_only and not can_read_history and not can_post_purchase(actor):
         raise PurchaseReviewForbidden()
-    statuses = (PurchaseStatus.SUBMITTED,) if assigned_only else (
-        PurchaseStatus.SUBMITTED, PurchaseStatus.APPROVED, PurchaseStatus.RETURNED,
-    )
+    if assigned_only:
+        statuses = (PurchaseStatus.SUBMITTED,)
+    elif can_read_history:
+        statuses = (PurchaseStatus.SUBMITTED, PurchaseStatus.APPROVED, PurchaseStatus.RETURNED, PurchaseStatus.POSTED)
+    else:
+        statuses = (PurchaseStatus.APPROVED, PurchaseStatus.POSTED)
     purchase = Purchase.objects.select_for_update().filter(pk=purchase_id, status__in=statuses).first()
     if purchase is None:
         raise PurchaseReviewForbidden()
     if assigned_only:
         require_purchase_assignment(purchase, actor)
-        files = _evidence_files(purchase)
-    else:
+    files = _evidence_files(purchase)
+    if can_read_history:
         returned = PurchaseReviewReturn.objects.filter(assignment__purchase_id=purchase.pk).values("assignment__version")
         revoked = PurchaseApprovalRevocation.objects.filter(approval__purchase_id=purchase.pk).values("approval__version")
         files = purchase.evidence_files.filter(Q(version=purchase.submitted_version) | Q(version__in=returned) | Q(version__in=revoked))

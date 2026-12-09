@@ -13,10 +13,11 @@ export type SavedForm = FormSummary & {
 };
 export type DocumentSummary = {
   id: number; document_number: string; document_date: string; currency_code: string;
-  status: "DRAFT" | "SUBMITTED" | "APPROVED" | "RETURNED" | "FINALIZED";
+  status: "DRAFT" | "SUBMITTED" | "APPROVED" | "RETURNED" | "FINALIZED" | "POSTED";
   submitted_at?: string;
   approved_at?: string;
   finalized_at?: string;
+  posted_at?: string;
   evidence_state?: DocumentEvidenceState;
 };
 export const documentEvidenceLimits = { files: 10, bytes: 5 * 1024 * 1024 };
@@ -36,6 +37,7 @@ export const maxPostingAllocations = 10_000;
 type PostedAllocation = { sale_line_id: number; warehouse_id: number; quantity: number;
   warehouse_name: string; warehouse_name_fa: string; checked_quantity?: number; delivered_quantity?: number };
 export type SalePosting = { posted_at: string; journal_number?: string; allocations?: PostedAllocation[] };
+export type PurchasePosting = { posted_at: string; posted_by: string; journal_number?: string };
 export type WarehouseCheckAllocation = {
   id: number; document_number: string; product_code: string; product_name: string; product_name_fa: string;
   quantity: number; checked_quantity: number;
@@ -64,6 +66,8 @@ export type PurchaseSubmission = {
   approval?: CommercialApproval;
   can_approve: boolean;
   can_revoke_approval: boolean;
+  can_post: boolean;
+  posting?: PurchasePosting;
 };
 export type DraftDocument = DocumentSummary & {
   edit_fields?: Record<string, unknown>; review_fields?: Record<string, unknown>; review_version?: string;
@@ -108,7 +112,7 @@ function checkedDocument(data: unknown, expectedStatuses?: readonly DocumentSumm
   const row = responseRecord(data);
   if (!positiveId(row.id) ||
       (row.status !== "DRAFT" && row.status !== "SUBMITTED" && row.status !== "APPROVED" &&
-        row.status !== "RETURNED" && row.status !== "FINALIZED") ||
+        row.status !== "RETURNED" && row.status !== "FINALIZED" && row.status !== "POSTED") ||
       (expectedStatuses && !expectedStatuses.includes(row.status)) || typeof row.document_number !== "string" ||
       typeof row.document_date !== "string" || typeof row.currency_code !== "string" ||
       (expectedStatuses?.includes("SUBMITTED") && typeof row.submitted_at !== "string") ||
@@ -116,12 +120,15 @@ function checkedDocument(data: unknown, expectedStatuses?: readonly DocumentSumm
         (typeof row.approved_at !== "string" || !Number.isFinite(Date.parse(row.approved_at)))) ||
       (expectedStatuses?.includes("FINALIZED") &&
         (typeof row.finalized_at !== "string" || !Number.isFinite(Date.parse(row.finalized_at)))) ||
+      (expectedStatuses?.includes("POSTED") &&
+        (typeof row.posted_at !== "string" || !Number.isFinite(Date.parse(row.posted_at)))) ||
       (row.evidence_state !== undefined && !isEvidenceState(row.evidence_state))) invalidResponse();
   return { id: row.id, status: row.status, document_number: row.document_number,
     document_date: row.document_date, currency_code: row.currency_code,
     evidence_state: row.evidence_state,
     approved_at: typeof row.approved_at === "string" ? row.approved_at : undefined,
     finalized_at: typeof row.finalized_at === "string" ? row.finalized_at : undefined,
+    posted_at: typeof row.posted_at === "string" ? row.posted_at : undefined,
     submitted_at: typeof row.submitted_at === "string" ? row.submitted_at : undefined };
 }
 
@@ -179,10 +186,20 @@ function checkedPurchaseSubmission(data: unknown, assignedOnly: boolean): Purcha
       (row.can_read_evidence &&
         (evidence.state === "INVOICE_ATTACHED") !== evidence.files.some(file => file.kind === "INVOICE"))) invalidResponse();
   const approval = row.approval === undefined ? undefined : checkedApproval(row.approval, evidence, row.can_read_evidence);
+  let posting: PurchasePosting | undefined;
+  if (row.posting !== undefined) {
+    const value = responseRecord(row.posting);
+    if (typeof value.posted_at !== "string" || !Number.isFinite(Date.parse(value.posted_at)) ||
+        typeof value.posted_by !== "string" || !value.posted_by || value.posted_by.length > 150 ||
+        (value.journal_number !== undefined && (typeof value.journal_number !== "string" ||
+          !value.journal_number || value.journal_number.length > 30))) invalidResponse();
+    posting = { posted_at: value.posted_at, posted_by: value.posted_by, journal_number: value.journal_number };
+  }
   return { submitted_at: row.submitted_at, submitted_by: row.submitted_by, version: row.version,
     subtotal: row.subtotal, discount: row.discount, freight: row.freight, total: row.total,
     evidence, can_attach_evidence: row.can_attach_evidence, assignment, approval,
     can_approve: row.can_approve === true, can_revoke_approval: row.can_revoke_approval === true,
+    can_post: row.can_post === true, posting,
     assign_review: manage && { current: manage.current === null ? null : checkedAssignment(manage.current) } };
 }
 
@@ -281,7 +298,7 @@ function documentPage(row: Record<string, unknown>, query: Query, statuses: read
   return { ...checkedPage(row, query, item => {
     const document = checkedDocument(item, statuses);
     if (document.status === "SUBMITTED" && !document.evidence_state) invalidResponse();
-    if ((document.status === "APPROVED" || document.status === "FINALIZED") &&
+    if ((document.status === "APPROVED" || document.status === "FINALIZED" || document.status === "POSTED") &&
         document.evidence_state !== "INVOICE_ATTACHED") invalidResponse();
     return document;
   }),
@@ -303,9 +320,9 @@ export async function getApprovedDocuments(domain: DraftDomain, query: DocumentQ
   return documentPage(row, query, ["APPROVED"]);
 }
 
-export async function getPostedSales(query: DocumentQuery, signal?: AbortSignal) {
-  const row = responseRecord(await request(paths.sales + "posted/" + queryString(query), { signal }));
-  return documentPage(row, query, ["FINALIZED"]);
+export async function getPostedDocuments(domain: DraftDomain, query: DocumentQuery, signal?: AbortSignal) {
+  const row = responseRecord(await request(paths[domain] + "posted/" + queryString(query), { signal }));
+  return documentPage(row, query, [domain === "purchases" ? "POSTED" : "FINALIZED"]);
 }
 
 export async function getAssignedDocuments(domain: DraftDomain, query: DocumentQuery, signal?: AbortSignal) {
@@ -317,7 +334,7 @@ function checkedDraftDetail(row: Record<string, unknown>, domain: DraftDomain, i
   expected?: readonly DocumentSummary["status"][], assignedOnly = false): DraftDocument {
   const summary = checkedDocument(row, expected);
   const version = row.review_version;
-  const inWorkflow = summary.status === "SUBMITTED" || summary.status === "APPROVED" || summary.status === "FINALIZED";
+  const inWorkflow = ["SUBMITTED", "APPROVED", "FINALIZED", "POSTED"].includes(summary.status);
   if (summary.id !== id || (version !== undefined &&
       (inWorkflow || typeof version !== "string" || !/^[0-9a-f]{64}$/.test(version)))) invalidResponse();
   if ((inWorkflow && row.edit_fields !== undefined) ||
@@ -329,10 +346,11 @@ function checkedDraftDetail(row: Record<string, unknown>, domain: DraftDomain, i
   const purchaseSubmission = domain === "purchases" && row.submission !== undefined
     ? checkedPurchaseSubmission(row.submission, assignedOnly) : undefined;
   if (purchaseSubmission) {
-    const approved = summary.status === "APPROVED";
-    if (approved !== Boolean(purchaseSubmission.approval) ||
-        (approved && (purchaseSubmission.can_approve || purchaseSubmission.can_attach_evidence || purchaseSubmission.assign_review)) ||
-        (!approved && purchaseSubmission.can_revoke_approval)) invalidResponse();
+    const afterApproval = summary.status === "APPROVED" || summary.status === "POSTED";
+    if (afterApproval !== Boolean(purchaseSubmission.approval) ||
+        (afterApproval && (purchaseSubmission.can_approve || purchaseSubmission.can_attach_evidence || purchaseSubmission.assign_review)) ||
+        (summary.status === "POSTED") !== Boolean(purchaseSubmission.posting) ||
+        (summary.status !== "APPROVED" && (purchaseSubmission.can_revoke_approval || purchaseSubmission.can_post))) invalidResponse();
   }
   if (submission) {
     const afterApproval = summary.status === "APPROVED" || summary.status === "FINALIZED";
@@ -352,7 +370,8 @@ function checkedDraftDetail(row: Record<string, unknown>, domain: DraftDomain, i
 export async function getDraftDocument(domain: DraftDomain, id: number, signal?: AbortSignal): Promise<DraftDocument> {
   const row = responseRecord(await request(objectPath(paths[domain] + "drafts/", id), { signal }));
   const document = checkedDraftDetail(row, domain, id);
-  if (domain === "purchases" && !["DRAFT", "RETURNED", "SUBMITTED", "APPROVED"].includes(document.status)) invalidResponse();
+  if ((domain === "purchases" && document.status === "FINALIZED") ||
+      (domain === "sales" && document.status === "POSTED")) invalidResponse();
   return document;
 }
 
@@ -401,6 +420,12 @@ export async function postApprovedSale(id: number, payload: {
   version: string; approval_id: number; allocations: PostingAllocation[];
 }, key: string, signal: AbortSignal) {
   const row = responseRecord(await post(objectPath(paths.sales + "approved/", id) + "post/", payload, signal, "POST", key));
+  if (row.id !== id) invalidResponse();
+}
+
+export async function postApprovedPurchase(id: number, payload: { version: string; approval_id: number },
+  key: string, signal: AbortSignal) {
+  const row = responseRecord(await post(objectPath(paths.purchases + "approved/", id) + "post/", payload, signal, "POST", key));
   if (row.id !== id) invalidResponse();
 }
 

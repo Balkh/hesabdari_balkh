@@ -36,6 +36,10 @@ class PurchaseQuerySet(models.QuerySet):
         current = self.filter(pk=pk, status=expected_status, submitted_version=version)
         return super(PurchaseQuerySet, current).update(status=new_status)
 
+    def _post_approved_version(self, *, pk, version, posted_at):
+        approved = self.filter(pk=pk, status=PurchaseStatus.APPROVED, submitted_version=version)
+        return super(PurchaseQuerySet, approved).update(status=PurchaseStatus.POSTED, posted_at=posted_at)
+
     def _contains_locked(self):
         return self.filter(status__in=_LOCKED_PURCHASE_STATUSES).exists()
 
@@ -230,6 +234,12 @@ class PurchaseApprovalRevocation(PurchaseWorkflowHistory):
     revoked_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
     revoked_at = models.DateTimeField(auto_now_add=True)
     reason = models.CharField(max_length=500)
+
+
+class PurchaseFinancialPosting(PurchaseWorkflowHistory):
+    approval = models.OneToOneField(PurchaseCommercialApproval, on_delete=models.PROTECT, related_name="posting")
+    journal_entry = models.OneToOneField("accounting.JournalEntry", on_delete=models.PROTECT, related_name="+")
+    posted_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
 
 
 class PurchaseLine(models.Model):

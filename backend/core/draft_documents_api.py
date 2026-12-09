@@ -63,7 +63,7 @@ def save_draft_once(request, input_class, service, *, operation, success_status,
 def draft_document_views(*, domain, model, draft_status, target_kind, date_field, party_field, detail_fields,
                          create, create_input, update=None, update_input=None, edit_fields=None,
                          submitted_statuses=(), review_version=None, review_fields=None, submitted_details=None,
-                         correction_status=None, return_details=None, submitted_filter=None):
+                         correction_status=None, return_details=None, submitted_filter=None, inspect_submission_operation=None):
     permission_key = f"{domain}.document.view"
     editable_statuses = (draft_status, correction_status) if correction_status else (draft_status,)
     submitted_clause = Q(status__in=submitted_statuses)
@@ -145,8 +145,11 @@ def draft_document_views(*, domain, model, draft_status, target_kind, date_field
         may_submit = review_version is not None and HasErpOperation.allows_projection_for_operation(
             request, f"{domain}.document.review.submit",
         )
+        may_inspect = bool(inspect_submission_operation and HasErpOperation.allows_projection_for_operation(
+            request, inspect_submission_operation,
+        ))
         # The editable fields and correction or submission token must describe the same version.
-        lock_document = may_submit or (return_details is not None and may_edit)
+        lock_document = may_submit or may_inspect or (return_details is not None and may_edit)
         with transaction.atomic() if lock_document else nullcontext():
             available = draft_projection(model.objects.filter(readable)).select_related("currency")
             if lock_document:
@@ -157,7 +160,7 @@ def draft_document_views(*, domain, model, draft_status, target_kind, date_field
             row = {field: getattr(draft, field) for field in (*REGISTER_FIELDS, *detail_fields)}
             editable = edit_fields(draft) if may_edit and draft.status in editable_statuses else None
             version = review_version(draft) if may_submit and draft.status in editable_statuses else None
-            may_inspect_submission = draft.status in submitted_statuses and (may_edit or may_submit)
+            may_inspect_submission = draft.status in submitted_statuses and (may_edit or may_submit or may_inspect)
             if editable is not None:
                 row["edit_fields"] = editable
                 row["reference_labels"] = draft_reference_labels(request, editable)
@@ -170,7 +173,9 @@ def draft_document_views(*, domain, model, draft_status, target_kind, date_field
                         row["submission"] = submitted_details(request, draft)
             if version and ("edit_fields" in row or "review_fields" in row):
                 row["review_version"] = version
-            if return_details is not None and (editable is not None or version or may_inspect_submission):
+            if return_details is not None and (editable is not None or version or (
+                may_inspect_submission and (may_edit or may_submit)
+            )):
                 returned = return_details(request, draft)
                 if returned is not None:
                     row["returned_review"] = returned

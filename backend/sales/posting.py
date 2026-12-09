@@ -4,8 +4,7 @@ from collections import Counter, defaultdict
 from django.db import transaction
 
 from accounting.models import Account
-from fiscal_periods.models import FiscalPeriod, PeriodStatus
-from fiscal_periods.services import PeriodValidationError, assert_posting_date_open
+from fiscal_periods.services import PeriodValidationError, lock_open_posting_period
 from inventory.models import WarehouseInventoryAccount
 from inventory.services import InventoryValidationError, resolve_warehouse_account
 from inventory.stock import stock_for
@@ -27,19 +26,6 @@ class SalePostingBlocked(RuntimeError):
     def __init__(self, code, message):
         super().__init__(message)
         self.code = code
-
-
-def _lock_open_period(day):
-    try:
-        period = assert_posting_date_open(day)
-    except PeriodValidationError as exc:
-        raise SalePostingBlocked("sale_post_period", str(exc)) from exc
-    if period is None:
-        raise SalePostingBlocked("sale_post_period", "An open fiscal period is required for financial posting.")
-    # A concurrent close may have committed while the row lock was being acquired.
-    locked = FiscalPeriod.objects.select_for_update().only("status").filter(pk=period.pk).first()
-    if locked is None or locked.status != PeriodStatus.OPEN:
-        raise SalePostingBlocked("sale_post_period", "The fiscal period is no longer open.")
 
 
 def _lock_allocated_stock(lines, rows):
@@ -110,7 +96,10 @@ def post_approved_sale(sale_id, *, version, approval_id, allocations, actor):
     verified_sale_invoice(sale, approval.invoice_id)
     _customer(sale.customer)
     _currency(sale.currency.code)
-    _lock_open_period(sale.sale_date)
+    try:
+        lock_open_posting_period(sale.sale_date)
+    except PeriodValidationError as exc:
+        raise SalePostingBlocked("sale_post_period", str(exc)) from exc
     grouped = _lock_allocated_stock(terms["lines"], allocations)
     try:
         return _finalize_sale(sale=sale, user=actor, approval=approval, allocations=grouped)

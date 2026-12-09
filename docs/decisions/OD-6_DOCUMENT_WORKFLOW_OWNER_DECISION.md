@@ -64,6 +64,8 @@ An approved but not-yet-posted document may not be edited while its approval rem
 
 Approval is separate from accounting posting. An approved document is not necessarily posted. Posting requires its own authorization, validation, evidence, period, idempotency, and accounting/domain controls.
 
+For an ordinary purchase with immediate warehouse receipt, the financial posting permission authorizes posting the current approved version in an open fiscal period. The supplier invoice used for approval is checked again. The purchase engine records the journal, supplier payable and stock receipt in one transaction and links the journal to the approval. The posted register preserves the approval and posting record.
+
 ## 9. Posted-document immutability
 
 A POSTED document is locked and must not be directly edited, overwritten, or deleted, including by the GM. Correction follows the approved reversal/adjustment or versioned correction path for that document type. No workflow permission can bypass this invariant.

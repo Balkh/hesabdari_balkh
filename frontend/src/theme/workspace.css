@@ -481,13 +481,13 @@ body { margin: 0; background: var(--canvas); }
 .commercial-revocation { border-block-start: 1px solid var(--border); padding-block-start: .65rem; }
 .commercial-revocation summary { cursor: pointer; color: var(--warning); font-weight: 700; }
 .commercial-revocation form { margin-block-start: .7rem; }
-.sale-posting {
+.sale-posting, .purchase-posting {
   padding: .85rem 1rem;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   background: var(--surface-quiet);
 }
-.sale-posting summary { cursor: pointer; font-weight: 740; color: var(--primary-strong); }
+.sale-posting summary, .purchase-posting summary { cursor: pointer; font-weight: 740; color: var(--primary-strong); }
 .posting-form, .posting-line { display: grid; grid-template-columns: minmax(0, 1fr); gap: .65rem; }
 .posting-form { margin-block-start: .75rem; }
 .posting-form .button { justify-self: start; white-space: normal; }

@@ -4,7 +4,8 @@ import { ApiRequestError, invalidResponse } from "../services/api";
 import {
   approveCommercialDocument, assignDocumentReview, attachPurchaseEvidence, attachSaleEvidence, completeDraftForm, editDraftDocument, getApprovedDocuments,
   getAssignedDocument, getAssignedDocuments,
-  getDraftDocument, getDraftDocuments, getDraftForm, getDraftForms, getPostedSales, getSubmittedDocuments, postApprovedSale,
+  getDraftDocument, getDraftDocuments, getDraftForm, getDraftForms, getPostedDocuments, getSubmittedDocuments,
+  postApprovedPurchase, postApprovedSale,
   returnDocumentReview, revokeCommercialDocumentApproval, documentEvidenceLimits, purchaseEvidenceDownloadUrl, saleEvidenceDownloadUrl,
   saveDraftForm, submitDraftForReview,
 } from "../services/draftApi";
@@ -12,6 +13,7 @@ import type { DocumentFilters, DraftDomain, DraftDocument, PostingAllocation, Do
 import { translations, type Language } from "../i18n/translations";
 import { draftLabels } from "../i18n/drafts";
 import { Button, Card } from "../components";
+import { draftReferenceName } from "../components/DraftReferenceDialog";
 import { actionsStyle, cellStyle, fieldStyle, helpStyle, noWrapStyle, noticeStyle, stackStyle, tableScrollStyle, tableStyle, toolbarStyle } from "../theme/sharedStyles";
 import type { Access } from "./CatalogPage";
 import { DraftEditor } from "./DraftEditor";
@@ -20,6 +22,7 @@ import { EvidenceStatus, DocumentEvidencePanel } from "./DocumentEvidencePanel";
 import { ReviewAssignmentPanel } from "./ReviewAssignmentPanel";
 import { ReviewReturnAction } from "./ReviewReturnAction";
 import { CommercialApprovalPanel } from "./CommercialApprovalPanel";
+import { PurchasePostingPanel } from "./PurchasePostingPanel";
 import { displayDraftDate, draftChanges, draftIsComplete, draftPayload, readDraftValues } from "./draftForm";
 import type { DraftValues } from "./draftForm";
 
@@ -49,7 +52,7 @@ function RegisterCell({ label, kind, children }: { label: string; kind?: "identi
 function DocumentState({ status, language }: { status: DraftDocument["status"]; language: Language }) {
   const d = draftLabels[language];
   const labels = { DRAFT: translations[language].draft, RETURNED: d.returned, SUBMITTED: d.submitted,
-    APPROVED: d.commerciallyApproved, FINALIZED: d.financiallyPosted };
+    APPROVED: d.commerciallyApproved, FINALIZED: d.financiallyPosted, POSTED: d.financiallyPosted };
   const tone = status === "DRAFT" ? "draft" : status === "RETURNED" ? "returned" : "done";
   return <span className="document-state" data-tone={tone}>{labels[status]}</span>;
 }
@@ -98,10 +101,10 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
       const requests = {
         submitted: () => assignedOnly ? getAssignedDocuments(domain, filters, signal) : getSubmittedDocuments(domain, filters, signal),
         approved: () => getApprovedDocuments(domain, filters, signal),
-        posted: getPostedSales,
+        posted: () => getPostedDocuments(domain, filters, signal),
         documents: () => getDraftDocuments(domain, filters, signal),
       };
-      const request = requests[tab](filters, signal);
+      const request = requests[tab]();
       request.then(value => {
         if (!signal.aborted) {
           setCanSearchParty(value.canSearchCounterparty);
@@ -200,9 +203,14 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
       if (controller.signal.aborted) return;
       if (denied(error)) { closeEditor(); setNotice("denied"); refreshList(); }
       else if (error instanceof ApiRequestError && [400, 413].includes(error.status)) setNotice(invalid);
-      else if (error instanceof ApiRequestError && error.code === "sale_post_period") setNotice("postingPeriodInvalid");
+      else if (error instanceof ApiRequestError && ["sale_post_period", "purchase_post_period"].includes(error.code)) {
+        setNotice("postingPeriodInvalid");
+      }
       else if (error instanceof ApiRequestError && error.code === "sale_post_stock") setNotice("postingStockInvalid");
-      else if (error instanceof ApiRequestError && error.code === "sale_post_invoice") setNotice("postingInvoiceInvalid");
+      else if (error instanceof ApiRequestError && ["sale_post_invoice", "purchase_post_invoice"].includes(error.code)) {
+        setNotice("postingInvoiceInvalid");
+      }
+      else if (error instanceof ApiRequestError && error.code === "purchase_post_setup") setNotice("postingInvalid");
       else if (error instanceof ApiRequestError && error.status === 409) {
         setNotice(["sale_review_conflict", "purchase_review_conflict"].includes(error.code) ? "reviewConflict" : "conflict");
       }
@@ -392,12 +400,27 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
     }, "postingInvalid");
   }
 
+  function postPurchase() {
+    if (panel?.kind !== "document" || assignedOnly) return;
+    const { id, purchase_submission: submission } = panel.document;
+    if (!submission?.can_post || !submission.approval) return;
+    const payload = { version: submission.version, approval_id: submission.approval.id };
+    void mutate(JSON.stringify(["purchase-post", id, payload]), async (key, signal) => {
+      await postApprovedPurchase(id, payload, key, signal);
+      await openAfterDecision(id, "posted", "postingSaved", signal);
+    }, "postingInvalid");
+  }
+
   const canSave = panel?.kind === "form" ? !panel.originOf && (panel.saved?.can_edit ?? true) : !!panel?.document.edit_fields && !!panel.values;
   const noticeText = notice === "denied" ? t.denied : notice === "unavailable" ? t.unavailable :
     notice === "uncertain" ? t.partyUncertain : notice === "noChange" ? t.partyNoChange :
     domain === "purchases" && notice === "returnSaved" ? d.purchaseReturnSaved :
     domain === "purchases" && notice === "resubmittedSuccess" ? d.purchaseResubmitted :
-    domain === "purchases" && notice === "approvalInvalid" ? d.purchaseApprovalInvalid : notice && d[notice];
+    domain === "purchases" && notice === "approvalInvalid" ? d.purchaseApprovalInvalid :
+    domain === "purchases" && notice === "postingSaved" ? d.purchasePostingSaved :
+    domain === "purchases" && notice === "postingInvalid" ? d.purchasePostingInvalid :
+    domain === "purchases" && notice === "postingPeriodInvalid" ? d.purchasePostingPeriod :
+    domain === "purchases" && notice === "postingInvoiceInvalid" ? d.purchasePostingInvoice : notice && d[notice];
   const success = notice === "saved" || notice === "completed" || notice === "edited" ||
     notice === "submittedSuccess" || notice === "purchaseSubmitted" || notice === "resubmittedSuccess" || notice === "noChange" ||
     notice === "assignmentSaved" || notice === "returnSaved" || notice === "evidenceSaved" ||
@@ -408,12 +431,12 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
   const submission = document?.submission;
   const purchaseSubmission = document?.purchase_submission;
   const returned = document?.returned_review;
+  const warehouseId = panel?.values?.header.warehouse;
+  const warehouse = document?.references[`warehouse:${warehouseId}`];
   const stages = [
     { id: "forms", label: d.forms }, { id: "documents", label: d.documents }, { id: "submitted", label: d.submitted },
     { id: "approved", label: domain === "sales" ? d.approvedSales : d.approvedPurchases },
-    ...(domain === "sales" ? [
-      { id: "posted", label: d.postedSales },
-    ] as const : []),
+    { id: "posted", label: domain === "sales" ? d.postedSales : d.postedPurchases },
   ] as const;
   const count = list && list !== "error" ? new Intl.NumberFormat(language === "fa" ? "fa-AF" : "en").format(list.value.count) : null;
   const dateLabel = language === "fa" ? d.jalaliDate : t.dateGregorian;
@@ -488,7 +511,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
               {list.kind === "approved" && <RegisterCell label={d.approvedOn}>
                 <bdi>{displayDraftDate(row.approved_at ?? "", language)}</bdi></RegisterCell>}
               {list.kind === "posted" && <RegisterCell label={d.postedOn}>
-                <bdi>{displayDraftDate(row.finalized_at ?? "", language)}</bdi></RegisterCell>}
+                <bdi>{displayDraftDate(row.finalized_at ?? row.posted_at ?? "", language)}</bdi></RegisterCell>}
               {list.kind === "documents" && <RegisterCell label={t.status}>
                 <DocumentState status={row.status} language={language} /></RegisterCell>}
               <RegisterCell label={t.details} kind="action"><Button variant="secondary" style={noWrapStyle} disabled={busy}
@@ -562,6 +585,9 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
         submission={purchaseSubmission} language={language} busy={busy}
         onApprove={purchaseSubmission.can_approve ? approveVersion : undefined}
         onRevoke={purchaseSubmission.can_revoke_approval ? revokeApproval : undefined} />}
+      {document && purchaseSubmission && <PurchasePostingPanel submission={purchaseSubmission}
+        warehouse={warehouse ? draftReferenceName(warehouse, language) : warehouseId} currency={document.currency_code}
+        language={language} busy={busy} onPost={postPurchase} />}
       {panel.values && (document && submission ?
         <SaleReviewDetails key={submission.version} document={document} submission={submission} values={panel.values} language={language}
           onAssign={assignedOnly ? undefined : assignReviewer} onReturn={assignedOnly ? returnForCorrection : undefined}

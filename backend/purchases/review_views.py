@@ -17,10 +17,14 @@ from security.permissions import HasErpOperation, IsAuthenticatedForERP, IsGMWit
 from .approval import APPROVE_OPERATION, REVOKE_APPROVAL_OPERATION, active_purchase_approval
 from .draft_inputs import purchase_draft_edit_fields
 from .evidence import INVOICE_ATTACHED, PENDING_EVIDENCE, REQUIRED_PURCHASE_EVIDENCE, purchase_evidence
-from .models import Purchase, PurchaseApprovalRevocation, PurchaseEvidence, PurchaseReviewAssignment, PurchaseReviewReturn, PurchaseStatus
+from .models import (
+    Purchase, PurchaseApprovalRevocation, PurchaseEvidence, PurchaseFinancialPosting, PurchaseReviewAssignment,
+    PurchaseReviewReturn, PurchaseStatus,
+)
+from .posting import POST_OPERATION
 from .review import (
     ASSIGN_REVIEW_OPERATION, ASSIGN_REVIEW_PERMISSION, RETURN_OPERATION, REVIEW_PERMISSION,
-    assign_purchase_reviewer, can_review_purchase,
+    assign_purchase_reviewer, can_post_purchase, can_review_purchase,
     PurchaseReviewConflict, PurchaseReviewForbidden, SUBMIT_OPERATION, SUBMIT_PERMISSION,
     can_submit_purchase, current_purchase_review_assignment, require_purchase_assignment, return_purchase_for_correction,
     submit_purchase_for_review,
@@ -29,6 +33,9 @@ from .review import (
 
 PURCHASE_TARGET = {"binding_kind": OBJECT, "target_kind": BINDING_TARGET_PURCHASE,
                    "target_source": TARGET_URL_KWARG, "target_kwarg": "pk"}
+POSTED_JOURNAL_PROJECTION = OperationSpec(
+    operation_id="purchases.document.posting.journal_reference", permission_key="accounting.journal.view", **PURCHASE_TARGET,
+)
 
 
 def _assignment_details(assignment):
@@ -39,8 +46,13 @@ def _assignment_details(assignment):
 
 
 def purchase_submission_details(request, purchase, *, assignment=None):
-    can_read = assignment is not None or can_submit_purchase(request.user)
-    can_attach = assignment is None and can_read and purchase.status == PurchaseStatus.SUBMITTED
+    can_submit = assignment is None and can_submit_purchase(request.user)
+    after_approval = purchase.status in (PurchaseStatus.APPROVED, PurchaseStatus.POSTED)
+    can_post = after_approval and can_post_purchase(request.user) and HasErpOperation.allows_projection_for_operation(
+        request, POST_OPERATION,
+    )
+    can_read = assignment is not None or can_submit or can_post
+    can_attach = can_submit and purchase.status == PurchaseStatus.SUBMITTED
     evidence = purchase_evidence(purchase, can_access_files=can_read)
     details = {
         "version": purchase.submitted_version,
@@ -62,7 +74,7 @@ def purchase_submission_details(request, purchase, *, assignment=None):
                 details["assign_review"] = {"current": _assignment_details(current_purchase_review_assignment(purchase))}
             if can_read and HasErpOperation.allows_projection_for_operation(request, APPROVE_OPERATION):
                 details["can_approve"] = True
-        elif purchase.status == PurchaseStatus.APPROVED:
+        elif after_approval:
             approval = active_purchase_approval(purchase)
             if approval is None:
                 raise PermissionDenied("The approved purchase version is unavailable.")
@@ -70,8 +82,16 @@ def purchase_submission_details(request, purchase, *, assignment=None):
                 "id": approval.pk, "approved_at": approval.approved_at,
                 "approved_by": approval.approved_by.get_username(), "invoice_id": approval.invoice_id,
             }
-            if is_gm and HasErpOperation.allows_projection_for_operation(request, REVOKE_APPROVAL_OPERATION):
-                details["can_revoke_approval"] = True
+            if purchase.status == PurchaseStatus.APPROVED:
+                if is_gm and HasErpOperation.allows_projection_for_operation(request, REVOKE_APPROVAL_OPERATION):
+                    details["can_revoke_approval"] = True
+                if can_post:
+                    details["can_post"] = True
+            else:
+                posting = PurchaseFinancialPosting.objects.select_related("journal_entry", "posted_by").get(approval=approval)
+                details["posting"] = {"posted_at": purchase.posted_at, "posted_by": posting.posted_by.get_username()}
+                if HasErpOperation.allows_object_projection(request, POSTED_JOURNAL_PROJECTION):
+                    details["posting"]["journal_number"] = posting.journal_entry.number
     return details
 
 
