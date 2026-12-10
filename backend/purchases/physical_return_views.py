@@ -20,18 +20,17 @@ from fiscal_periods.services import PeriodValidationError
 from inventory.models import MovementType, StockMovement
 from inventory.services import InventoryValidationError, returned_units_by_source
 from party_ledger.services import PartyLedgerValidationError
-from security.authorization import has_live_unscoped_grant
-from security.master_visibility import deny_scope, keeper_limited
+from security.master_visibility import deny_scope
 from security.operation_registry import OperationSpec, erp_operations
 from security.permissions import HasErpOperation, IsAuthenticatedForERP, RequireStrictRBAC
 
 from .models import Purchase, PurchaseDeliveryMode, PurchaseStatus
 from .posting import workflow_posting_exists
+from .review import VIEW_PERMISSION, can_view_purchase
 from .review_views import POSTED_JOURNAL_PROJECTION, PURCHASE_TARGET
 from .services import PURCHASE_RETURN_POST_OPERATION, PurchaseValidationError, post_purchase_return
 
 
-VIEW_PERMISSION = "purchases.document.view"
 RETURN_PERMISSION = "purchases.document.reverse"
 RETURN_ACCESS_DENIED = "PURCHASE_RETURN_ACCESS_REQUIRED"
 
@@ -132,7 +131,7 @@ def _post_return(request, purchase):
 @parser_classes([JSONParser])
 @permission_classes([IsAuthenticatedForERP, RequireStrictRBAC, HasErpOperation])
 def purchase_returns(request, pk):
-    if keeper_limited(request.user) or not has_live_unscoped_grant(request.user, VIEW_PERMISSION):
+    if not can_view_purchase(request.user):
         deny_scope(request, RETURN_ACCESS_DENIED)
     purchase = Purchase.objects.filter(
         workflow_posting_exists(), pk=pk, status=PurchaseStatus.POSTED, posted_at__isnull=False,
