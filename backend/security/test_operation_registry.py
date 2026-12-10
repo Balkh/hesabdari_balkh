@@ -137,6 +137,8 @@ class OperationSpecValidationTests(SimpleTestCase):
             "purchases.document.review.return",
             "purchases.document.commercial.approve",
             "purchases.document.commercial.revoke_approval",
+            "purchases.document.commercial.cancel",
+            "purchases.document.commercial.cancelled_list",
             "purchases.document.commercial.list",
             "purchases.document.financial.post",
             "purchases.document.financial.list",

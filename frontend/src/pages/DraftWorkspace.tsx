@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import { ApiRequestError, invalidResponse } from "../services/api";
 import {
   approveCommercialDocument, assignDocumentReview, attachPurchaseEvidence, attachSaleEvidence, completeDraftForm, editDraftDocument, getApprovedDocuments,
-  getAssignedDocument, getAssignedDocuments,
+  cancelApprovedPurchase, getAssignedDocument, getAssignedDocuments, getCancelledPurchases,
   getDraftDocument, getDraftDocuments, getDraftForm, getDraftForms, getPostedDocuments, getSubmittedDocuments,
   postApprovedPurchase, postApprovedSale,
   returnDocumentReview, revokeCommercialDocumentApproval, documentEvidenceLimits, purchaseEvidenceDownloadUrl, saleEvidenceDownloadUrl,
@@ -25,6 +25,7 @@ import { ReviewAssignmentPanel } from "./ReviewAssignmentPanel";
 import { ReviewReturnAction } from "./ReviewReturnAction";
 import { CommercialApprovalPanel } from "./CommercialApprovalPanel";
 import { PurchasePostingPanel } from "./PurchasePostingPanel";
+import { PurchaseCancellationPanel } from "./PurchaseCancellationPanel";
 import { displayDraftDate, draftChanges, draftIsComplete, draftPayload, readDraftValues } from "./draftForm";
 import type { DraftValues } from "./draftForm";
 
@@ -33,7 +34,7 @@ const denied = (error: unknown) => error instanceof ApiRequestError && [401, 403
 type Payload = ReturnType<typeof draftPayload>;
 type Loaded =
   | { kind: "forms"; value: Awaited<ReturnType<typeof getDraftForms>> }
-  | { kind: "documents" | "submitted" | "approved" | "posted"; value: Awaited<ReturnType<typeof getDraftDocuments>> };
+  | { kind: "documents" | "submitted" | "approved" | "posted" | "cancelled"; value: Awaited<ReturnType<typeof getDraftDocuments>> };
 type OriginOf = { saleId: number; revision: number };
 type Editor =
   | { kind: "form"; saved?: Pick<SavedForm, "id" | "revision" | "can_edit" | "can_complete" | "references">;
@@ -43,7 +44,7 @@ type Notice = "physicalPurchaseReturnSaved" | "physicalPurchaseReturnInvalid" | 
   "saved" | "completed" | "edited" | "submittedSuccess" | "purchaseSubmitted" | "invalid" | "conflict" | "denied" | "unavailable" |
   "uncertain" | "noChange" | "assignmentSaved" | "assignmentInvalid" | "invalidFilters" | "counterpartyDenied" |
   "returnSaved" | "returnInvalid" | "resubmittedSuccess" | "reviewConflict" | "evidenceSaved" | "evidenceInvalid" |
-  "approvalSaved" | "approvalInvalid" | "approvalRevoked" | "revokeInvalid" |
+  "approvalSaved" | "approvalInvalid" | "approvalRevoked" | "revokeInvalid" | "purchaseCancelSaved" | "purchaseCancelInvalid" |
   "postingSaved" | "postingInvalid" | "postingPeriodInvalid" | "postingStockInvalid" | "postingInvoiceInvalid";
 
 function RegisterCell({ label, kind, children }: { label: string; kind?: "identity" | "action"; children: ReactNode }) {
@@ -55,8 +56,8 @@ function RegisterCell({ label, kind, children }: { label: string; kind?: "identi
 function DocumentState({ status, language }: { status: DraftDocument["status"]; language: Language }) {
   const d = draftLabels[language];
   const labels = { DRAFT: translations[language].draft, RETURNED: d.returned, SUBMITTED: d.submitted,
-    APPROVED: d.commerciallyApproved, FINALIZED: d.financiallyPosted, POSTED: d.financiallyPosted };
-  const tone = status === "DRAFT" ? "draft" : status === "RETURNED" ? "returned" : "done";
+    APPROVED: d.commerciallyApproved, FINALIZED: d.financiallyPosted, POSTED: d.financiallyPosted, CANCELLED: d.purchaseCancelled };
+  const tone = status === "DRAFT" ? "draft" : status === "RETURNED" || status === "CANCELLED" ? "returned" : "done";
   return <span className="document-state" data-tone={tone}>{labels[status]}</span>;
 }
 
@@ -105,6 +106,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
         submitted: () => assignedOnly ? getAssignedDocuments(domain, filters, signal) : getSubmittedDocuments(domain, filters, signal),
         approved: () => getApprovedDocuments(domain, filters, signal),
         posted: () => getPostedDocuments(domain, filters, signal),
+        cancelled: () => getCancelledPurchases(filters, signal),
         documents: () => getDraftDocuments(domain, filters, signal),
       };
       const request = requests[tab]();
@@ -358,8 +360,8 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
     }, "evidenceInvalid");
   }
 
-  async function openAfterDecision(id: number, next: "approved" | "documents" | "posted",
-    notice: "approvalSaved" | "approvalRevoked" | "postingSaved", signal: AbortSignal) {
+  async function openAfterDecision(id: number, next: "approved" | "documents" | "posted" | "cancelled",
+    notice: "approvalSaved" | "approvalRevoked" | "postingSaved" | "purchaseCancelSaved", signal: AbortSignal) {
     if (signal.aborted) return;
     closeEditor();
     if (tab === next) refreshList();
@@ -427,6 +429,17 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
     }, "postingInvalid");
   }
 
+  function cancelPurchase(reason: string) {
+    if (panel?.kind !== "document" || assignedOnly) return;
+    const { id, purchase_submission: submission } = panel.document;
+    if (!submission?.approval || !submission.can_cancel) return;
+    const payload = { version: submission.version, approval_id: submission.approval.id, reason };
+    void mutate(JSON.stringify(["purchase-cancel", id, payload]), async (key, signal) => {
+      await cancelApprovedPurchase(id, payload, key, signal);
+      await openAfterDecision(id, "cancelled", "purchaseCancelSaved", signal);
+    }, "purchaseCancelInvalid");
+  }
+
   const canSave = panel?.kind === "form" ? !panel.originOf && (panel.saved?.can_edit ?? true) : !!panel?.document.edit_fields && !!panel.values;
   const noticeText = notice === "denied" ? t.denied : notice === "unavailable" ? t.unavailable :
     notice === "uncertain" ? t.partyUncertain : notice === "noChange" ? t.partyNoChange :
@@ -440,7 +453,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
   const success = notice === "physicalPurchaseReturnSaved" || notice === "saved" || notice === "completed" || notice === "edited" ||
     notice === "submittedSuccess" || notice === "purchaseSubmitted" || notice === "resubmittedSuccess" || notice === "noChange" ||
     notice === "assignmentSaved" || notice === "returnSaved" || notice === "evidenceSaved" ||
-    notice === "approvalSaved" || notice === "approvalRevoked" || notice === "postingSaved";
+    notice === "approvalSaved" || notice === "approvalRevoked" || notice === "postingSaved" || notice === "purchaseCancelSaved";
   const document = panel?.kind === "document" ? panel.document : undefined;
   const saved = panel?.kind === "form" ? panel.saved : undefined;
   const originOf = panel?.kind === "form" ? panel.originOf : undefined;
@@ -453,6 +466,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
     { id: "forms", label: d.forms }, { id: "documents", label: d.documents }, { id: "submitted", label: d.submitted },
     { id: "approved", label: domain === "sales" ? d.approvedSales : d.approvedPurchases },
     { id: "posted", label: domain === "sales" ? d.postedSales : d.postedPurchases },
+    ...(domain === "purchases" ? [{ id: "cancelled", label: d.cancelledPurchases }] as const : []),
   ] as const;
   const count = list && list !== "error" ? new Intl.NumberFormat(language === "fa" ? "fa-AF" : "en").format(list.value.count) : null;
   const dateLabel = language === "fa" ? d.jalaliDate : t.dateGregorian;
@@ -506,7 +520,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
             <thead role="rowgroup"><tr role="row">{(list.kind === "forms" ? [d.form, d.updated, t.status, t.details] :
               [t.number, dateLabel, t.currency,
                 ...(list.kind === "submitted" ? [d.submittedOn, d.evidence] : list.kind === "approved" ? [d.approvedOn] :
-                  list.kind === "posted" ? [d.postedOn] : [t.status]), t.details])
+                  list.kind === "posted" ? [d.postedOn] : list.kind === "cancelled" ? [d.cancelledOn] : [t.status]), t.details])
               .map(label => <th key={label} role="columnheader" style={cellStyle} scope="col">{label}</th>)}</tr></thead>
             <tbody role="rowgroup">{list.kind === "forms" ? list.value.results.map(row => <tr key={row.id} role="row">
               <RegisterCell label={d.form} kind="identity"><bdi className="register-id">#{row.id}</bdi></RegisterCell>
@@ -528,6 +542,8 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
                 <bdi>{displayDraftDate(row.approved_at ?? "", language)}</bdi></RegisterCell>}
               {list.kind === "posted" && <RegisterCell label={d.postedOn}>
                 <bdi>{displayDraftDate(row.finalized_at ?? row.posted_at ?? "", language)}</bdi></RegisterCell>}
+              {list.kind === "cancelled" && <RegisterCell label={d.cancelledOn}>
+                <bdi>{displayDraftDate(row.cancelled_at ?? "", language)}</bdi></RegisterCell>}
               {list.kind === "documents" && <RegisterCell label={t.status}>
                 <DocumentState status={row.status} language={language} /></RegisterCell>}
               <RegisterCell label={t.details} kind="action"><Button variant="secondary" style={noWrapStyle} disabled={busy}
@@ -607,6 +623,8 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
       {document && purchaseSubmission && <PurchasePostingPanel submission={purchaseSubmission}
         warehouse={warehouse ? draftReferenceName(warehouse, language) : warehouseId} currency={document.currency_code}
         language={language} busy={busy} onPost={postPurchase} />}
+      {document && purchaseSubmission && <PurchaseCancellationPanel key={`cancellation:${purchaseSubmission.version}`}
+        submission={purchaseSubmission} language={language} busy={busy} onCancel={cancelPurchase} />}
       {panel.values && (document && submission ?
         <SaleReviewDetails key={submission.version} document={document} submission={submission} values={panel.values} language={language}
           onAssign={assignedOnly ? undefined : assignReviewer} onReturn={assignedOnly ? returnForCorrection : undefined}

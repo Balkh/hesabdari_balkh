@@ -77,6 +77,8 @@ A POSTED document is locked and must not be directly edited, overwritten, or del
 - For a partially executed document, the completed portion and its history remain intact. Only the unexecuted remainder may be cancelled, with reason and authorization.
 - Cancellation must not reverse or erase already completed physical or financial events unless the applicable approved domain contract explicitly requires a separate reversal.
 
+For ordinary purchases, an account with purchase view and cancellation permission can cancel the current commercially approved version before financial posting. The cancellation records the actor, time and reason and preserves the approved invoice and version. The cancelled purchase remains available in the register for reference.
+
 ## 11. Partial operations
 
 The workflow must support partial execution where the document type permits it. Each completed portion must be traceable and idempotent. Remaining quantities/amounts must be derived without duplicating or overwriting completed events.

@@ -11,14 +11,15 @@ from security.models import AuditAction
 from security.services import record_audit_event
 
 from .evidence import verified_purchase_invoice
-from .models import Purchase, PurchaseApprovalRevocation, PurchaseCommercialApproval, PurchaseStatus
-from .review import PurchaseReviewConflict, PurchaseReviewForbidden
+from .models import Purchase, PurchaseApprovalRevocation, PurchaseCancellation, PurchaseCommercialApproval, PurchaseStatus
+from .review import PurchaseReviewConflict, PurchaseReviewForbidden, can_cancel_purchase
 from .services import _commercial_snapshot
 
 
 APPROVAL_PERMISSION = "purchases.document.approve"
 APPROVE_OPERATION = "purchases.document.commercial.approve"
 REVOKE_APPROVAL_OPERATION = "purchases.document.commercial.revoke_approval"
+CANCEL_OPERATION = "purchases.document.commercial.cancel"
 
 
 def active_purchase_approval(purchase):
@@ -35,9 +36,7 @@ def approved_purchase_terms(purchase):
     return json.loads(canonical_json_bytes(snapshot))
 
 
-def _locked_version(purchase_id, *, version, expected_status, actor):
-    if not is_active_gm_holder(actor) or not has_live_unscoped_grant(actor, APPROVAL_PERMISSION):
-        raise PurchaseReviewForbidden()
+def _locked_version(purchase_id, *, version, expected_status):
     purchase = Purchase.objects.select_for_update().filter(pk=purchase_id).first()
     if purchase is None:
         raise PurchaseReviewForbidden()
@@ -56,7 +55,9 @@ def _set_status(purchase, new_status):
 
 @transaction.atomic
 def approve_purchase_version(purchase_id, *, version, invoice_id, invoice_check, actor):
-    purchase = _locked_version(purchase_id, version=version, expected_status=PurchaseStatus.SUBMITTED, actor=actor)
+    if not is_active_gm_holder(actor) or not has_live_unscoped_grant(actor, APPROVAL_PERMISSION):
+        raise PurchaseReviewForbidden()
+    purchase = _locked_version(purchase_id, version=version, expected_status=PurchaseStatus.SUBMITTED)
     if invoice_check != INVOICE_MATCHED:
         raise ValueError("Confirm that the supplier invoice matches the submitted purchase.")
     invoice = verified_purchase_invoice(purchase, invoice_id)
@@ -77,7 +78,9 @@ def approve_purchase_version(purchase_id, *, version, invoice_id, invoice_check,
 
 @transaction.atomic
 def revoke_purchase_approval(purchase_id, *, version, approval_id, reason, actor):
-    purchase = _locked_version(purchase_id, version=version, expected_status=PurchaseStatus.APPROVED, actor=actor)
+    if not is_active_gm_holder(actor) or not has_live_unscoped_grant(actor, APPROVAL_PERMISSION):
+        raise PurchaseReviewForbidden()
+    purchase = _locked_version(purchase_id, version=version, expected_status=PurchaseStatus.APPROVED)
     if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 500:
         raise ValueError("Enter a revocation reason of up to 500 characters.")
     approval = active_purchase_approval(purchase)
@@ -90,5 +93,28 @@ def revoke_purchase_approval(purchase_id, *, version, approval_id, reason, actor
         reference=purchase.document_number, reason=revocation.reason,
         previous_state={"status": PurchaseStatus.APPROVED, "version": version},
         new_state={"status": purchase.status, "purchase_id": purchase.pk, "version": version, "revocation_id": revocation.pk},
+    )
+    return purchase
+
+
+@transaction.atomic
+def cancel_approved_purchase(purchase_id, *, version, approval_id, reason, actor):
+    if not can_cancel_purchase(actor):
+        raise PurchaseReviewForbidden()
+    purchase = _locked_version(purchase_id, version=version, expected_status=PurchaseStatus.APPROVED)
+    if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 500:
+        raise ValueError("Enter a cancellation reason of up to 500 characters.")
+    approval = active_purchase_approval(purchase)
+    if approval is None or approval.pk != approval_id:
+        raise PurchaseReviewConflict("The commercial approval changed. Reload the purchase.")
+
+    cancellation = PurchaseCancellation.objects.create(approval=approval, cancelled_by=actor, reason=reason.strip())
+    _set_status(purchase, PurchaseStatus.CANCELLED)
+    record_audit_event(
+        user=actor, action=AuditAction.UPDATE, entity="PurchaseCancellation", entity_id=cancellation.pk,
+        reference=purchase.document_number, reason=cancellation.reason,
+        previous_state={"status": PurchaseStatus.APPROVED, "version": version},
+        new_state={"status": purchase.status, "purchase_id": purchase.pk, "version": version,
+                   "approval_id": approval.pk, "invoice_id": approval.invoice_id},
     )
     return purchase

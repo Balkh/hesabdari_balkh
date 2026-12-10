@@ -81,6 +81,11 @@ async function openWorkspace(name) {
   await until(() => evaluate('document.querySelector("main h2")?.textContent.trim() === ' + literal(name)),
     name + ' workspace');
 }
+async function openRegisterDocument(number) {
+  const selector = 'button[aria-label="Open document ' + number + '"]:not(:disabled)';
+  await until(() => evaluate('Boolean(document.querySelector(' + literal(selector) + '))'), 'open ' + number);
+  await evaluate('document.querySelector(' + literal(selector) + ').click()');
+}
 async function screenshot(name) {
   const r = await call('Page.captureScreenshot', { format: 'png' });
   await writeFile(join(evidence, name + '.png'), Buffer.from(r.data, 'base64'));
@@ -876,8 +881,7 @@ try {
   console.log('REAL FINANCIAL SALE POSTING PASS: accountant authorization, fiscal-period rejection, split allocation in RTL, and journal receipt.');
   await openWorkspace('Purchases');
   await clickText('Approved purchases');
-  await waitText(purchaseNumber);
-  await clickText('Open document');
+  await openRegisterDocument(purchaseNumber);
   await waitText('Financial purchase posting');
   await waitText('فاکتور خرید نهایی.pdf');
   assert.equal(await evaluate('Boolean(document.querySelector(".commercial-revocation"))'), false);
@@ -920,6 +924,33 @@ try {
   await clickText('English');
   await waitText('Posted purchases');
   console.log('REAL FINANCIAL PURCHASE POSTING PASS: supplier invoice alone, accountant posting, mobile Dari and journal receipt.');
+  await clickText('Approved purchases');
+  await openRegisterDocument('PI-CANCEL-BROWSER');
+  await waitText('Cancel purchase');
+  await waitText('فاکتور خرید لغوشده.pdf');
+  await clickText('دری');
+  await evaluate('document.querySelector(".purchase-cancellation summary").click()');
+  assert.equal(await evaluate('document.querySelector(".purchase-cancellation form button").disabled'), true);
+  const cancellationReason = 'تأمین‌کننده سفارش را لغو کرد.';
+  await fill('textarea[name="purchase_cancellation_reason"]', cancellationReason);
+  await call('Emulation.setDeviceMetricsOverride', { width: 360, height: 800, deviceScaleFactor: 1, mobile: false });
+  await until(() => evaluate('document.documentElement.scrollWidth <= innerWidth'), 'purchase cancellation fits narrow Dari screens');
+  await evaluate('document.querySelector(".purchase-cancellation").scrollIntoView({block:"center"})');
+  await screenshot('purchase-cancellation-mobile-dari');
+  await clickText('تأیید لغو خرید');
+  await waitText('خرید لغو شد.');
+  await until(() => evaluate('Boolean(document.querySelector("section.purchase-cancellation"))'), 'cancelled purchase record');
+  await waitText(cancellationReason);
+  await waitText('فاکتور خرید لغوشده.pdf');
+  assert.equal(await evaluate('document.querySelector(\'.draft-stages button[aria-pressed="true"]\').textContent.trim()'),
+    'خریدهای لغوشده');
+  assert.equal(await evaluate('Boolean(document.querySelector(".purchase-posting, .commercial-revocation, .purchase-cancellation form"))'), false);
+  await evaluate('document.querySelector(".purchase-cancellation").scrollIntoView({block:"center"})');
+  await screenshot('purchase-cancelled-mobile-dari');
+  await call('Emulation.clearDeviceMetricsOverride');
+  await clickText('English');
+  await waitText('Cancelled purchases');
+  console.log('REAL PURCHASE CANCELLATION PASS: authorized accountant, required reason, preserved invoice and read-only Dari register.');
   await clickText('Sign out');
   await login('browser-keeper');
   await clickText('Warehouses');

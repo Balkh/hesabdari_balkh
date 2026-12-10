@@ -7,6 +7,7 @@ from documents.models import DraftFormKind
 from security.operation_registry import BINDING_TARGET_PURCHASE
 
 from . import approval_views, evidence_views, landed_cost_views, posting_views, review_views
+from .approval import CANCEL_OPERATION
 from .draft_inputs import PurchaseDraftInput, PurchaseDraftPatch, edit_purchase_draft, purchase_draft_edit_fields
 from .models import Purchase, PurchaseStatus
 from .physical_return_views import purchase_returns
@@ -19,9 +20,9 @@ draft_collection, draft_detail = draft_document_views(
     target_kind=BINDING_TARGET_PURCHASE, date_field="purchase_date", party_field="supplier",
     detail_fields=("delivery_mode",), create=create_purchase, create_input=PurchaseDraftInput,
     update=edit_purchase_draft, update_input=PurchaseDraftPatch, edit_fields=purchase_draft_edit_fields,
-    submitted_statuses=(PurchaseStatus.SUBMITTED, PurchaseStatus.APPROVED, PurchaseStatus.POSTED),
+    submitted_statuses=(PurchaseStatus.SUBMITTED, PurchaseStatus.APPROVED, PurchaseStatus.POSTED, PurchaseStatus.CANCELLED),
     submitted_filter=~Q(status=PurchaseStatus.POSTED) | Q(workflow_posting_exists(), posted_at__isnull=False),
-    review_version=purchase_review_version, inspect_submission_operation=POST_OPERATION,
+    review_version=purchase_review_version, inspect_submission_operations=(POST_OPERATION, CANCEL_OPERATION),
     review_fields=purchase_draft_edit_fields, submitted_details=review_views.purchase_submission_details,
     correction_status=PurchaseStatus.RETURNED, return_details=review_views.purchase_return_details,
 )
@@ -43,6 +44,8 @@ urlpatterns = [
     path("submitted/<int:pk>/approve/", approval_views.approve, name="purchase-commercial-approve"),
     path("approved/", approval_views.approved_purchases, name="commercially-approved-purchases"),
     path("approved/<int:pk>/revoke/", approval_views.revoke, name="purchase-commercial-revoke"),
+    path("approved/<int:pk>/cancel/", approval_views.cancel, name="purchase-commercial-cancel"),
+    path("cancelled/", approval_views.cancelled_purchases, name="cancelled-purchases"),
     path("approved/<int:pk>/post/", posting_views.post_purchase, name="purchase-financial-post"),
     path("posted/", posting_views.posted_purchases, name="financially-posted-purchases"),
     path("submitted/<int:pk>/invoices/", evidence_views.attach_invoice, name="purchase-invoice-attach"),
