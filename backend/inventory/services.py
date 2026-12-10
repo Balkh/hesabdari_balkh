@@ -1202,9 +1202,11 @@ def _resolve_return_retry(idempotency_key, fingerprint):
 
 
 def returned_units_by_source(source_ids):
-    # Reversed sales returns release the entitlement from the original issue.
+    # Compensated returns release the entitlement from the original movement.
     rows = InventoryReturn.objects.filter(source_movement_id__in=source_ids).exclude(
         sales_return__status="REVERSED",
+    ).exclude(
+        purchase_financial_return__status="REVERSED",
     ).order_by().values("source_movement_id").annotate(total=Sum("quantity"))
     return {row["source_movement_id"]: row["total"] for row in rows}
 

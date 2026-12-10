@@ -6,9 +6,29 @@ import { type PurchaseReturnInput, type PurchaseReturns, getPurchaseReturns, pur
 import { actionsStyle, fieldStyle } from "../theme/sharedStyles";
 import { displayDraftDate, normalizeDraftDigits } from "./draftForm";
 
-export function PurchaseReturnPanel({ purchaseId, purchaseDate, currency, language, busy, onPost }: {
+function PurchaseReturnReverseAction({ language, busy, onReverse }: {
+  language: Language; busy: boolean; onReverse: (reason: string) => void;
+}) {
+  const d = draftLabels[language];
+  const [reason, setReason] = useState("");
+  return <details className="purchase-return-reverse-action review-return-action">
+    <summary>{d.reversePurchaseReturn}</summary>
+    <form className="commercial-approval-form" onSubmit={event => {
+      event.preventDefault();
+      if (!busy && reason.trim()) onReverse(reason.trim());
+    }}>
+      <p className="posting-help">{d.purchaseReturnReversalEffects}</p>
+      <label>{d.purchaseReturnReversalReason}<textarea name="purchase_return_reversal_reason" style={fieldStyle}
+        dir="auto" rows={3} maxLength={500} required disabled={busy} value={reason} onChange={event => setReason(event.target.value)} /></label>
+      <Button type="submit" variant="danger" disabled={busy || !reason.trim()}>{d.confirmPurchaseReturnReversal}</Button>
+    </form>
+  </details>;
+}
+
+export function PurchaseReturnPanel({ purchaseId, purchaseDate, currency, language, busy, onPost, onReverse }: {
   purchaseId: number; purchaseDate: string; currency: string; language: Language; busy: boolean;
   onPost: (payload: PurchaseReturnInput, onSaved: () => void) => void;
+  onReverse: (returnId: number, reason: string, onSaved: () => void) => void;
 }) {
   const d = draftLabels[language], t = translations[language];
   const heading = useId();
@@ -113,6 +133,20 @@ export function PurchaseReturnPanel({ purchaseId, purchaseDate, currency, langua
             {item.journal_number && <div><dt>{d.postingJournal}</dt><dd><bdi>{item.journal_number}</bdi></dd></div>}
           </dl>
           <p dir="auto">{item.reason}</p>
+          {item.refund_blocks_reversal && <p className="posting-help">{d.purchaseReturnRefundBlocked}</p>}
+          {item.can_reverse && <PurchaseReturnReverseAction language={language} busy={busy}
+            onReverse={reason => onReverse(item.id, reason, reload)} />}
+          {item.reversal && <aside className="purchase-return-reversal-record review-return-note"
+            aria-label={d.purchaseReturnReversalRecord}>
+            <h6>{d.purchaseReturnReversalRecord}</h6>
+            <dl className="warehouse-execution-quantities">
+              {item.reversal.reversed_by && <div><dt>{d.purchaseReturnReversedBy}</dt><dd><bdi>{item.reversal.reversed_by}</bdi></dd></div>}
+              <div><dt>{d.purchaseReturnReversedOn}</dt><dd><time dateTime={item.reversal.reversed_at}>
+                <bdi>{displayDraftDate(item.reversal.reversed_at, language)}</bdi></time></dd></div>
+              {item.reversal.journal_number && <div><dt>{d.postingJournal}</dt><dd><bdi>{item.reversal.journal_number}</bdi></dd></div>}
+            </dl>
+            <p dir="auto">{item.reversal.reason}</p>
+          </aside>}
         </li>)}
       </ul> : <p className="posting-help">{t.empty}</p>}
       {record.count > purchaseReturnPageSize && <div style={actionsStyle}>

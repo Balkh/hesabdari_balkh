@@ -521,6 +521,9 @@ body { margin: 0; background: var(--canvas); }
 .purchase-return-history li p { overflow-wrap: anywhere; white-space: pre-wrap; }
 .purchase-return-action form { max-inline-size: 32rem; }
 .purchase-return-action label { display: grid; grid-template-columns: minmax(0, 1fr); gap: .3rem; }
+.purchase-return-reverse-action > summary { cursor: pointer; color: var(--danger); }
+.purchase-return-reversal-record, .purchase-return-reversal-record h6 { margin: 0; }
+.purchase-return-reversal-record h6 { font: inherit; font-weight: 740; }
 
 @media (max-width: 65rem) {
   .review-layout { grid-template-columns: minmax(0, 1fr); }

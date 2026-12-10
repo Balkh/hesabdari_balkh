@@ -39,8 +39,13 @@ class PurchaseValidationError(ValueError):
     """Deterministic purchase-domain rejection."""
 
 
+class PurchaseReturnRefunded(PurchaseValidationError):
+    """An active supplier refund must be reversed before its source return."""
+
+
 PURCHASE_POST_OPERATION = "purchase.post"
 PURCHASE_RETURN_POST_OPERATION = "purchase-return.post"
+PURCHASE_RETURN_REVERSE_OPERATION = "purchase-return.reverse"
 PAYABLE_ACCOUNT = "2110"
 
 
@@ -793,7 +798,7 @@ def post_transit_purchase_return(*, purchase, transit_lot, quantity, return_date
             return PurchaseReturn.objects.get(pk=record.response_body["purchase_return_id"])
         raise
 @transaction.atomic
-def reverse_purchase_return(purchase_return, *, reason, user=None, idempotency_key=None):
+def reverse_purchase_return(purchase_return, *, reason, user=None, idempotency_key=None, require_open_period=False):
     actor = _actor(user)
     if not isinstance(reason, str) or not reason.strip():
         raise PurchaseValidationError("A reversal reason is required.")
@@ -802,18 +807,21 @@ def reverse_purchase_return(purchase_return, *, reason, user=None, idempotency_k
     return_id = getattr(purchase_return, "pk", purchase_return)
     fingerprint = _fingerprint({"return_id": return_id, "reason": reason.strip()})
     try:
-        with idempotent_operation(key=idempotency_key, operation="purchase-return.reverse") as idem:
+        with idempotent_operation(key=idempotency_key, operation=PURCHASE_RETURN_REVERSE_OPERATION) as idem:
             with transaction.atomic():
                 result = PurchaseReturn.objects.select_for_update().select_related(
-                    "purchase", "supplier", "warehouse", "currency", "journal_entry"
+                    "purchase", "supplier", "currency", "journal_entry"
                 ).get(pk=return_id)
                 if result.status == PurchaseReturnStatus.REVERSED:
                     if (idem.response_body or {}).get("fingerprint") == fingerprint:
                         return result
                     raise PurchaseValidationError("Purchase return has already been reversed.")
-                assert_posting_date_open(result.return_date)
+                if require_open_period:
+                    lock_open_posting_period(result.return_date)
+                else:
+                    assert_posting_date_open(result.return_date)
                 if result.refunds.filter(status="POSTED").exists():
-                    raise PurchaseValidationError(
+                    raise PurchaseReturnRefunded(
                         "Reverse all posted Supplier Refunds before reversing the Purchase Return."
                     )
                 restored = None
