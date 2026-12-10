@@ -44,9 +44,17 @@ django.setup()
 
 from accounting.coa import seed_chart_of_accounts
 from accounting.models import JournalEntry
+from django.contrib.auth import get_user_model
+from django.core.files.uploadedfile import SimpleUploadedFile
 from fiscal_periods.services import create_period
 from inventory.models import StockMovement
 from inventory.services import assign_warehouse_account, receive_stock
+from parties.models import Party
+from purchases.approval import approve_purchase_version
+from purchases.evidence import attach_purchase_evidence
+from purchases.models import PurchaseEvidenceKind
+from purchases.review import purchase_review_version, submit_purchase_for_review
+from purchases.services import create_purchase
 from sales.models import Sale, SaleStatus
 from warehouses.models import Warehouse
 
@@ -64,6 +72,21 @@ for warehouse_name, account, cost in (
     assign_warehouse_account(warehouse=warehouse, account=account)
     receive_stock(product=line.product, warehouse=warehouse, quantity=5, unit_cost=cost, currency=sale.currency,
                   movement_date=date(2026, 1, 5), reference="Browser posting stock")
+accountant = get_user_model().objects.get(username="browser-accountant")
+manager = get_user_model().objects.get(username="browser-gm")
+purchase = create_purchase(
+    supplier=Party.objects.get(name="Browser seed"), currency=sale.currency,
+    warehouse=Warehouse.objects.get(name="Browser warehouse"), purchase_date=sale.sale_date,
+    lines=[{"product": line.product, "quantity": 1, "unit_price": "42.0000"}],
+    document_number="PI-CANCEL-BROWSER", user=accountant,
+)
+version = purchase_review_version(purchase)
+submit_purchase_for_review(purchase.pk, version=version, actor=accountant)
+invoice_id = attach_purchase_evidence(
+    purchase.pk, version=version, kind=PurchaseEvidenceKind.INVOICE, actor=accountant,
+    upload=SimpleUploadedFile("فاکتور خرید لغوشده.pdf", b"%PDF-1.4\n1 0 obj\n(Cancellation fixture)\nendobj\n%%EOF\n"),
+)
+approve_purchase_version(purchase.pk, version=version, invoice_id=invoice_id, invoice_check="MATCHED", actor=manager)
 PYPOSTING
 cd "$ROOT/backend"
 "$PY" manage.py migrate --no-input > "$EVIDENCE/migrate.log" 2>&1
@@ -189,7 +212,7 @@ from inventory.models import StockMovement
 from inventory.stock import stock_for
 from party_ledger.models import PartyLedgerAttribution
 from documents.models import DraftForm
-from purchases.models import Purchase, PurchaseApprovalRevocation, PurchaseCommercialApproval, PurchaseEvidence, PurchaseEvidenceKind, PurchaseFinancialPosting, PurchaseReviewAssignment, PurchaseReviewReturn, PurchaseStatus
+from purchases.models import Purchase, PurchaseApprovalRevocation, PurchaseCancellation, PurchaseCommercialApproval, PurchaseEvidence, PurchaseEvidenceKind, PurchaseFinancialPosting, PurchaseReviewAssignment, PurchaseReviewReturn, PurchaseStatus
 from sales.models import CheckStatus, Sale, SaleApprovalRevocation, SaleCommercialApproval, SaleEvidence, SaleLineWarehouseAllocation, SaleReviewAssignment, SaleReviewReturn, SaleStatus, WarehouseCheck, WarehouseCheckHandover
 from security.audit_chain import verify_audit_chain
 from security.models import AuditEvent
@@ -204,7 +227,7 @@ assert str(product.ref_purchase_price) == "123.4567" and str(product.ref_sales_p
 assert product.is_active and product.category.name == "Browser category" and product.primary_uom.name == "Browser unit"
 warehouse = Warehouse.objects.get(name="Browser warehouse")
 assert warehouse.name_fa == "گدام آزمایشی" and warehouse.is_active
-purchase = Purchase.objects.get()
+purchase = Purchase.objects.get(status=PurchaseStatus.POSTED)
 assert purchase.status == PurchaseStatus.POSTED and purchase.supplier.name == "Browser seed"
 assert purchase.submitted_by.username == "browser-gm" and purchase.posted_at and len(purchase.submitted_version) == 64
 assert AuditEvent.objects.filter(entity="Purchase", entity_id=str(purchase.pk), reason="Submitted for review").count() == 1
@@ -256,6 +279,17 @@ assert StockMovement.objects.get(reference=f"{purchase.document_number}:LINE:{pu
 assert stock_for(product, warehouse) == 3
 purchase_post = AuditEvent.objects.get(entity="Purchase", entity_id=str(purchase.pk), action="POST")
 assert purchase_post.new_state["approval_id"] == purchase_approval.pk and purchase_post.new_state["invoice_id"] == approved_invoice.pk
+cancelled_purchase = Purchase.objects.get(document_number="PI-CANCEL-BROWSER")
+assert cancelled_purchase.status == PurchaseStatus.CANCELLED and cancelled_purchase.posted_at is None
+cancellation = PurchaseCancellation.objects.get(approval__purchase=cancelled_purchase)
+assert cancellation.cancelled_by.username == "browser-accountant"
+assert cancellation.reason == "تأمین‌کننده سفارش را لغو کرد."
+assert cancellation.approval.version == cancelled_purchase.submitted_version
+assert cancellation.approval.invoice.filename == "فاکتور خرید لغوشده.pdf"
+assert not PurchaseFinancialPosting.objects.filter(approval=cancellation.approval).exists()
+assert not JournalEntry.objects.filter(source_id=cancelled_purchase.document_number).exists()
+assert not StockMovement.objects.filter(reference__startswith=cancelled_purchase.document_number + ":").exists()
+assert AuditEvent.objects.filter(entity="PurchaseCancellation", entity_id=str(cancellation.pk), action="UPDATE").count() == 1
 sale = Sale.objects.get()
 assert sale.status == SaleStatus.FINALIZED and sale.customer == party
 assert sale.submitted_by.username == "browser-gm" and sale.submitted_at and len(sale.submitted_version) == 64

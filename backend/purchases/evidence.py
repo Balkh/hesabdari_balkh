@@ -10,7 +10,10 @@ from security.models import AuditAction
 from security.services import record_audit_event
 
 from .models import Purchase, PurchaseApprovalRevocation, PurchaseEvidence, PurchaseEvidenceKind, PurchaseReviewReturn, PurchaseStatus
-from .review import PurchaseReviewConflict, PurchaseReviewForbidden, can_post_purchase, can_submit_purchase, require_purchase_assignment
+from .review import (
+    PurchaseReviewConflict, PurchaseReviewForbidden, can_cancel_purchase, can_post_purchase,
+    can_submit_purchase, require_purchase_assignment,
+)
 
 
 PENDING_EVIDENCE = "PENDING_EVIDENCE"
@@ -102,14 +105,20 @@ def attach_purchase_evidence(purchase_id, *, version, kind, upload, actor):
 @transaction.atomic
 def read_purchase_evidence(purchase_id, evidence_id, *, kind, actor, download, assigned_only=False):
     can_read_history = not assigned_only and can_submit_purchase(actor)
-    if not assigned_only and not can_read_history and not can_post_purchase(actor):
-        raise PurchaseReviewForbidden()
     if assigned_only:
-        statuses = (PurchaseStatus.SUBMITTED,)
+        statuses = {PurchaseStatus.SUBMITTED}
     elif can_read_history:
-        statuses = (PurchaseStatus.SUBMITTED, PurchaseStatus.APPROVED, PurchaseStatus.RETURNED, PurchaseStatus.POSTED)
+        statuses = {
+            PurchaseStatus.SUBMITTED, PurchaseStatus.APPROVED, PurchaseStatus.RETURNED, PurchaseStatus.POSTED, PurchaseStatus.CANCELLED,
+        }
     else:
-        statuses = (PurchaseStatus.APPROVED, PurchaseStatus.POSTED)
+        statuses = set()
+        if can_post_purchase(actor):
+            statuses.update((PurchaseStatus.APPROVED, PurchaseStatus.POSTED))
+        if can_cancel_purchase(actor):
+            statuses.update((PurchaseStatus.APPROVED, PurchaseStatus.CANCELLED))
+        if not statuses:
+            raise PurchaseReviewForbidden()
     purchase = Purchase.objects.select_for_update().filter(pk=purchase_id, status__in=statuses).first()
     if purchase is None:
         raise PurchaseReviewForbidden()

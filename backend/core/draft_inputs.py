@@ -63,7 +63,7 @@ class CommercialApprovalInput(SubmissionInput):
     invoice_check = serializers.ChoiceField(choices=[INVOICE_MATCHED])
 
 
-class ApprovalRevocationInput(SubmissionInput):
+class ApprovalReasonInput(SubmissionInput):
     approval_id = serializers.IntegerField(min_value=1, max_value=2**63 - 1)
     reason = serializers.CharField(max_length=500)
 

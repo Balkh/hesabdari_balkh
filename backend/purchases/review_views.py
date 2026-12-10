@@ -14,17 +14,17 @@ from security.master_visibility import deny_scope, keeper_limited
 from security.operation_registry import BINDING_TARGET_PURCHASE, COLLECTION, OBJECT, OperationSpec, TARGET_URL_KWARG, erp_operations
 from security.permissions import HasErpOperation, IsAuthenticatedForERP, IsGMWithVerifiedMFA, RequireStrictRBAC
 
-from .approval import APPROVE_OPERATION, REVOKE_APPROVAL_OPERATION, active_purchase_approval
+from .approval import APPROVE_OPERATION, CANCEL_OPERATION, REVOKE_APPROVAL_OPERATION, active_purchase_approval
 from .draft_inputs import purchase_draft_edit_fields
 from .evidence import INVOICE_ATTACHED, PENDING_EVIDENCE, REQUIRED_PURCHASE_EVIDENCE, purchase_evidence
 from .models import (
-    Purchase, PurchaseApprovalRevocation, PurchaseEvidence, PurchaseFinancialPosting, PurchaseReviewAssignment,
+    Purchase, PurchaseApprovalRevocation, PurchaseCancellation, PurchaseEvidence, PurchaseFinancialPosting, PurchaseReviewAssignment,
     PurchaseReviewReturn, PurchaseStatus,
 )
 from .posting import POST_OPERATION
 from .review import (
     ASSIGN_REVIEW_OPERATION, ASSIGN_REVIEW_PERMISSION, RETURN_OPERATION, REVIEW_PERMISSION,
-    assign_purchase_reviewer, can_post_purchase, can_review_purchase,
+    assign_purchase_reviewer, can_cancel_purchase, can_post_purchase, can_review_purchase,
     PurchaseReviewConflict, PurchaseReviewForbidden, SUBMIT_OPERATION, SUBMIT_PERMISSION,
     can_submit_purchase, current_purchase_review_assignment, require_purchase_assignment, return_purchase_for_correction,
     submit_purchase_for_review,
@@ -47,11 +47,12 @@ def _assignment_details(assignment):
 
 def purchase_submission_details(request, purchase, *, assignment=None):
     can_submit = assignment is None and can_submit_purchase(request.user)
-    after_approval = purchase.status in (PurchaseStatus.APPROVED, PurchaseStatus.POSTED)
-    can_post = after_approval and can_post_purchase(request.user) and HasErpOperation.allows_projection_for_operation(
-        request, POST_OPERATION,
-    )
-    can_read = assignment is not None or can_submit or can_post
+    after_approval = purchase.status in (PurchaseStatus.APPROVED, PurchaseStatus.POSTED, PurchaseStatus.CANCELLED)
+    can_post = (purchase.status in (PurchaseStatus.APPROVED, PurchaseStatus.POSTED)
+                and can_post_purchase(request.user) and HasErpOperation.allows_projection_for_operation(request, POST_OPERATION))
+    can_cancel = (purchase.status in (PurchaseStatus.APPROVED, PurchaseStatus.CANCELLED)
+                  and can_cancel_purchase(request.user) and HasErpOperation.allows_projection_for_operation(request, CANCEL_OPERATION))
+    can_read = assignment is not None or can_submit or can_post or can_cancel
     can_attach = can_submit and purchase.status == PurchaseStatus.SUBMITTED
     evidence = purchase_evidence(purchase, can_access_files=can_read)
     details = {
@@ -87,11 +88,21 @@ def purchase_submission_details(request, purchase, *, assignment=None):
                     details["can_revoke_approval"] = True
                 if can_post:
                     details["can_post"] = True
-            else:
+                if can_cancel:
+                    details["can_cancel"] = True
+            elif purchase.status == PurchaseStatus.POSTED:
                 posting = PurchaseFinancialPosting.objects.select_related("journal_entry", "posted_by").get(approval=approval)
                 details["posting"] = {"posted_at": purchase.posted_at, "posted_by": posting.posted_by.get_username()}
                 if HasErpOperation.allows_object_projection(request, POSTED_JOURNAL_PROJECTION):
                     details["posting"]["journal_number"] = posting.journal_entry.number
+            else:
+                cancellation = PurchaseCancellation.objects.select_related("cancelled_by").filter(approval=approval).first()
+                if cancellation is None:
+                    raise PermissionDenied("The purchase cancellation record is unavailable.")
+                details["cancellation"] = {
+                    "cancelled_at": cancellation.cancelled_at, "cancelled_by": cancellation.cancelled_by.get_username(),
+                    "reason": cancellation.reason,
+                }
     return details
 
 
