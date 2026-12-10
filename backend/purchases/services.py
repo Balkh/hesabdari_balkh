@@ -17,7 +17,7 @@ from core.idempotency import DuplicateOperationError, IdempotencyRecord, idempot
 from core.money import normalize_rate, quantize_half_up, to_decimal
 from currencies.models import Currency
 from documents.services import next_document_number
-from fiscal_periods.services import assert_posting_date_open
+from fiscal_periods.services import assert_posting_date_open, lock_open_posting_period
 from inventory.services import InventoryValidationError, receive_stock, resolve_currency
 from inventory.stock import stock_for
 from party_ledger.services import attribute_journal_line
@@ -40,6 +40,7 @@ class PurchaseValidationError(ValueError):
 
 
 PURCHASE_POST_OPERATION = "purchase.post"
+PURCHASE_RETURN_POST_OPERATION = "purchase-return.post"
 PAYABLE_ACCOUNT = "2110"
 
 
@@ -615,7 +616,7 @@ def _purchase_return_year(day):
 def post_purchase_return(*, purchase, product, quantity, source_movement,
                          return_date, reason, user=None,
                          document_number=None, idempotency_key=None,
-                         acknowledge_negative=False):
+                         acknowledge_negative=False, require_open_period=False):
     actor = _actor(user)
     if not isinstance(idempotency_key, str) or not idempotency_key or len(idempotency_key) > 128:
         raise PurchaseValidationError("A valid idempotency key is required.")
@@ -631,13 +632,19 @@ def post_purchase_return(*, purchase, product, quantity, source_movement,
         "document_number": document_number or "",
     })
     try:
-        with idempotent_operation(key=idempotency_key, operation="purchase-return.post") as idem:
+        with idempotent_operation(key=idempotency_key, operation=PURCHASE_RETURN_POST_OPERATION) as idem:
             with transaction.atomic():
                 purchase = Purchase.objects.select_for_update().select_related(
-                    "supplier", "warehouse", "currency"
+                    "supplier", "currency"
                 ).get(pk=purchase_id)
                 if purchase.status != PurchaseStatus.POSTED:
                     raise PurchaseValidationError("Only a posted purchase can be returned.")
+                if day < purchase.purchase_date:
+                    raise PurchaseValidationError("Return date cannot precede the purchase date.")
+                if require_open_period:
+                    lock_open_posting_period(day)
+                else:
+                    assert_posting_date_open(day)
                 source = StockMovement.objects.select_for_update(of=("self",)).select_related(
                     "product", "warehouse", "currency", "source_party"
                 ).get(pk=source_id)
@@ -649,16 +656,12 @@ def post_purchase_return(*, purchase, product, quantity, source_movement,
                     raise PurchaseValidationError("Purchase receipt supplier does not match the purchase supplier.")
                 if not source.reference.startswith(f"{purchase.document_number}:LINE:"):
                     raise PurchaseValidationError("Purchase receipt does not belong to the selected purchase.")
-                if day < purchase.purchase_date:
-                    raise PurchaseValidationError("Return date cannot precede the purchase date.")
                 if source.currency_id != purchase.currency_id:
                     raise PurchaseValidationError("Purchase return currency must match the purchase.")
                 if document_number is None:
                     document_number = next_document_number("PRTN", _purchase_return_year(day))
                 if PurchaseReturn.objects.filter(document_number=document_number).exists():
                     raise PurchaseValidationError("Purchase return document number already exists.")
-                assert_posting_date_open(day)
-
                 inv_return = inventory_purchase_return(
                     product=source.product, warehouse=source.warehouse,
                     supplier=purchase.supplier, source_movement=source,

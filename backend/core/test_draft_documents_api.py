@@ -1872,3 +1872,86 @@ class DraftDocumentApiTests(TestCase):
         self.assertEqual(self.sale.lines.get().unit_price, Decimal("12.3456"))
         self.assertEqual(client.patch(url, payload, **options).status_code, 200)
         self.assertEqual(self.sale.lines.get().unit_price, Decimal("17.1234"))
+
+    def test_posted_purchase_return_links_exact_receipt_and_posts_once(self):
+        from purchases.models import PurchaseReturn
+
+        writer, actor = self.session("purchase-return-accountant", "ACCOUNTANT")
+        viewer, _, _ = self.reviewer_session("purchase-return-viewer", "purchases.document.view")
+        keeper, keeper_user = self.session("purchase-return-keeper", "WAREHOUSE_KEEPER")
+        operator, _, _ = self.reviewer_session("purchase-return-no-view", "purchases.document.reverse")
+        UserPermissionOverride.objects.create(
+            user=keeper_user, permission=Permission.objects.get(key="purchases.document.reverse"), effect="ALLOW",
+        )
+        gm, manager, gm_session = self.gm_session("purchase-return-gm")
+        gm_session.mfa_verified_at = timezone.now()
+        gm_session.save(update_fields=["mfa_verified_at"])
+        draft = f"/api/v1/purchases/drafts/{self.purchase.pk}/"
+        submitted = f"/api/v1/purchases/submitted/{self.purchase.pk}/"
+        approved = f"/api/v1/purchases/approved/{self.purchase.pk}/"
+        url = f"/api/v1/purchases/posted/{self.purchase.pk}/returns/"
+
+        def send(client, path, values, key):
+            return client.post(path, values, format="json", HTTP_IDEMPOTENCY_KEY=key)
+
+        self.assertEqual(writer.get(url).status_code, 403)
+        version = writer.get(draft).data["review_version"]
+        self.assertEqual(send(writer, draft + "submit/", {"version": version}, "return-submit").status_code, 200)
+        invoice = writer.post(submitted + "invoices/", {"version": version, "file": SimpleUploadedFile(
+            "invoice.pdf", b"%PDF-1.4\n1 0 obj\n(Purchase return fixture)\nendobj\n%%EOF\n",
+        )}, format="multipart")
+        self.assertEqual(invoice.status_code, 200, invoice.data)
+        self.assertEqual(send(gm, submitted + "approve/", {
+            "version": version, "invoice_id": invoice.data["id"], "invoice_check": "MATCHED",
+        }, "return-approve").status_code, 200)
+        approval = PurchaseCommercialApproval.objects.get(purchase=self.purchase)
+        day = self.purchase.purchase_date
+        period = create_period(name="Purchase return period", start_date=day, end_date=day)
+        seed_chart_of_accounts()
+        assign_warehouse_account(warehouse=self.warehouse, account="1410")
+        self.assertEqual(send(writer, approved + "post/", {"version": version, "approval_id": approval.pk},
+                              "return-original-post").status_code, 200)
+        legacy = post_purchase(purchase=self.next_purchase, user=actor)
+        self.assertEqual(writer.get(f"/api/v1/purchases/posted/{legacy.pk}/returns/").status_code, 403)
+        source, = writer.get(url).data["sources"]
+        self.assertEqual((source["received_quantity"], source["remaining_quantity"], source["warehouse_quantity"]), (2, 2, 4))
+        foreign = StockMovement.objects.get(reference=f"{legacy.document_number}:LINE:{legacy.lines.get().pk}")
+        body = {"source_movement_id": source["id"], "quantity": 1, "return_date": day.isoformat(), "reason": "Damaged item"}
+        for client in (viewer, operator, keeper):
+            self.assertEqual(send(client, url, body, "denied").status_code, 403)
+        visible = viewer.get(url).data
+        self.assertFalse(visible["can_create"])
+        self.assertEqual(visible["sources"], [])
+        self.assertEqual(keeper.get(url).status_code, 403)
+        self.assertEqual(send(writer, url, {**body, "source_movement_id": foreign.pk}, "foreign").status_code, 400)
+        self.assertEqual(send(writer, url, {**body, "quantity": "1"}, "string").status_code, 400)
+        self.assertEqual(send(writer, url, {**body, "quantity": 3}, "excess").status_code, 409)
+        close_period(period, user=manager, reason="Verify blocked return")
+        blocked = send(writer, url, body, "return-once")
+        self.assertEqual((blocked.status_code, blocked.data["error"]["code"]), (409, "purchase_return_period"))
+        reopen_period(period, user=manager, reason="Post a return")
+        with patch("purchases.services.record_audit_event", side_effect=RuntimeError("fixture purchase return rollback")):
+            self.assertEqual(send(writer, url, body, "return-once").status_code, 500)
+        self.assertFalse(PurchaseReturn.objects.exists())
+        self.assertEqual(stock_for(self.product, self.warehouse), 4)
+        first = send(writer, url, body, "return-once")
+        self.assertEqual(first.status_code, 201, first.data)
+        self.assertEqual(send(writer, url, {**body, "reason": "Changed"}, "return-once").status_code, 409)
+        self.assertEqual(send(writer, url, {**body, "quantity": 2}, "excess-after-first").status_code, 409)
+        close_period(period, user=manager, reason="Verify retry against a posted return")
+        retry = send(writer, url, body, "return-once")
+        self.assertEqual((retry.status_code, retry.data), (201, first.data))
+        returned = PurchaseReturn.objects.get()
+        self.assertEqual((returned.pk, returned.amount, returned.purchase_id, returned.inventory_return.source_movement_id),
+                         (first.data["id"], Decimal("12.35"), self.purchase.pk, source["id"]))
+        self.assertEqual(returned.journal_entry.lines.get(account__code="2110").debit, Decimal("12.35"))
+        self.assertEqual(returned.journal_entry.lines.get(account__code="1410").credit, Decimal("12.35"))
+        self.assertEqual(PartyLedgerAttribution.objects.get(journal_line__entry=returned.journal_entry).party, self.supplier)
+        self.assertEqual(stock_for(self.product, self.warehouse), 3)
+        updated = writer.get(url).data
+        self.assertEqual(updated["sources"][0]["remaining_quantity"], 1)
+        self.assertEqual(updated["history"]["results"][0]["journal_number"], returned.journal_entry.number)
+        self.assertNotIn("journal_number", viewer.get(url).data["history"]["results"][0])
+        self.purchase.refresh_from_db()
+        self.assertEqual(self.purchase.status, PurchaseStatus.POSTED)
+        self.assertTrue(verify_audit_chain()["valid"])

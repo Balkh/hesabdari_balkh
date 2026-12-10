@@ -214,6 +214,7 @@ from party_ledger.models import PartyLedgerAttribution
 from documents.models import DraftForm
 from purchases.models import Purchase, PurchaseApprovalRevocation, PurchaseCancellation, PurchaseCommercialApproval, PurchaseEvidence, PurchaseEvidenceKind, PurchaseFinancialPosting, PurchaseReviewAssignment, PurchaseReviewReturn, PurchaseStatus
 from sales.models import CheckStatus, Sale, SaleApprovalRevocation, SaleCommercialApproval, SaleEvidence, SaleLineWarehouseAllocation, SaleReviewAssignment, SaleReviewReturn, SaleStatus, WarehouseCheck, WarehouseCheckHandover
+from purchases.models import PurchaseReturn
 from security.audit_chain import verify_audit_chain
 from security.models import AuditEvent
 party = Party.objects.get(name="Browser created")
@@ -274,9 +275,18 @@ assert posting.posted_by.username == "browser-accountant" and purchase.posted_at
 assert posting.journal_entry == JournalEntry.objects.get(source_type="PURCHASE", source_id=purchase.document_number)
 assert posting.journal_entry.lines.get(account__code="1410").debit == Decimal("37.04")
 assert posting.journal_entry.lines.get(account__code="2110").credit == Decimal("37.04")
-assert PartyLedgerAttribution.objects.filter(party=purchase.supplier).count() == 1
-assert StockMovement.objects.get(reference=f"{purchase.document_number}:LINE:{purchase.lines.get().pk}").quantity == 3
-assert stock_for(product, warehouse) == 3
+assert PartyLedgerAttribution.objects.filter(party=purchase.supplier).count() == 2
+original_receipt = StockMovement.objects.get(
+    movement_type="PURCHASE_RECEIPT", reference=f"{purchase.document_number}:LINE:{purchase.lines.get().pk}",
+)
+assert original_receipt.quantity == 3 and stock_for(product, warehouse) == 2
+physical_return = PurchaseReturn.objects.get(purchase=purchase)
+assert physical_return.inventory_return.source_movement == original_receipt and physical_return.quantity == 1
+assert physical_return.inventory_return.return_movement.quantity == -1
+assert physical_return.reason == "یک قلم از خرید آسیب دیده بود." and physical_return.created_by.username == "browser-accountant"
+assert physical_return.journal_entry.lines.get(account__code="2110").debit == Decimal("12.35")
+assert physical_return.journal_entry.lines.get(account__code="1410").credit == Decimal("12.35")
+assert AuditEvent.objects.filter(entity="PurchaseReturn", entity_id=str(physical_return.pk), action="CREATE").count() == 1
 purchase_post = AuditEvent.objects.get(entity="Purchase", entity_id=str(purchase.pk), action="POST")
 assert purchase_post.new_state["approval_id"] == purchase_approval.pk and purchase_post.new_state["invoice_id"] == approved_invoice.pk
 cancelled_purchase = Purchase.objects.get(document_number="PI-CANCEL-BROWSER")

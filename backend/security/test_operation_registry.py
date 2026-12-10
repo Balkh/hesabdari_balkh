@@ -148,6 +148,8 @@ class OperationSpecValidationTests(SimpleTestCase):
             "purchases.document.receipt.attach",
             "purchases.document.receipt.download",
             "purchases.document.receipt.assigned_download",
+            "purchases.document.return.list",
+            "purchases.document.return.create",
             "purchases.document.draft_forms.list",
             "purchases.document.draft_forms.create",
             "purchases.document.draft_forms.retrieve",
@@ -212,7 +214,6 @@ class OperationSpecValidationTests(SimpleTestCase):
             "products.product.object.set_active",
         }
         self.assertEqual(set(OPERATION_SPECS), expected)
-        self.assertEqual(len(OPERATION_SPECS), 105)
 
     def test_shared_permission_key_can_have_distinct_collection_and_object_operations(self):
         collection = OPERATION_SPECS["purchases.landedcost.collection.list"]

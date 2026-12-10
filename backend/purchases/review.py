@@ -21,6 +21,7 @@ from .models import (
 )
 from .services import _commercial_snapshot, validate_purchase
 
+VIEW_PERMISSION = "purchases.document.view"
 SUBMIT_PERMISSION = "purchases.document.submit"
 POST_PERMISSION = "purchases.document.post"
 CANCEL_PERMISSION = "purchases.document.cancel"
@@ -37,6 +38,11 @@ class PurchaseReviewConflict(RuntimeError):
 
 class PurchaseReviewForbidden(RuntimeError):
     pass
+
+
+def can_view_purchase(actor):
+    return bool(getattr(actor, "is_authenticated", False) and not keeper_limited(actor)
+                and has_live_unscoped_grant(actor, VIEW_PERMISSION))
 
 
 def can_review_purchase(actor):
