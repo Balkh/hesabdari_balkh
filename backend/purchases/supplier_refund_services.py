@@ -18,7 +18,7 @@ from core.dates import gregorian_to_jalali
 from core.money import normalize_rate, quantize_half_up
 from currencies.models import Currency
 from documents.services import next_document_number
-from fiscal_periods.services import assert_posting_date_open
+from fiscal_periods.services import assert_posting_date_open, lock_open_posting_period
 from party_ledger.services import attribute_journal_line
 from security.models import AuditAction
 from security.services import record_audit_event
@@ -336,7 +336,7 @@ def create_supplier_refund(
         return refund
 
 
-def reverse_supplier_refund(refund, *, reason, user=None, idempotency_key=None):
+def reverse_supplier_refund(refund, *, reason, user=None, idempotency_key=None, require_open_period=False):
     actor = _actor(user)
     if not isinstance(reason, str) or not reason.strip():
         raise SupplierRefundValidationError("A supplier refund reversal reason is required")
@@ -344,15 +344,20 @@ def reverse_supplier_refund(refund, *, reason, user=None, idempotency_key=None):
         raise SupplierRefundValidationError("A valid supplier refund reversal idempotency key is required")
 
     with transaction.atomic():
-        obj = SupplierRefund.objects.select_for_update().get(pk=getattr(refund, "pk", refund))
-        obj = SupplierRefund.objects.select_related("purchase_return", "journal_entry").get(pk=obj.pk)
-        if obj.status != SupplierRefundStatus.POSTED:
-            raise SupplierRefundValidationError("Only a posted Supplier Refund can be reversed")
+        refund_id = getattr(refund, "pk", refund)
+        return_id = SupplierRefund.objects.values_list("purchase_return_id", flat=True).get(pk=refund_id)
+        # Refund creation and purchase-return reversal also start with this row.
+        PurchaseReturn.objects.select_for_update().get(pk=return_id)
+        obj = SupplierRefund.objects.select_for_update().get(pk=refund_id)
         existing = SupplierRefundReversal.objects.filter(idempotency_key=idempotency_key).first()
         if existing:
             if existing.refund_id != obj.pk or existing.reason != reason or existing.created_by_id != (actor.pk if actor else None):
                 raise SupplierRefundValidationError("This reversal idempotency key was used for a different refund reversal")
             return existing
+        if obj.status != SupplierRefundStatus.POSTED or obj.journal_entry_id is None:
+            raise SupplierRefundValidationError("Only a posted Supplier Refund with a journal can be reversed")
+        if require_open_period:
+            lock_open_posting_period(obj.refund_date)
 
         cross = getattr(obj, "cross_currency_refund", None)
         if cross is not None:

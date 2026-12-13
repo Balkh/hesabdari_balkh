@@ -4,12 +4,22 @@ type ProductLabel = { product_code: string; product_name: string; product_name_f
 type ReturnSource = ProductLabel & {
   id: number; reference: string; received_quantity: number; remaining_quantity: number; warehouse_quantity: number;
 };
-type Reversal = { reason: string; reversed_at: string; reversed_by: string | null; journal_number?: string };
+type Reversal = {
+  reason: string; reversed_at: string; reversed_by: string | null;
+  journal_number?: string; claim_journal_number?: string;
+};
 type ReturnRecord = ProductLabel & {
   id: number; document_number: string; status: "POSTED" | "REVERSED"; return_date: string;
   quantity: number; amount: string; reason: string; source_reference: string; journal_number?: string;
-  can_reverse: boolean; refund_blocks_reversal: boolean; reversal?: Reversal;
+  can_reverse: boolean; refund_blocks_reversal: boolean; can_view_refunds: boolean; reversal?: Reversal;
 };
+type RefundRecord = {
+  id: number; document_number: string; status: "POSTED" | "REVERSED"; refund_date: string; reason: string;
+  claim_amount: string; claim_currency: string; refund_amount: string; refund_currency: string;
+  agreed_rate: string; rate_direction: string;
+  journal_number?: string; claim_journal_number?: string; can_reverse: boolean; reversal?: Reversal;
+};
+export type PurchaseRefunds = { results: RefundRecord[]; count: number };
 export type PurchaseReturnInput = { source_movement_id: number; quantity: number; return_date: string; reason: string };
 export type PurchaseReturns = { canCreate: boolean; sources: ReturnSource[]; results: ReturnRecord[]; count: number };
 export const purchaseReturnPageSize = 10;
@@ -27,6 +37,21 @@ function productLabel(row: Record<string, unknown>): ProductLabel {
 
 function quantity(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function parseReversal(value: unknown, status: string): Reversal | undefined {
+  if (value === undefined) return;
+  const { reason, reversed_at, reversed_by, journal_number, claim_journal_number } = responseRecord(value);
+  if (status !== "REVERSED" || typeof reason !== "string" || typeof reversed_at !== "string" ||
+      !Number.isFinite(Date.parse(reversed_at)) || !(reversed_by === null || typeof reversed_by === "string") ||
+      (journal_number !== undefined && typeof journal_number !== "string") ||
+      (claim_journal_number !== undefined && typeof claim_journal_number !== "string")) invalidResponse();
+  return { reason, reversed_at, reversed_by, journal_number, claim_journal_number };
+}
+
+function returnPath(purchaseId: number, returnId: number) {
+  if (!positiveId(returnId)) invalidResponse();
+  return `${returnsPath(purchaseId)}${returnId}/`;
 }
 
 export async function getPurchaseReturns(id: number, page: number, signal: AbortSignal): Promise<PurchaseReturns> {
@@ -47,25 +72,15 @@ export async function getPurchaseReturns(id: number, page: number, signal: Abort
   const results = history.results.map((value): ReturnRecord => {
     const row = responseRecord(value);
     const { id, document_number, status, return_date, quantity, amount, reason, source_reference, journal_number } = row;
-    const { can_reverse, refund_blocks_reversal } = row;
+    const { can_reverse, refund_blocks_reversal, can_view_refunds } = row;
     if (!positiveId(id) || typeof document_number !== "string" || (status !== "POSTED" && status !== "REVERSED") ||
         typeof return_date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(return_date) || !positiveId(quantity) ||
         typeof amount !== "string" || !/^\d{1,18}\.\d{2}$/.test(amount) || typeof reason !== "string" ||
         typeof source_reference !== "string" || (journal_number !== undefined && typeof journal_number !== "string") ||
-        typeof can_reverse !== "boolean" || typeof refund_blocks_reversal !== "boolean" ||
+        typeof can_reverse !== "boolean" || typeof refund_blocks_reversal !== "boolean" || typeof can_view_refunds !== "boolean" ||
         (can_reverse && refund_blocks_reversal) || (status !== "POSTED" && (can_reverse || refund_blocks_reversal))) invalidResponse();
-    let reversal: Reversal | undefined;
-    if (row.reversal !== undefined) {
-      const detail = responseRecord(row.reversal);
-      if (status !== "REVERSED" || typeof detail.reason !== "string" || typeof detail.reversed_at !== "string" ||
-          !Number.isFinite(Date.parse(detail.reversed_at)) ||
-          !(detail.reversed_by === null || typeof detail.reversed_by === "string") ||
-          (detail.journal_number !== undefined && typeof detail.journal_number !== "string")) invalidResponse();
-      reversal = { reason: detail.reason, reversed_at: detail.reversed_at, reversed_by: detail.reversed_by,
-        journal_number: detail.journal_number };
-    }
     return { ...productLabel(row), id, document_number, status, return_date, quantity, amount, reason, source_reference, journal_number,
-      can_reverse, refund_blocks_reversal, reversal };
+      can_reverse, refund_blocks_reversal, can_view_refunds, reversal: parseReversal(row.reversal, status) };
   });
   return { canCreate: data.can_create, sources, results, count: history.count };
 }
@@ -76,7 +91,39 @@ export async function postPurchaseReturn(id: number, payload: PurchaseReturnInpu
 }
 
 export async function reversePurchaseReturn(purchaseId: number, returnId: number, reason: string, key: string, signal: AbortSignal) {
-  if (!positiveId(returnId)) invalidResponse();
-  const reply = responseRecord(await post(returnsPath(purchaseId) + returnId + "/reverse/", { reason }, signal, "POST", key));
+  const reply = responseRecord(await post(returnPath(purchaseId, returnId) + "reverse/", { reason }, signal, "POST", key));
   if (reply.id !== returnId) invalidResponse();
+}
+
+function money(value: unknown): value is string {
+  return typeof value === "string" && /^\d{1,18}\.\d{2}$/.test(value);
+}
+
+export async function getPurchaseRefunds(purchaseId: number, returnId: number, page: number, signal: AbortSignal): Promise<PurchaseRefunds> {
+  const path = `${returnPath(purchaseId, returnId)}refunds/?page=${page}&page_size=${purchaseReturnPageSize}`;
+  const data = responseRecord(await request(path, { signal }));
+  if (data.page !== page || data.page_size !== purchaseReturnPageSize || !quantity(data.count) ||
+      !Array.isArray(data.results) || data.results.length > Math.min(data.count, purchaseReturnPageSize)) invalidResponse();
+  const results = data.results.map((value): RefundRecord => {
+    const row = responseRecord(value);
+    const { id, document_number, status, refund_date, reason, claim_amount, claim_currency, refund_amount, refund_currency,
+      agreed_rate, rate_direction, can_reverse, journal_number, claim_journal_number } = row;
+    if (!positiveId(id) || typeof document_number !== "string" || (status !== "POSTED" && status !== "REVERSED") ||
+        typeof refund_date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(refund_date) || typeof reason !== "string" ||
+        !money(claim_amount) || !money(refund_amount) || typeof claim_currency !== "string" || typeof refund_currency !== "string" ||
+        typeof agreed_rate !== "string" || !/^\d{1,12}\.\d{8}$/.test(agreed_rate) || typeof rate_direction !== "string" ||
+        typeof can_reverse !== "boolean" || (can_reverse && status !== "POSTED") ||
+        (journal_number !== undefined && typeof journal_number !== "string") ||
+        (claim_journal_number !== undefined && typeof claim_journal_number !== "string")) invalidResponse();
+    return { id, document_number, status, refund_date, reason, claim_amount, claim_currency, refund_amount, refund_currency,
+      agreed_rate, rate_direction, can_reverse, journal_number, claim_journal_number, reversal: parseReversal(row.reversal, status) };
+  });
+  return { results, count: data.count };
+}
+
+export async function reversePurchaseRefund(purchaseId: number, returnId: number, refundId: number, reason: string, key: string, signal: AbortSignal) {
+  if (!positiveId(refundId)) invalidResponse();
+  const path = `${returnPath(purchaseId, returnId)}refunds/${refundId}/reverse/`;
+  const reply = responseRecord(await post(path, { reason }, signal, "POST", key));
+  if (reply.id !== refundId) invalidResponse();
 }

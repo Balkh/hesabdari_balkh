@@ -10,7 +10,7 @@ from . import approval_views, evidence_views, landed_cost_views, posting_views, 
 from .approval import CANCEL_OPERATION
 from .draft_inputs import PurchaseDraftInput, PurchaseDraftPatch, edit_purchase_draft, purchase_draft_edit_fields
 from .models import Purchase, PurchaseStatus
-from .physical_return_views import purchase_returns, reverse_posted_return
+from .physical_return_views import posted_return_refunds, purchase_returns, reverse_posted_return, reverse_posted_return_refund
 from .posting import POST_OPERATION, workflow_posting_exists
 from .review import purchase_review_version
 from .services import create_purchase
@@ -65,4 +65,7 @@ urlpatterns = [
     path("landed-costs/<int:pk>/reverse/", landed_cost_views.landed_cost_reverse, name="landed-cost-reverse"),
     path("posted/<int:pk>/returns/", purchase_returns, name="posted-purchase-returns"),
     path("posted/<int:pk>/returns/<int:return_id>/reverse/", reverse_posted_return, name="posted-purchase-return-reverse"),
+    path("posted/<int:pk>/returns/<int:return_id>/refunds/", posted_return_refunds, name="posted-purchase-return-refunds"),
+    path("posted/<int:pk>/returns/<int:return_id>/refunds/<int:refund_id>/reverse/", reverse_posted_return_refund,
+         name="posted-purchase-return-refund-reverse"),
 ]

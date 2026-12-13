@@ -151,6 +151,8 @@ class OperationSpecValidationTests(SimpleTestCase):
             "purchases.document.return.list",
             "purchases.document.return.create",
             "purchases.document.return.reverse",
+            "purchases.document.return.refund.list",
+            "purchases.document.return.refund.reverse",
             "purchases.document.draft_forms.list",
             "purchases.document.draft_forms.create",
             "purchases.document.draft_forms.retrieve",

@@ -2,7 +2,7 @@
 import hashlib
 import re
 
-from django.db.models import Exists, OuterRef, Sum
+from django.db.models import Exists, OuterRef, Subquery, Sum
 from rest_framework import serializers, status
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import api_view, authentication_classes, parser_classes, permission_classes
@@ -10,7 +10,7 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.parsers import JSONParser
 from rest_framework.response import Response
 
-from accounting.models import Account
+from accounting.models import Account, JournalEntry
 from accounting.services import JournalValidationError
 from core.catalog_api import BoundedPageQuery
 from core.draft_inputs import DraftInput
@@ -32,11 +32,14 @@ from .services import (
     PURCHASE_RETURN_POST_OPERATION, PURCHASE_RETURN_REVERSE_OPERATION, PurchaseReturnRefunded,
     PurchaseValidationError, post_purchase_return, reverse_purchase_return,
 )
+from .supplier_refund_services import SupplierRefundValidationError, reverse_supplier_refund
 
 
 RETURN_PERMISSION = "purchases.document.reverse"
 RETURN_ACCESS_DENIED = "PURCHASE_RETURN_ACCESS_REQUIRED"
 REVERSE_OPERATION = "purchases.document.return.reverse"
+REFUND_VIEW_OPERATION = "purchases.document.return.refund.list"
+REFUND_REVERSE_OPERATION = "purchases.document.return.refund.reverse"
 
 
 class PurchaseReturnInput(DraftInput):
@@ -80,10 +83,13 @@ def _eligible_sources(purchase):
 def _history(request, purchase, *, page, size):
     may_view_journal = HasErpOperation.allows_object_projection(request, POSTED_JOURNAL_PROJECTION)
     may_reverse = HasErpOperation.allows_projection_for_operation(request, REVERSE_OPERATION)
+    may_view_refunds = HasErpOperation.allows_projection_for_operation(request, REFUND_VIEW_OPERATION)
     active_refunds = SupplierRefund.objects.filter(purchase_return_id=OuterRef("pk"), status=SupplierRefundStatus.POSTED)
     rows = purchase.purchase_returns.select_related(
         "inventory_return__product", "journal_entry", "reversal__created_by", "reversal__journal_entry",
     ).filter(inventory_return__isnull=False).annotate(has_refund=Exists(active_refunds)).order_by("-posted_at", "-pk")
+    if may_view_refunds:
+        rows = rows.annotate(has_refund_history=Exists(SupplierRefund.objects.filter(purchase_return_id=OuterRef("pk"))))
     start = (page - 1) * size
     results = []
     for row in rows[start:start + size]:
@@ -96,6 +102,7 @@ def _history(request, purchase, *, page, size):
             "source_reference": row.inventory_return.source_document,
             "can_reverse": may_reverse and row.status == PurchaseReturnStatus.POSTED and not row.has_refund,
             "refund_blocks_reversal": may_reverse and row.status == PurchaseReturnStatus.POSTED and row.has_refund,
+            "can_view_refunds": may_view_refunds and row.has_refund_history,
         }
         if may_view_journal:
             item["journal_number"] = row.journal_entry.number
@@ -167,6 +174,14 @@ def _posted_purchase(request, pk):
     return purchase
 
 
+def _posted_purchase_return(request, pk, return_id):
+    purchase = _posted_purchase(request, pk)
+    returned = purchase.purchase_returns.filter(pk=return_id, inventory_return__isnull=False).first()
+    if returned is None:
+        deny_scope(request, RETURN_ACCESS_DENIED)
+    return returned
+
+
 @erp_operations(
     GET=OperationSpec(operation_id="purchases.document.return.list", permission_key=VIEW_PERMISSION, **PURCHASE_TARGET),
     POST=OperationSpec(operation_id="purchases.document.return.create", permission_key=RETURN_PERMISSION, **PURCHASE_TARGET),
@@ -195,15 +210,94 @@ def purchase_returns(request, pk):
 @parser_classes([JSONParser])
 @permission_classes([IsAuthenticatedForERP, RequireStrictRBAC, HasErpOperation])
 def reverse_posted_return(request, pk, return_id):
-    purchase = _posted_purchase(request, pk)
-    if not purchase.purchase_returns.filter(pk=return_id, inventory_return__isnull=False).exists():
-        deny_scope(request, RETURN_ACCESS_DENIED)
-    key = _operation_key(request, "purchase-return-reversal", purchase.pk, return_id)
+    returned = _posted_purchase_return(request, pk, return_id)
+    key = _operation_key(request, "purchase-return-reversal", pk, return_id)
     payload = PurchaseReturnReversalInput(data=request.data)
     payload.is_valid(raise_exception=True)
     return _apply_return(
         lambda: reverse_purchase_return(
-            return_id, reason=payload.validated_data["reason"], user=request.user, idempotency_key=key, require_open_period=True,
+            returned, reason=payload.validated_data["reason"], user=request.user, idempotency_key=key, require_open_period=True,
         ),
         key=key, operation=PURCHASE_RETURN_REVERSE_OPERATION, success_status=status.HTTP_200_OK,
     )
+
+
+def _refund_record(refund, *, may_reverse, may_view_journal):
+    record = {
+        "id": refund.pk, "document_number": refund.document_number, "refund_date": refund.refund_date,
+        "status": refund.status, "reason": refund.reason,
+        "claim_amount": str(refund.claim_amount), "claim_currency": refund.claim_currency.code,
+        "refund_amount": str(refund.refund_amount), "refund_currency": refund.refund_currency.code,
+        "agreed_rate": format(refund.agreed_rate, ".8f"), "rate_direction": refund.rate_direction,
+        "can_reverse": may_reverse and refund.status == SupplierRefundStatus.POSTED and refund.journal_entry_id is not None,
+    }
+    if may_view_journal and refund.journal_entry_id:
+        record["journal_number"] = refund.journal_entry.number
+        cross = getattr(refund, "cross_currency_refund", None)
+        if cross:
+            record["claim_journal_number"] = cross.claim_journal.number
+    reversal = getattr(refund, "reversal", None)
+    if reversal is not None:
+        detail = {
+            "reason": reversal.reason, "reversed_at": reversal.reversed_at,
+            "reversed_by": reversal.created_by.get_username() if reversal.created_by else None,
+        }
+        if may_view_journal:
+            detail["journal_number"] = reversal.journal_entry.number
+            if refund.claim_reversal_number is not None:
+                detail["claim_journal_number"] = refund.claim_reversal_number
+        record["reversal"] = detail
+    return record
+
+
+@erp_operations(GET=OperationSpec(
+    operation_id=REFUND_VIEW_OPERATION, permission_key="purchases.supplierrefund.view", **PURCHASE_TARGET,
+))
+@api_view(["GET", "HEAD"])
+@authentication_classes([SessionAuthentication])
+@permission_classes([IsAuthenticatedForERP, RequireStrictRBAC, HasErpOperation])
+def posted_return_refunds(request, pk, return_id):
+    returned = _posted_purchase_return(request, pk, return_id)
+    query = BoundedPageQuery(data=request.query_params)
+    query.is_valid(raise_exception=True)
+    page, size = query.validated_data["page"], query.validated_data["page_size"]
+    may_reverse = HasErpOperation.allows_projection_for_operation(request, REFUND_REVERSE_OPERATION)
+    may_view_journal = HasErpOperation.allows_object_projection(request, POSTED_JOURNAL_PROJECTION)
+    rows = returned.refunds.select_related("claim_currency", "refund_currency", "reversal__created_by")
+    if may_view_journal:
+        claim_reversal_number = JournalEntry.objects.filter(
+            reverses_id=OuterRef("cross_currency_refund__claim_journal_id"),
+        ).order_by("pk").values("number")[:1]
+        rows = rows.select_related("journal_entry", "reversal__journal_entry", "cross_currency_refund__claim_journal")
+        rows = rows.annotate(claim_reversal_number=Subquery(claim_reversal_number))
+    start = (page - 1) * size
+    results = [
+        _refund_record(row, may_reverse=may_reverse, may_view_journal=may_view_journal)
+        for row in rows.order_by("-refund_date", "-pk")[start:start + size]
+    ]
+    return Response({"count": rows.count(), "page": page, "page_size": size, "results": results})
+
+
+@erp_operations(POST=OperationSpec(
+    operation_id=REFUND_REVERSE_OPERATION, permission_key="purchases.supplierrefund.reverse", **PURCHASE_TARGET,
+))
+@api_view(["POST"])
+@authentication_classes([SessionAuthentication])
+@parser_classes([JSONParser])
+@permission_classes([IsAuthenticatedForERP, RequireStrictRBAC, HasErpOperation])
+def reverse_posted_return_refund(request, pk, return_id, refund_id):
+    returned = _posted_purchase_return(request, pk, return_id)
+    if not returned.refunds.filter(pk=refund_id).exists():
+        deny_scope(request, RETURN_ACCESS_DENIED)
+    key = _operation_key(request, "purchase-refund-reversal", pk, return_id, refund_id)
+    payload = PurchaseReturnReversalInput(data=request.data)
+    payload.is_valid(raise_exception=True)
+    try:
+        reverse_supplier_refund(
+            refund_id, reason=payload.validated_data["reason"], user=request.user, idempotency_key=key, require_open_period=True,
+        )
+    except PeriodValidationError as exc:
+        return Response({"error": {"code": "purchase_refund_period", "message": str(exc)}}, status=status.HTTP_409_CONFLICT)
+    except (SupplierRefundValidationError, JournalValidationError, PartyLedgerValidationError):
+        return Response({"error": {"code": "purchase_refund_unavailable"}}, status=status.HTTP_409_CONFLICT)
+    return Response({"id": refund_id})
