@@ -194,6 +194,7 @@ class OperationSpecValidationTests(SimpleTestCase):
             "parties.party.collection.create",
             "parties.party.collection.list",
             "parties.party.object.retrieve",
+            "parties.party.object.ledger",
             "parties.party.object.edit",
             "parties.party.object.set_active",
             "catalog.category.collection.list",

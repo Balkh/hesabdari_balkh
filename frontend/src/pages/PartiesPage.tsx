@@ -7,6 +7,7 @@ import { Button, Card } from "../components";
 import { tokens } from "../theme/tokens";
 import { fieldStyle, gridStyle, actionsStyle, cellStyle, stackStyle, tableScrollStyle, tableStyle, toolbarStyle, fieldsetStyle, helpStyle, noticeStyle } from "../theme/sharedStyles";
 import { changedPartyInput, cleanPartyInput, editableParty, emptyParty, validPartyInput } from "./partyForm";
+import { PartyLedgerPanel } from "./PartyLedgerPanel";
 
 type AccessState = "checking" | "allowed" | "denied" | "unavailable";
 type PartyAccess = { state: AccessState; block: () => void; refresh: () => void };
@@ -257,6 +258,7 @@ export function PartiesPage({ language, onDenied }: { language: Language; onDeni
           <Button variant={detail.is_active ? "danger" : "secondary"} onClick={() => { setNotice(null); setPanel({ type: "status", row: detail, reason: "" }); }}>
             {detail.is_active ? t.deactivate : t.activate}</Button>
         </div>
+        {detail.can_view_ledger && <PartyLedgerPanel key={detail.id} partyId={detail.id} language={language} />}
       </>}
       {form && <form onSubmit={save} style={stackStyle}>
         <fieldset disabled={busy} style={fieldsetStyle}>

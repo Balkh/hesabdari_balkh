@@ -1,6 +1,6 @@
 """A2: actual session-backed API, domain writes and privacy regression tests."""
 import base64
-from datetime import timedelta
+from datetime import date, timedelta
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
@@ -8,9 +8,13 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from accounting.models import JournalEntry
+from accounting.coa import seed_chart_of_accounts
+from accounting.models import Account, JournalEntry
+from accounting.services import post_journal
+from currencies.models import Currency
 from inventory.models import StockMovement
 from party_ledger.models import PartyLedgerAttribution
+from party_ledger.services import attribute_journal_line, open_party_balance
 from security.audit_chain import verify_audit_chain
 from security.models import (
     AuditChainHead, AuditEvent, Permission, Role, UserPermissionOverride,
@@ -138,17 +142,17 @@ class PartyManagementApiTests(TestCase):
         with patch("security.authorization.resolve_operation", side_effect=resolve_with_failure):
             response = client.get(self.detail)
         self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual(set(response.data), self.summary_fields)
+        self.assertEqual(set(response.data), self.summary_fields | {"can_view_ledger"})
 
     def test_detail_projection_respects_effective_edit_deny(self):
         client, user = self.client_for("a2-detail", "ACCOUNTANT")
         detail = client.get(self.detail)
         self.assertEqual(detail.status_code, 200)
         self.assertEqual(detail.data["phone"], "secret-phone")
-        self.assertEqual(set(detail.data), self.summary_fields | {"phone", "address", "note"})
+        self.assertEqual(set(detail.data), self.summary_fields | {"phone", "address", "note", "can_view_ledger"})
         self.override(user, "edit", "DENY")
         detail = client.get(self.detail)
-        self.assertEqual(set(detail.data), self.summary_fields)
+        self.assertEqual(set(detail.data), self.summary_fields | {"can_view_ledger"})
         self.assertEqual(client.patch(self.detail, {"name": "Denied"}, format="json").status_code, 403)
         self.party.refresh_from_db()
         self.assertEqual(self.party.name, "Alpha")
@@ -159,6 +163,73 @@ class PartyManagementApiTests(TestCase):
         self.assertEqual(set(client.get(self.detail).data), self.summary_fields)
         self.assertEqual(client.patch(self.detail, {"name": "Denied"}, format="json").status_code, 403)
         self.assertEqual(client.post(self.active, {"is_active": False}, format="json").status_code, 403)
+
+    def test_ledger_uses_attributed_currency_and_type_with_full_range_balances(self):
+        client, actor = self.client_for("party-ledger-accountant", "ACCOUNTANT")
+        seed_chart_of_accounts()
+        afn = Currency.objects.create(code="AFN", name="Afghani", is_base=True)
+        usd = Currency.objects.create(code="USD", name="US Dollar")
+
+        def opening(party, currency, balance_type, amount, day):
+            open_party_balance(party=party, currency=currency, balance_type=balance_type, amount=amount,
+                               posting_date=day, user=actor, **({} if currency.is_base else {"rate": "70", "rate_date": day}))
+
+        opening(self.both, afn, "PAYABLE", "100", date(2026, 1, 4))
+        opening(self.both, afn, "PAYABLE", "50", date(2026, 1, 5))
+        opening(self.both, afn, "RECEIVABLE", "31", date(2026, 1, 5))
+        opening(self.both, usd, "PAYABLE", "2", date(2026, 1, 5))
+        opening(self.supplier, afn, "PAYABLE", "900", date(2026, 1, 5))
+        Currency.objects.filter(pk=usd.pk).update(is_active=False)
+        settlement = post_journal(
+            number="JE-PARTY-SETTLEMENT", posting_date=date(2026, 1, 6), description="Supplier settlement",
+            source_type="PAYMENT", source_id="PAY-PARTY-TEST", currency=afn, created_by=actor,
+            lines=[{"account": Account.objects.get(code="2110"), "debit": "20.00"},
+                   {"account": Account.objects.get(code="1110"), "credit": "20.00"}],
+        )
+        attribute_journal_line(settlement.lines.get(account__code="2110"), party=self.both, user=actor)
+        before_counts = self.financial_counts()
+        path = f"{self.url}{self.both.pk}/ledger/"
+        self.assertTrue(client.get(f"{self.url}{self.both.pk}/").data["can_view_ledger"])
+        options = client.get(path)
+        self.assertEqual(options.status_code, 200, options.data)
+        self.assertEqual(options.data["dimensions"], [
+            {"currency": "AFN", "balance_type": "RECEIVABLE"}, {"currency": "AFN", "balance_type": "PAYABLE"},
+            {"currency": "USD", "balance_type": "PAYABLE"},
+        ])
+        params = {"currency": "AFN", "balance_type": "PAYABLE", "date_from": "2026-01-05", "page_size": 1}
+        first = client.get(path, params)
+        self.assertEqual(first.status_code, 200, first.data)
+        self.assertEqual((first.data["opening_balance"], first.data["closing_balance"], first.data["count"]), ("100.00", "130.00", 2))
+        self.assertEqual(first.data["results"][0]["running_balance"], "150.00")
+        second = client.get(path, {**params, "page": 2}).data
+        result, = second["results"]
+        self.assertEqual((result["debit"], result["credit"], result["running_balance"]), ("20.00", "0.00", "130.00"))
+        self.assertEqual(result["journal"]["source_id"], "PAY-PARTY-TEST")
+        foreign = client.get(path, {"currency": "USD", "balance_type": "PAYABLE"}).data
+        self.assertEqual((foreign["closing_balance"], foreign["count"]), ("2.00", 1))
+        self.assertEqual(client.get(path, {**params, "date_to": "2026-01-03"}).status_code, 400)
+        self.assertEqual(client.get(path + "?currency=AFN&currency=USD&balance_type=PAYABLE").status_code, 400)
+        self.assertEqual(client.get(f"{self.url}999999999/ledger/").status_code, 403)
+        self.assertEqual(client.post(path, {}, format="json").status_code, 403)
+
+        def grant(user, key):
+            UserPermissionOverride.objects.create(user=user, permission=Permission.objects.get(key=key), effect="ALLOW")
+
+        reader, user = self.client_for("party-ledger-report-only")
+        grant(user, "accounting.report.view")
+        self.assertEqual(reader.get(path).status_code, 403)
+        grant(user, "parties.party.view")
+        restricted = reader.get(path, {**params, "page": 2}).data
+        self.assertFalse(restricted["can_view_journals"])
+        self.assertEqual(restricted["results"][0]["running_balance"], "130.00")
+        self.assertNotIn("journal", restricted["results"][0])
+        directory, user = self.client_for("party-ledger-directory-only")
+        grant(user, "parties.party.view")
+        self.assertEqual(directory.get(path).status_code, 403)
+        keeper, user = self.client_for("party-ledger-mixed", "WAREHOUSE_KEEPER")
+        UserRoleAssignment.objects.create(user=user, role=Role.objects.get(code="ACCOUNTANT"))
+        self.assertEqual(keeper.get(path).status_code, 403)
+        self.assertEqual(self.financial_counts(), before_counts)
 
     def test_keeper_global_reads_denied_including_mixed_roles(self):
         client, user = self.client_for("a2-keeper", "WAREHOUSE_KEEPER")

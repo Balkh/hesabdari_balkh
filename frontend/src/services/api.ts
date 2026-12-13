@@ -114,7 +114,7 @@ export type PartySummary = {
   id: number; name: string; name_fa: string;
   is_customer: boolean; is_supplier: boolean; is_active: boolean;
 };
-export type PartyDetail = PartySummary & { phone?: string; address?: string; note?: string };
+export type PartyDetail = PartySummary & { phone?: string; address?: string; note?: string; can_view_ledger?: true };
 export type PartyInput = {
   name: string; name_fa: string; is_customer: boolean; is_supplier: boolean;
   phone: string; address: string; note: string;
@@ -145,11 +145,13 @@ function checkedPartySummary(data: unknown): PartySummary {
 function checkedPartyDetail(data: unknown): PartyDetail {
   const r = partyRecord(data);
   const summary = checkedPartySummary(r);
+  if (r.can_view_ledger !== undefined && r.can_view_ledger !== true) invalidPartyResponse();
+  const detail: PartyDetail = r.can_view_ledger ? { ...summary, can_view_ledger: true } : summary;
   const fields = [r.phone, r.address, r.note];
-  if (fields.every(v => v === undefined)) return summary;
+  if (fields.every(v => v === undefined)) return detail;
   if (typeof r.phone !== "string" || typeof r.address !== "string" || typeof r.note !== "string")
     invalidPartyResponse();
-  return { ...summary, phone: r.phone, address: r.address, note: r.note };
+  return { ...detail, phone: r.phone, address: r.address, note: r.note };
 }
 export async function getParties(query: PartyQuery, signal?: AbortSignal): Promise<PartyPageResult> {
   const params = new URLSearchParams({ page: String(query.page), page_size: String(query.page_size) });
