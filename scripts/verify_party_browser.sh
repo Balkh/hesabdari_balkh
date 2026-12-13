@@ -20,7 +20,6 @@ export ERP_BROWSER_EVIDENCE="$EVIDENCE"
 export ERP_BROWSER_TEST_PY="$PY"
 export ERP_BROWSER_GM_TOTP_FILE="$WORK/browser-gm-totp"
 export ERP_BROWSER_POSTING_SEED="$WORK/browser_posting_seed.py"
-export ERP_BROWSER_REFUND_SEED="$WORK/browser_refund_seed.py"
 cat > "$WORK/erp_browser_test_settings.py" <<'PYSETTINGS'
 import os
 from config.settings.test import *
@@ -45,6 +44,7 @@ django.setup()
 
 from accounting.coa import seed_chart_of_accounts
 from accounting.models import JournalEntry
+from currencies.models import Currency
 from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
 from fiscal_periods.services import create_period
@@ -62,6 +62,7 @@ from warehouses.models import Warehouse
 sale = Sale.objects.get(status=SaleStatus.APPROVED)
 assert not JournalEntry.objects.exists() and not StockMovement.objects.exists()
 seed_chart_of_accounts()
+Currency.objects.create(code="USD", name="US Dollar")
 create_period(name="Browser posting fixture", start_date=date(2026, 1, 1), end_date=date(2026, 12, 31))
 assign_warehouse_account(warehouse=Warehouse.objects.get(name="Browser warehouse"), account="1410")
 line = sale.lines.get()
@@ -89,27 +90,6 @@ invoice_id = attach_purchase_evidence(
 )
 approve_purchase_version(purchase.pk, version=version, invoice_id=invoice_id, invoice_check="MATCHED", actor=manager)
 PYPOSTING
-cat > "$ERP_BROWSER_REFUND_SEED" <<'PYREFUND'
-import os
-import django
-
-assert os.environ["DJANGO_SETTINGS_MODULE"] == "erp_browser_test_settings"
-django.setup()
-
-from django.contrib.auth import get_user_model
-from currencies.models import Currency
-from purchases.models import PurchaseReturn
-from purchases.supplier_refund_services import create_supplier_refund
-
-returned = PurchaseReturn.objects.get()
-create_supplier_refund(
-    purchase_return=returned, refund_date=returned.return_date,
-    refund_currency=Currency.objects.create(code="USD", name="US Dollar"),
-    claim_amount="7.00", rate="70", reason="بازپرداخت آزمایشی تأمین‌کننده.",
-    user=get_user_model().objects.get(username="browser-accountant"),
-    document_number="SRF-BROWSER", idempotency_key="supplier-refund-browser",
-)
-PYREFUND
 cd "$ROOT/backend"
 "$PY" manage.py migrate --no-input > "$EVIDENCE/migrate.log" 2>&1
 "$PY" manage.py shell -c '
@@ -317,8 +297,13 @@ assert reversal.journal_entry.reverses == physical_return.journal_entry
 assert reversal.journal_entry.lines.get(account__code="2110").credit == Decimal("12.35")
 assert reversal.journal_entry.lines.get(account__code="1410").debit == Decimal("12.35")
 assert AuditEvent.objects.filter(entity="PurchaseReturn", entity_id=str(physical_return.pk), action="REVERSE").count() == 1
-refund = physical_return.refunds.get(document_number="SRF-BROWSER")
+refund = physical_return.refunds.get()
 assert refund.status == SupplierRefundStatus.REVERSED
+assert refund.reason == "بازپرداخت آزمایشی تأمین‌کننده." and refund.created_by.username == "browser-accountant"
+assert refund.claim_amount == Decimal("7.00") and refund.refund_amount == Decimal("0.10")
+assert refund.journal_entry.lines.get(account__code="1110").debit == Decimal("0.10")
+assert refund.cross_currency_refund.claim_journal.lines.get(account__code="2110").credit == Decimal("7.00")
+assert AuditEvent.objects.filter(entity="SupplierRefund", entity_id=str(refund.pk), action="CREATE").count() == 1
 assert refund.reversal.reason == "پرداخت به اشتباه برای این برگشت ثبت شده بود."
 assert refund.reversal.created_by.username == "browser-accountant"
 assert refund.reversal.journal_entry.reverses == refund.cross_currency_refund.cash_journal

@@ -70,24 +70,25 @@ def _amount(value, label):
         result = quantize_half_up(Decimal(str(value)), 2)
     except (InvalidOperation, TypeError, ValueError, ArithmeticError) as exc:
         raise SupplierRefundValidationError(f"{label} must be a valid positive amount") from exc
-    if result <= 0:
+    if not result.is_finite() or result <= 0:
         raise SupplierRefundValidationError(f"{label} must be greater than zero")
     return result
 
 
 def _rate(value, claim_currency, refund_currency):
-    if claim_currency.pk == refund_currency.pk:
-        if value is not None and normalize_rate(Decimal(str(value))) != Decimal("1.0000"):
-            raise SupplierRefundValidationError("Same-currency supplier refund rate must be 1.0000")
-        return Decimal("1.0000"), f"{claim_currency.code}->{refund_currency.code}"
-    if value is None:
+    same_currency = claim_currency.pk == refund_currency.pk
+    if value is None and not same_currency:
         raise SupplierRefundValidationError("An explicit rate is required for a cross-currency supplier refund")
     try:
-        result = normalize_rate(Decimal(str(value)))
+        result = normalize_rate(Decimal(str(value))) if value is not None else Decimal("1.0000")
     except (InvalidOperation, TypeError, ValueError, ArithmeticError) as exc:
         raise SupplierRefundValidationError("Supplier refund rate must be positive") from exc
-    if result <= 0:
+    if not result.is_finite() or result <= 0:
         raise SupplierRefundValidationError("Supplier refund rate must be positive")
+    if same_currency:
+        if result != Decimal("1.0000"):
+            raise SupplierRefundValidationError("Same-currency supplier refund rate must be 1.0000")
+        return result, f"{claim_currency.code}->{refund_currency.code}"
     base = Currency.objects.filter(is_base=True).first()
     if base is None:
         raise SupplierRefundValidationError("No base currency is configured")
@@ -96,7 +97,7 @@ def _rate(value, claim_currency, refund_currency):
             "Cross-currency supplier refund currently requires one leg in the base currency"
         )
     foreign = refund_currency if claim_currency.is_base else claim_currency
-    return result, f"{foreign.code}->{base.code}" if claim_currency.is_base is False else f"{foreign.code}->{base.code}"
+    return result, f"{foreign.code}->{base.code}"
 
 
 def _refund_amount(claim_amount, claim_currency, refund_currency, rate):
@@ -123,7 +124,7 @@ def _year(day):
     return int(gregorian_to_jalali(day).split("/")[0])
 
 
-def _remaining_claim(ret):
+def remaining_supplier_claim(ret):
     used = ret.refunds.filter(status=SupplierRefundStatus.POSTED).aggregate(
         value=Sum("claim_amount")
     )["value"] or Decimal("0.00")
@@ -138,10 +139,10 @@ def _same_currency_journal(*, refund, actor):
         posting_date=refund.refund_date,
         description=f"Supplier refund {refund.document_number}",
         lines=[
-            {"account": payable, "debit": refund.claim_amount,
+            {"account": payable, "credit": refund.claim_amount,
              "reference": refund.document_number, "description": "Settle supplier return claim"},
-            {"account": cash, "credit": refund.refund_amount,
-             "reference": refund.document_number, "description": "Supplier cash refund"},
+            {"account": cash, "debit": refund.refund_amount,
+             "reference": refund.document_number, "description": "Supplier cash refund received"},
         ],
         source_type="SUPPLIER_REFUND",
         source_id=refund.document_number,
@@ -173,7 +174,7 @@ def _same_currency_journal(*, refund, actor):
 
 def create_supplier_refund(
     *, purchase_return, refund_date, refund_currency, claim_amount,
-    rate=None, reason="", user=None, document_number=None, idempotency_key=None,
+    rate=None, reason="", user=None, document_number=None, idempotency_key=None, require_open_period=False,
 ):
     actor = _actor(user)
     if not isinstance(idempotency_key, str) or not idempotency_key or len(idempotency_key) > 128:
@@ -182,29 +183,22 @@ def create_supplier_refund(
     reason = str(reason).strip() or "Supplier refund"
 
     with transaction.atomic():
-        ret = PurchaseReturn.objects.select_for_update().select_related(
-            "supplier", "currency", "journal_entry", "purchase"
-        ).get(pk=getattr(purchase_return, "pk", purchase_return))
-        if ret.status != PurchaseReturnStatus.POSTED:
-            raise SupplierRefundValidationError("Only a posted Purchase Return can be refunded")
-        assert_posting_date_open(day)
-
+        ret = PurchaseReturn.objects.select_for_update().get(pk=getattr(purchase_return, "pk", purchase_return))
         claim_currency = ret.currency
-        cash_currency = _currency(refund_currency)
         amount = _amount(claim_amount, "Claim settlement amount")
-        rate_value, direction = _rate(rate, claim_currency, cash_currency)
-        refund_amount = _refund_amount(amount, claim_currency, cash_currency, rate_value)
 
-        existing = SupplierRefund.objects.filter(idempotency_key=idempotency_key).first()
-        if existing:
+        existing = SupplierRefund.objects.select_related("refund_currency").filter(idempotency_key=idempotency_key).first()
+        if existing is not None:
+            cash_currency = existing.refund_currency
+            same_currency = (refund_currency.pk == cash_currency.pk if isinstance(refund_currency, Currency)
+                             else refund_currency == cash_currency.code)
+            rate_value, _ = _rate(rate, claim_currency, cash_currency)
             if (
                 existing.purchase_return_id != ret.pk
                 or existing.refund_date != day
                 or existing.claim_amount != amount
-                or existing.refund_currency_id != cash_currency.pk
-                or existing.refund_amount != refund_amount
+                or not same_currency
                 or existing.agreed_rate != rate_value
-                or existing.rate_direction != direction
                 or existing.reason != reason
                 or existing.created_by_id != (actor.pk if actor else None)
                 or (document_number is not None and existing.document_number != document_number)
@@ -214,11 +208,28 @@ def create_supplier_refund(
                 )
             return existing
 
-        remaining = _remaining_claim(ret)
+        if ret.status != PurchaseReturnStatus.POSTED:
+            raise SupplierRefundValidationError("Only a posted Purchase Return can be refunded")
+        if day < ret.return_date:
+            raise SupplierRefundValidationError("A supplier refund cannot predate its purchase return")
+        if require_open_period:
+            lock_open_posting_period(day)
+        else:
+            assert_posting_date_open(day)
+
+        cash_currency = _currency(refund_currency)
+        rate_value, direction = _rate(rate, claim_currency, cash_currency)
+        remaining = remaining_supplier_claim(ret)
         if amount > remaining:
             raise SupplierRefundValidationError(
                 f"Refund exceeds remaining supplier claim ({remaining})"
             )
+        try:
+            refund_amount = _refund_amount(amount, claim_currency, cash_currency, rate_value)
+        except ArithmeticError as exc:
+            raise SupplierRefundValidationError("Refund cash amount is outside the supported range") from exc
+        if not Decimal("0.01") <= refund_amount < Decimal("1000000000000000000"):
+            raise SupplierRefundValidationError("Refund cash amount is outside the supported range")
         if document_number is None:
             document_number = next_document_number("SRF", _year(day))
         document_number = str(document_number).strip()

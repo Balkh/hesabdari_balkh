@@ -2,15 +2,16 @@ import { useEffect, useId, useState } from "react";
 import { Button } from "../components";
 import { draftLabels } from "../i18n/drafts";
 import { translations, type Language } from "../i18n/translations";
-import { type PurchaseReturnInput, type PurchaseReturns, getPurchaseReturns, purchaseReturnPageSize } from "../services/purchaseReturnsApi";
+import { type PurchaseRefundInput, type PurchaseReturnInput, type PurchaseReturns, getPurchaseReturns, purchaseReturnPageSize } from "../services/purchaseReturnsApi";
 import { actionsStyle, fieldStyle } from "../theme/sharedStyles";
 import { displayDraftDate, normalizeDraftDigits } from "./draftForm";
 import { PurchaseRefundHistory, PurchaseReversalAction } from "./PurchaseRefundHistory";
 
-export function PurchaseReturnPanel({ purchaseId, purchaseDate, currency, language, busy, onPost, onReverse, onReverseRefund }: {
+export function PurchaseReturnPanel({ purchaseId, purchaseDate, currency, language, busy, onPost, onReverse, onPostRefund, onReverseRefund }: {
   purchaseId: number; purchaseDate: string; currency: string; language: Language; busy: boolean;
   onPost: (payload: PurchaseReturnInput, onSaved: () => void) => void;
   onReverse: (returnId: number, reason: string, onSaved: () => void) => void;
+  onPostRefund: (returnId: number, input: PurchaseRefundInput, onSaved: () => void) => void;
   onReverseRefund: (returnId: number, refundId: number, reason: string, onSaved: () => void) => void;
 }) {
   const d = draftLabels[language], t = translations[language];
@@ -118,7 +119,10 @@ export function PurchaseReturnPanel({ purchaseId, purchaseDate, currency, langua
           <p dir="auto">{item.reason}</p>
           {item.refund_blocks_reversal && <p className="posting-help">{d.purchaseReturnRefundBlocked}</p>}
           {item.can_view_refunds && <PurchaseRefundHistory purchaseId={purchaseId} returnId={item.id}
-            language={language} busy={busy} onReverse={(refundId, reason, onSaved) =>
+            language={language} busy={busy} onPost={(input, onSaved) => onPostRefund(item.id, input, () => {
+              onSaved();
+              setRefresh(current => current + 1);
+            })} onReverse={(refundId, reason, onSaved) =>
               onReverseRefund(item.id, refundId, reason, () => {
                 onSaved();
                 setRefresh(current => current + 1);

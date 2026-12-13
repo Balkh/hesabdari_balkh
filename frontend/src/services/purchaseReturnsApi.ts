@@ -19,7 +19,14 @@ type RefundRecord = {
   agreed_rate: string; rate_direction: string;
   journal_number?: string; claim_journal_number?: string; can_reverse: boolean; reversal?: Reversal;
 };
-export type PurchaseRefunds = { results: RefundRecord[]; count: number };
+export type PurchaseRefundEntry = {
+  claim_currency: string; base_currency: string | null; remaining_claim: string;
+  return_date: string; currencies: string[];
+};
+export type PurchaseRefundInput = {
+  refund_date: string; refund_currency: string; claim_amount: string; rate?: string; reason: string;
+};
+export type PurchaseRefunds = { results: RefundRecord[]; count: number; entry: PurchaseRefundEntry | null };
 export type PurchaseReturnInput = { source_movement_id: number; quantity: number; return_date: string; reason: string };
 export type PurchaseReturns = { canCreate: boolean; sources: ReturnSource[]; results: ReturnRecord[]; count: number };
 export const purchaseReturnPageSize = 10;
@@ -99,6 +106,16 @@ function money(value: unknown): value is string {
   return typeof value === "string" && /^\d{1,18}\.\d{2}$/.test(value);
 }
 
+function parseRefundEntry(value: unknown): PurchaseRefundEntry | null {
+  if (value === null) return null;
+  const { claim_currency, base_currency, remaining_claim, return_date, currencies } = responseRecord(value);
+  const code = (value: unknown): value is string => typeof value === "string" && value.length === 3;
+  if (!code(claim_currency) || !(base_currency === null || code(base_currency)) || !money(remaining_claim) ||
+      typeof return_date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(return_date) ||
+      !Array.isArray(currencies) || !currencies.every(code)) invalidResponse();
+  return { claim_currency, base_currency, remaining_claim, return_date, currencies };
+}
+
 export async function getPurchaseRefunds(purchaseId: number, returnId: number, page: number, signal: AbortSignal): Promise<PurchaseRefunds> {
   const path = `${returnPath(purchaseId, returnId)}refunds/?page=${page}&page_size=${purchaseReturnPageSize}`;
   const data = responseRecord(await request(path, { signal }));
@@ -118,7 +135,12 @@ export async function getPurchaseRefunds(purchaseId: number, returnId: number, p
     return { id, document_number, status, refund_date, reason, claim_amount, claim_currency, refund_amount, refund_currency,
       agreed_rate, rate_direction, can_reverse, journal_number, claim_journal_number, reversal: parseReversal(row.reversal, status) };
   });
-  return { results, count: data.count };
+  return { results, count: data.count, entry: parseRefundEntry(data.entry) };
+}
+
+export async function postPurchaseRefund(purchaseId: number, returnId: number, payload: PurchaseRefundInput, key: string, signal: AbortSignal) {
+  const reply = responseRecord(await post(`${returnPath(purchaseId, returnId)}refunds/`, payload, signal, "POST", key));
+  if (!positiveId(reply.id)) invalidResponse();
 }
 
 export async function reversePurchaseRefund(purchaseId: number, returnId: number, refundId: number, reason: string, key: string, signal: AbortSignal) {

@@ -12,6 +12,8 @@ import os
 
 from .base import *
 
+TEST_RUNNER = "config.testing.CacheIsolatedTestRunner"
+
 ERP_TEST_ORIGINAL_DATABASE_NAMES = {
     "default": os.getenv("POSTGRES_DB", "erp_afghanistan"),
 }
