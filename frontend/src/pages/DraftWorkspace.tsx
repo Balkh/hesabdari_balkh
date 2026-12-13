@@ -10,7 +10,7 @@ import {
   saveDraftForm, submitDraftForReview,
 } from "../services/draftApi";
 import type { DocumentFilters, DraftDomain, DraftDocument, PostingAllocation, DocumentEvidenceKind, SavedForm } from "../services/draftApi";
-import { postPurchaseReturn, type PurchaseReturnInput } from "../services/purchaseReturnsApi";
+import { postPurchaseReturn, reversePurchaseReturn, type PurchaseReturnInput } from "../services/purchaseReturnsApi";
 import { translations, type Language } from "../i18n/translations";
 import { draftLabels } from "../i18n/drafts";
 import { Button, Card } from "../components";
@@ -41,6 +41,7 @@ type Editor =
       values: DraftValues; baseline: Payload; originOf?: OriginOf }
   | { kind: "document"; document: DraftDocument; values: DraftValues | null; baseline: Payload };
 type Notice = "physicalPurchaseReturnSaved" | "physicalPurchaseReturnInvalid" | "purchaseReturnPeriod" |
+  "purchaseReturnReversalSaved" | "purchaseReturnReversalInvalid" | "purchaseReturnRefundBlocked" |
   "saved" | "completed" | "edited" | "submittedSuccess" | "purchaseSubmitted" | "invalid" | "conflict" | "denied" | "unavailable" |
   "uncertain" | "noChange" | "assignmentSaved" | "assignmentInvalid" | "invalidFilters" | "counterpartyDenied" |
   "returnSaved" | "returnInvalid" | "resubmittedSuccess" | "reviewConflict" | "evidenceSaved" | "evidenceInvalid" |
@@ -217,7 +218,8 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
       }
       else if (error instanceof ApiRequestError && error.code === "purchase_post_setup") setNotice("postingInvalid");
       else if (error instanceof ApiRequestError && error.code === "purchase_return_period") setNotice("purchaseReturnPeriod");
-      else if (error instanceof ApiRequestError && error.code === "purchase_return_unavailable") setNotice("physicalPurchaseReturnInvalid");
+      else if (error instanceof ApiRequestError && error.code === "purchase_return_unavailable") setNotice(invalid);
+      else if (error instanceof ApiRequestError && error.code === "purchase_return_refunded") setNotice("purchaseReturnRefundBlocked");
       else if (error instanceof ApiRequestError && error.status === 409) {
         setNotice(["sale_review_conflict", "purchase_review_conflict"].includes(error.code) ? "reviewConflict" : "conflict");
       }
@@ -418,6 +420,17 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
     }, "physicalPurchaseReturnInvalid");
   }
 
+  function reversePostedPurchaseReturn(returnId: number, reason: string, onSaved: () => void) {
+    if (panel?.kind !== "document" || domain !== "purchases" || panel.document.status !== "POSTED") return;
+    const { id } = panel.document;
+    void mutate(JSON.stringify(["purchase-return-reversal", id, returnId, reason]), async (key, signal) => {
+      await reversePurchaseReturn(id, returnId, reason, key, signal);
+      if (signal.aborted) return;
+      onSaved();
+      setNotice("purchaseReturnReversalSaved");
+    }, "purchaseReturnReversalInvalid");
+  }
+
   function postPurchase() {
     if (panel?.kind !== "document" || assignedOnly) return;
     const { id, purchase_submission: submission } = panel.document;
@@ -450,7 +463,8 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
     domain === "purchases" && notice === "postingInvalid" ? d.purchasePostingInvalid :
     domain === "purchases" && notice === "postingPeriodInvalid" ? d.purchasePostingPeriod :
     domain === "purchases" && notice === "postingInvoiceInvalid" ? d.purchasePostingInvoice : notice && d[notice];
-  const success = notice === "physicalPurchaseReturnSaved" || notice === "saved" || notice === "completed" || notice === "edited" ||
+  const success = notice === "physicalPurchaseReturnSaved" || notice === "purchaseReturnReversalSaved" ||
+    notice === "saved" || notice === "completed" || notice === "edited" ||
     notice === "submittedSuccess" || notice === "purchaseSubmitted" || notice === "resubmittedSuccess" || notice === "noChange" ||
     notice === "assignmentSaved" || notice === "returnSaved" || notice === "evidenceSaved" ||
     notice === "approvalSaved" || notice === "approvalRevoked" || notice === "postingSaved" || notice === "purchaseCancelSaved";
@@ -593,7 +607,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
             saleEvidenceDownloadUrl(document.id, file.id, false)} />}
       {domain === "purchases" && document?.status === "POSTED" && <PurchaseReturnPanel key={`return:${document.id}`}
         purchaseId={document.id} purchaseDate={document.document_date} currency={document.currency_code}
-        language={language} busy={busy} onPost={returnPostedPurchase} />}
+        language={language} busy={busy} onPost={returnPostedPurchase} onReverse={reversePostedPurchaseReturn} />}
       {document && purchaseSubmission && <section className="review-trace" aria-label={d.submissionRecord}>
         <h4>{d.submissionRecord}</h4>
         <dl>

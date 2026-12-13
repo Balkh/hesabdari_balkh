@@ -1874,7 +1874,8 @@ class DraftDocumentApiTests(TestCase):
         self.assertEqual(self.sale.lines.get().unit_price, Decimal("17.1234"))
 
     def test_posted_purchase_return_links_exact_receipt_and_posts_once(self):
-        from purchases.models import PurchaseReturn
+        from purchases.models import PurchaseReturn, PurchaseReturnReversal, PurchaseReturnStatus
+        from purchases.supplier_refund_services import create_supplier_refund, reverse_supplier_refund
 
         writer, actor = self.session("purchase-return-accountant", "ACCOUNTANT")
         viewer, _, _ = self.reviewer_session("purchase-return-viewer", "purchases.document.view")
@@ -1951,7 +1952,59 @@ class DraftDocumentApiTests(TestCase):
         updated = writer.get(url).data
         self.assertEqual(updated["sources"][0]["remaining_quantity"], 1)
         self.assertEqual(updated["history"]["results"][0]["journal_number"], returned.journal_entry.number)
+        self.assertTrue(updated["history"]["results"][0]["can_reverse"])
         self.assertNotIn("journal_number", viewer.get(url).data["history"]["results"][0])
+        reversal_url = f"{url}{returned.pk}/reverse/"
+        undo = {"reason": "Receipt inspection corrected the return"}
+        for client in (viewer, operator, keeper):
+            self.assertEqual(send(client, reversal_url, undo, "reversal-denied").status_code, 403)
+        self.assertEqual(send(writer, f"{url}{returned.pk + 1}/reverse/", undo, "other-return").status_code, 403)
+        self.assertEqual(send(writer, reversal_url, {"reason": " "}, "blank-reason").status_code, 400)
+        blocked = send(writer, reversal_url, undo, "reverse-once")
+        self.assertEqual((blocked.status_code, blocked.data["error"]["code"]), (409, "purchase_return_period"))
+        reopen_period(period, user=manager, reason="Post a return reversal")
+        refund = create_supplier_refund(
+            purchase_return=returned, refund_date=day, refund_currency=self.purchase.currency, claim_amount="10.00",
+            user=actor, idempotency_key="purchase-return-fixture-refund",
+        )
+        refund_row, = writer.get(url).data["history"]["results"]
+        self.assertTrue(refund_row["refund_blocks_reversal"])
+        self.assertFalse(refund_row["can_reverse"])
+        refund_block = send(writer, reversal_url, undo, "reverse-once")
+        self.assertEqual((refund_block.status_code, refund_block.data["error"]["code"]), (409, "purchase_return_refunded"))
+        reverse_supplier_refund(refund, reason="Supplier refund voided", user=actor,
+                                idempotency_key="purchase-return-fixture-refund-reversal")
+        with patch("purchases.services.record_audit_event", side_effect=RuntimeError("fixture reversal rollback")):
+            self.assertEqual(send(writer, reversal_url, undo, "reverse-once").status_code, 500)
+        self.assertFalse(PurchaseReturnReversal.objects.exists())
+        self.assertEqual(stock_for(self.product, self.warehouse), 3)
+        reversal_response = send(writer, reversal_url, undo, "reverse-once")
+        self.assertEqual((reversal_response.status_code, reversal_response.data), (200, {"id": returned.pk}))
+        self.assertEqual(send(writer, reversal_url, undo, "second-reversal").status_code, 409)
+        self.assertEqual(send(writer, reversal_url, {"reason": "Changed"}, "reverse-once").status_code, 409)
+        returned.refresh_from_db()
+        reversal = PurchaseReturnReversal.objects.get(purchase_return=returned)
+        self.assertEqual(returned.status, PurchaseReturnStatus.REVERSED)
+        self.assertEqual(reversal.stock_movement.quantity, 1)
+        self.assertEqual(reversal.journal_entry.reverses, returned.journal_entry)
+        self.assertEqual(reversal.journal_entry.lines.get(account__code="2110").credit, Decimal("12.35"))
+        self.assertEqual(reversal.journal_entry.lines.get(account__code="1410").debit, Decimal("12.35"))
+        self.assertEqual(PartyLedgerAttribution.objects.get(journal_line__entry=reversal.journal_entry).party, self.supplier)
+        self.assertEqual(stock_for(self.product, self.warehouse), 4)
+        restored = writer.get(url).data
+        self.assertEqual(restored["sources"][0]["remaining_quantity"], 2)
+        record, = restored["history"]["results"]
+        self.assertFalse(record["can_reverse"])
+        self.assertEqual(record["reversal"]["journal_number"], reversal.journal_entry.number)
+        self.assertEqual(record["reversal"]["reason"], undo["reason"])
+        self.assertNotIn("journal_number", viewer.get(url).data["history"]["results"][0]["reversal"])
+        self.assertEqual(AuditEvent.objects.filter(entity="PurchaseReturn", entity_id=str(returned.pk), action="REVERSE").count(), 1)
+        close_period(period, user=manager, reason="Verify retry against a posted reversal")
+        retry = send(writer, reversal_url, undo, "reverse-once")
+        self.assertEqual((retry.status_code, retry.data), (200, reversal_response.data))
+        reopen_period(period, user=manager, reason="Verify restored original receipt quantity")
+        self.assertEqual(send(writer, url, {**body, "quantity": 2}, "return-after-reversal").status_code, 201)
+        self.assertEqual(stock_for(self.product, self.warehouse), 2)
         self.purchase.refresh_from_db()
         self.assertEqual(self.purchase.status, PurchaseStatus.POSTED)
         self.assertTrue(verify_audit_chain()["valid"])
