@@ -4,7 +4,6 @@ from datetime import timedelta
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
-from django.core.cache import cache
 from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -30,9 +29,6 @@ class PartyManagementApiTests(TestCase):
     summary_fields = {"id", "name", "name_fa", "is_customer", "is_supplier", "is_active"}
 
     def setUp(self):
-        # Database rollback can reuse user IDs while DRF throttle counts survive in cache.
-        cache.clear()
-        self.addCleanup(cache.clear)
         self.party = create_party(name="Alpha", name_fa="الف", is_customer=True,
                                   phone="secret-phone", address="secret-address",
                                   note="secret-note")
