@@ -525,6 +525,11 @@ body { margin: 0; background: var(--canvas); }
 .purchase-refund-history { border-block-start: 1px solid var(--border); padding-block-start: .65rem; }
 .purchase-refund-history > summary { cursor: pointer; color: var(--primary-strong); font-weight: 740; }
 .purchase-refund-history-content { display: grid; gap: .65rem; margin-block-start: .65rem; }
+.purchase-refund-entry { display: grid; gap: .55rem; }
+.purchase-refund-entry strong { margin-inline-start: .3rem; color: var(--primary-strong); }
+.purchase-refund-create > summary { cursor: pointer; color: var(--primary-strong); font-weight: 740; }
+.purchase-refund-create form { max-inline-size: 30rem; }
+.purchase-refund-create label { display: grid; grid-template-columns: minmax(0, 1fr); gap: .3rem; }
 .purchase-return-reversal-record, .purchase-return-reversal-record h6 { margin: 0; }
 .purchase-return-reversal-record h6 { font: inherit; font-weight: 740; }
 

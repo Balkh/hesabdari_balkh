@@ -1874,8 +1874,7 @@ class DraftDocumentApiTests(TestCase):
         self.assertEqual(self.sale.lines.get().unit_price, Decimal("17.1234"))
 
     def test_posted_purchase_return_links_exact_receipt_and_posts_once(self):
-        from purchases.models import PurchaseReturn, PurchaseReturnReversal, PurchaseReturnStatus, SupplierRefundReversal
-        from purchases.supplier_refund_services import create_supplier_refund
+        from purchases.models import PurchaseReturn, PurchaseReturnReversal, PurchaseReturnStatus, SupplierRefund, SupplierRefundReversal
 
         writer, actor = self.session("purchase-return-accountant", "ACCOUNTANT")
         viewer, _, _ = self.reviewer_session("purchase-return-viewer", "purchases.document.view")
@@ -1962,22 +1961,51 @@ class DraftDocumentApiTests(TestCase):
         self.assertEqual(send(writer, reversal_url, {"reason": " "}, "blank-reason").status_code, 400)
         blocked = send(writer, reversal_url, undo, "reverse-once")
         self.assertEqual((blocked.status_code, blocked.data["error"]["code"]), (409, "purchase_return_period"))
+        refunds_url = f"{url}{returned.pk}/refunds/"
+        same_refund_payload = {"claim_amount": "5.00", "refund_currency": "AFN", "refund_date": day.isoformat(),
+                               "reason": "Cash received for part of the return"}
+        blocked = send(writer, refunds_url, same_refund_payload, "post-refund")
+        self.assertEqual((blocked.status_code, blocked.data["error"]["code"]), (409, "purchase_refund_post_period"))
         reopen_period(period, user=manager, reason="Post a return reversal")
-        refund = create_supplier_refund(
-            purchase_return=returned, refund_date=day, refund_currency=self.purchase.currency, claim_amount="5.00",
-            user=actor, idempotency_key="purchase-return-fixture-refund",
-        )
-        foreign_refund = create_supplier_refund(
-            purchase_return=returned, refund_date=day, refund_currency=Currency.objects.create(code="USD", name="US Dollar"),
-            claim_amount="7.00", rate="70", user=actor, idempotency_key="purchase-return-fixture-foreign-refund",
-        )
+        Currency.objects.create(code="USD", name="US Dollar")
+        Currency.objects.create(code="EUR", name="Euro", is_active=False)
+        entry = writer.get(refunds_url).data["entry"]
+        self.assertEqual((entry["remaining_claim"], entry["currencies"]), ("12.35", ["AFN", "USD"]))
+        for client in (viewer, operator, keeper):
+            self.assertEqual(send(client, refunds_url, same_refund_payload, "refund-post-denied").status_code, 403)
+        for changes, expected in (
+            ({"claim_amount": 5}, 400), ({"claim_amount": "0"}, 400), ({"claim_amount": "12.36"}, 409),
+            ({"refund_currency": "EUR"}, 409), ({"refund_currency": "USD"}, 409),
+            ({"claim_amount": "0.01", "refund_currency": "USD", "rate": "999"}, 409),
+            ({"refund_date": "2026-01-14"}, 409), ({"refund_amount": "5.00"}, 400),
+        ):
+            self.assertEqual(send(writer, refunds_url, {**same_refund_payload, **changes}, "post-refund").status_code, expected)
+        with patch("purchases.supplier_refund_services.record_audit_event", side_effect=RuntimeError("refund rollback")):
+            self.assertEqual(send(writer, refunds_url, same_refund_payload, "post-refund").status_code, 500)
+        self.assertFalse(SupplierRefund.objects.exists())
+        response = send(writer, refunds_url, same_refund_payload, "post-refund")
+        self.assertEqual(response.status_code, 201, response.data)
+        refund = SupplierRefund.objects.get(pk=response.data["id"])
+        self.assertEqual(refund.journal_entry.lines.get(account__code="1110").debit, Decimal("5.00"))
+        self.assertEqual(refund.journal_entry.lines.get(account__code="2110").credit, Decimal("5.00"))
+        close_period(period, user=manager, reason="Verify exact posting retry after period closes")
+        retry = send(writer, refunds_url, same_refund_payload, "post-refund")
+        self.assertEqual((retry.status_code, retry.data), (201, response.data))
+        reopen_period(period, user=manager, reason="Record foreign-currency refund")
+        self.assertEqual(send(writer, refunds_url, {**same_refund_payload, "claim_amount": "3.00"}, "post-refund").status_code, 409)
+        foreign_payload = {**same_refund_payload, "claim_amount": "7.00", "refund_currency": "USD", "rate": "70"}
+        response = send(writer, refunds_url, foreign_payload, "post-foreign-refund")
+        self.assertEqual(response.status_code, 201, response.data)
+        foreign_refund = SupplierRefund.objects.get(pk=response.data["id"])
+        self.assertEqual(writer.get(refunds_url).data["entry"]["remaining_claim"], "0.35")
+        self.assertEqual(send(writer, refunds_url, {**same_refund_payload, "claim_amount": "0.36"}, "over-remaining").status_code, 409)
+        self.assertEqual(stock_for(self.product, self.warehouse), 3)
         refund_row, = writer.get(url).data["history"]["results"]
         self.assertTrue(refund_row["refund_blocks_reversal"])
         self.assertTrue(refund_row["can_view_refunds"])
         self.assertFalse(refund_row["can_reverse"])
         refund_block = send(writer, reversal_url, undo, "reverse-once")
         self.assertEqual((refund_block.status_code, refund_block.data["error"]["code"]), (409, "purchase_return_refunded"))
-        refunds_url = f"{url}{returned.pk}/refunds/"
         refund_reverse = f"{refunds_url}{refund.pk}/reverse/"
         foreign_reverse = f"{refunds_url}{foreign_refund.pk}/reverse/"
         refund_undo = {"reason": "Supplier refund voided"}
@@ -1991,6 +2019,8 @@ class DraftDocumentApiTests(TestCase):
         )
         read_only = refund_viewer.get(refunds_url)
         self.assertEqual(read_only.status_code, 200, read_only.data)
+        self.assertIsNone(read_only.data["entry"])
+        self.assertEqual(send(refund_viewer, refunds_url, same_refund_payload, "refund-read-only").status_code, 403)
         self.assertTrue(all(not row["can_reverse"] and "journal_number" not in row and "claim_journal_number" not in row
                             for row in read_only.data["results"]))
         self.assertEqual(send(refund_viewer, refund_reverse, refund_undo, "refund-read-only").status_code, 403)
@@ -2017,6 +2047,7 @@ class DraftDocumentApiTests(TestCase):
         self.assertEqual((response.status_code, response.data), (200, {"id": foreign_refund.pk}))
         self.assertTrue(writer.get(url).data["history"]["results"][0]["refund_blocks_reversal"])
         self.assertEqual(send(writer, refund_reverse, refund_undo, "refund-once").status_code, 200)
+        self.assertEqual(writer.get(refunds_url).data["entry"]["remaining_claim"], "12.35")
         self.assertEqual(stock_for(self.product, self.warehouse), 3)
         self.assertTrue(writer.get(url).data["history"]["results"][0]["can_reverse"])
         close_period(period, user=manager, reason="Verify exact retry across a closed period")
@@ -2042,6 +2073,9 @@ class DraftDocumentApiTests(TestCase):
         self.assertEqual(stock_for(self.product, self.warehouse), 3)
         reversal_response = send(writer, reversal_url, undo, "reverse-once")
         self.assertEqual((reversal_response.status_code, reversal_response.data), (200, {"id": returned.pk}))
+        self.assertIsNone(writer.get(refunds_url).data["entry"])
+        self.assertEqual(send(writer, refunds_url, same_refund_payload, "post-to-reversed-return").status_code, 409)
+        self.assertEqual(send(writer, refunds_url, same_refund_payload, "post-refund").data, {"id": refund.pk})
         self.assertEqual(send(writer, reversal_url, undo, "second-reversal").status_code, 409)
         self.assertEqual(send(writer, reversal_url, {"reason": "Changed"}, "reverse-once").status_code, 409)
         returned.refresh_from_db()

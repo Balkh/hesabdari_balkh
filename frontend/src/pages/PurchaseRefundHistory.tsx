@@ -2,9 +2,10 @@ import { useEffect, useState } from "react";
 import { Button } from "../components";
 import { draftLabels } from "../i18n/drafts";
 import { translations, type Language } from "../i18n/translations";
-import { getPurchaseRefunds, purchaseReturnPageSize, type PurchaseRefunds } from "../services/purchaseReturnsApi";
+import { getPurchaseRefunds, purchaseReturnPageSize, type PurchaseRefundInput, type PurchaseRefunds } from "../services/purchaseReturnsApi";
 import { actionsStyle, fieldStyle } from "../theme/sharedStyles";
 import { displayDraftDate } from "./draftForm";
+import { PurchaseRefundForm } from "./PurchaseRefundForm";
 
 export function PurchaseReversalAction({ language, busy, kind, onReverse }: {
   language: Language; busy: boolean; kind: "return" | "refund"; onReverse: (reason: string) => void;
@@ -28,8 +29,9 @@ export function PurchaseReversalAction({ language, busy, kind, onReverse }: {
   </details>;
 }
 
-export function PurchaseRefundHistory({ purchaseId, returnId, language, busy, onReverse }: {
+export function PurchaseRefundHistory({ purchaseId, returnId, language, busy, onPost, onReverse }: {
   purchaseId: number; returnId: number; language: Language; busy: boolean;
+  onPost: (input: PurchaseRefundInput, onSaved: () => void) => void;
   onReverse: (refundId: number, reason: string, onSaved: () => void) => void;
 }) {
   const d = draftLabels[language], t = translations[language];
@@ -69,6 +71,8 @@ export function PurchaseRefundHistory({ purchaseId, returnId, language, busy, on
         <Button variant="secondary" onClick={reload}>{t.refresh}</Button>
       </div>}
       {data && data !== "error" && <>
+        {data.entry && <PurchaseRefundForm entry={data.entry} language={language} busy={busy}
+          onPost={input => onPost(input, () => { setPage(1); reload(); })} />}
         {data.results.length ? <ul className="warehouse-execution-list" role="list">
           {data.results.map(item => <li key={item.id}>
             <div className="warehouse-execution-identity">

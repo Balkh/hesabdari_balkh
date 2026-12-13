@@ -171,5 +171,6 @@ def test_same_currency_supplier_refund_clears_claim_directly(supplier_refund_set
     )
     assert not hasattr(refund, "cross_currency_refund")
     assert refund.journal_entry.currency_id == usd.id
-    assert refund.journal_entry.lines.get(account__code="2110").debit == Decimal("1000.00")
-    assert refund.journal_entry.lines.get(account__code="1110").credit == Decimal("1000.00")
+    assert refund.journal_entry.lines.get(account__code="2110").credit == Decimal("1000.00")
+    assert refund.journal_entry.lines.get(account__code="1110").debit == Decimal("1000.00")
+    assert party_balance(supplier, currency=usd, balance_type="PAYABLE")["balance"] == Decimal("10000.00")
