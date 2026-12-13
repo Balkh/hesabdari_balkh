@@ -5,30 +5,13 @@ import { translations, type Language } from "../i18n/translations";
 import { type PurchaseReturnInput, type PurchaseReturns, getPurchaseReturns, purchaseReturnPageSize } from "../services/purchaseReturnsApi";
 import { actionsStyle, fieldStyle } from "../theme/sharedStyles";
 import { displayDraftDate, normalizeDraftDigits } from "./draftForm";
+import { PurchaseRefundHistory, PurchaseReversalAction } from "./PurchaseRefundHistory";
 
-function PurchaseReturnReverseAction({ language, busy, onReverse }: {
-  language: Language; busy: boolean; onReverse: (reason: string) => void;
-}) {
-  const d = draftLabels[language];
-  const [reason, setReason] = useState("");
-  return <details className="purchase-return-reverse-action review-return-action">
-    <summary>{d.reversePurchaseReturn}</summary>
-    <form className="commercial-approval-form" onSubmit={event => {
-      event.preventDefault();
-      if (!busy && reason.trim()) onReverse(reason.trim());
-    }}>
-      <p className="posting-help">{d.purchaseReturnReversalEffects}</p>
-      <label>{d.purchaseReturnReversalReason}<textarea name="purchase_return_reversal_reason" style={fieldStyle}
-        dir="auto" rows={3} maxLength={500} required disabled={busy} value={reason} onChange={event => setReason(event.target.value)} /></label>
-      <Button type="submit" variant="danger" disabled={busy || !reason.trim()}>{d.confirmPurchaseReturnReversal}</Button>
-    </form>
-  </details>;
-}
-
-export function PurchaseReturnPanel({ purchaseId, purchaseDate, currency, language, busy, onPost, onReverse }: {
+export function PurchaseReturnPanel({ purchaseId, purchaseDate, currency, language, busy, onPost, onReverse, onReverseRefund }: {
   purchaseId: number; purchaseDate: string; currency: string; language: Language; busy: boolean;
   onPost: (payload: PurchaseReturnInput, onSaved: () => void) => void;
   onReverse: (returnId: number, reason: string, onSaved: () => void) => void;
+  onReverseRefund: (returnId: number, refundId: number, reason: string, onSaved: () => void) => void;
 }) {
   const d = draftLabels[language], t = translations[language];
   const heading = useId();
@@ -134,7 +117,13 @@ export function PurchaseReturnPanel({ purchaseId, purchaseDate, currency, langua
           </dl>
           <p dir="auto">{item.reason}</p>
           {item.refund_blocks_reversal && <p className="posting-help">{d.purchaseReturnRefundBlocked}</p>}
-          {item.can_reverse && <PurchaseReturnReverseAction language={language} busy={busy}
+          {item.can_view_refunds && <PurchaseRefundHistory purchaseId={purchaseId} returnId={item.id}
+            language={language} busy={busy} onReverse={(refundId, reason, onSaved) =>
+              onReverseRefund(item.id, refundId, reason, () => {
+                onSaved();
+                setRefresh(current => current + 1);
+              })} />}
+          {item.can_reverse && <PurchaseReversalAction kind="return" language={language} busy={busy}
             onReverse={reason => onReverse(item.id, reason, reload)} />}
           {item.reversal && <aside className="purchase-return-reversal-record review-return-note"
             aria-label={d.purchaseReturnReversalRecord}>

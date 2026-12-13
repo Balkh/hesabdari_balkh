@@ -20,6 +20,7 @@ export ERP_BROWSER_EVIDENCE="$EVIDENCE"
 export ERP_BROWSER_TEST_PY="$PY"
 export ERP_BROWSER_GM_TOTP_FILE="$WORK/browser-gm-totp"
 export ERP_BROWSER_POSTING_SEED="$WORK/browser_posting_seed.py"
+export ERP_BROWSER_REFUND_SEED="$WORK/browser_refund_seed.py"
 cat > "$WORK/erp_browser_test_settings.py" <<'PYSETTINGS'
 import os
 from config.settings.test import *
@@ -88,6 +89,27 @@ invoice_id = attach_purchase_evidence(
 )
 approve_purchase_version(purchase.pk, version=version, invoice_id=invoice_id, invoice_check="MATCHED", actor=manager)
 PYPOSTING
+cat > "$ERP_BROWSER_REFUND_SEED" <<'PYREFUND'
+import os
+import django
+
+assert os.environ["DJANGO_SETTINGS_MODULE"] == "erp_browser_test_settings"
+django.setup()
+
+from django.contrib.auth import get_user_model
+from currencies.models import Currency
+from purchases.models import PurchaseReturn
+from purchases.supplier_refund_services import create_supplier_refund
+
+returned = PurchaseReturn.objects.get()
+create_supplier_refund(
+    purchase_return=returned, refund_date=returned.return_date,
+    refund_currency=Currency.objects.create(code="USD", name="US Dollar"),
+    claim_amount="7.00", rate="70", reason="بازپرداخت آزمایشی تأمین‌کننده.",
+    user=get_user_model().objects.get(username="browser-accountant"),
+    document_number="SRF-BROWSER", idempotency_key="supplier-refund-browser",
+)
+PYREFUND
 cd "$ROOT/backend"
 "$PY" manage.py migrate --no-input > "$EVIDENCE/migrate.log" 2>&1
 "$PY" manage.py shell -c '
@@ -214,7 +236,7 @@ from party_ledger.models import PartyLedgerAttribution
 from documents.models import DraftForm
 from purchases.models import Purchase, PurchaseApprovalRevocation, PurchaseCancellation, PurchaseCommercialApproval, PurchaseEvidence, PurchaseEvidenceKind, PurchaseFinancialPosting, PurchaseReviewAssignment, PurchaseReviewReturn, PurchaseStatus
 from sales.models import CheckStatus, Sale, SaleApprovalRevocation, SaleCommercialApproval, SaleEvidence, SaleLineWarehouseAllocation, SaleReviewAssignment, SaleReviewReturn, SaleStatus, WarehouseCheck, WarehouseCheckHandover
-from purchases.models import PurchaseReturn, PurchaseReturnStatus
+from purchases.models import PurchaseReturn, PurchaseReturnStatus, SupplierRefundStatus
 from security.audit_chain import verify_audit_chain
 from security.models import AuditEvent
 party = Party.objects.get(name="Browser created")
@@ -275,7 +297,7 @@ assert posting.posted_by.username == "browser-accountant" and purchase.posted_at
 assert posting.journal_entry == JournalEntry.objects.get(source_type="PURCHASE", source_id=purchase.document_number)
 assert posting.journal_entry.lines.get(account__code="1410").debit == Decimal("37.04")
 assert posting.journal_entry.lines.get(account__code="2110").credit == Decimal("37.04")
-assert PartyLedgerAttribution.objects.filter(party=purchase.supplier).count() == 3
+assert PartyLedgerAttribution.objects.filter(party=purchase.supplier).count() == 5
 original_receipt = StockMovement.objects.get(
     movement_type="PURCHASE_RECEIPT", reference=f"{purchase.document_number}:LINE:{purchase.lines.get().pk}",
 )
@@ -295,6 +317,16 @@ assert reversal.journal_entry.reverses == physical_return.journal_entry
 assert reversal.journal_entry.lines.get(account__code="2110").credit == Decimal("12.35")
 assert reversal.journal_entry.lines.get(account__code="1410").debit == Decimal("12.35")
 assert AuditEvent.objects.filter(entity="PurchaseReturn", entity_id=str(physical_return.pk), action="REVERSE").count() == 1
+refund = physical_return.refunds.get(document_number="SRF-BROWSER")
+assert refund.status == SupplierRefundStatus.REVERSED
+assert refund.reversal.reason == "پرداخت به اشتباه برای این برگشت ثبت شده بود."
+assert refund.reversal.created_by.username == "browser-accountant"
+assert refund.reversal.journal_entry.reverses == refund.cross_currency_refund.cash_journal
+assert refund.reversal.journal_entry.lines.get(account__code="1110").credit == Decimal("0.10")
+claim_reversal = JournalEntry.objects.get(reverses=refund.cross_currency_refund.claim_journal)
+assert claim_reversal.lines.get(account__code="2110").debit == Decimal("7.00")
+assert PartyLedgerAttribution.objects.get(journal_line__entry=claim_reversal).party == purchase.supplier
+assert AuditEvent.objects.filter(entity="SupplierRefund", entity_id=str(refund.pk), action="REVERSE").count() == 1
 purchase_post = AuditEvent.objects.get(entity="Purchase", entity_id=str(purchase.pk), action="POST")
 assert purchase_post.new_state["approval_id"] == purchase_approval.pk and purchase_post.new_state["invoice_id"] == approved_invoice.pk
 cancelled_purchase = Purchase.objects.get(document_number="PI-CANCEL-BROWSER")
