@@ -25,13 +25,15 @@ from security.permissions import HasErpOperation, IsAuthenticatedForERP, Require
 
 
 def save_draft_once(request, input_class, service, *, operation, success_status, pk=None,
-                    partial=False, response_fields=None):
+                    partial=False, response_fields=None, authorize=None):
     token = request.headers.get("Idempotency-Key", "")
     if not re.fullmatch(r"[A-Za-z0-9._:-]{1,96}", token):
         raise ValidationError({"idempotency_key": ["A valid Idempotency-Key header is required."]})
     serializer = input_class(data=request.data, partial=partial)
     serializer.is_valid(raise_exception=True)
     values = serializer.validated_data
+    if authorize is not None:
+        authorize(values)
     payload = json.dumps(values, cls=DjangoJSONEncoder, sort_keys=True, separators=(",", ":"))
     fingerprint = hashlib.sha256(payload.encode()).hexdigest()
     key = "draft:" + hashlib.sha256(f"{operation}:{request.user.pk}:{pk}:{token}".encode()).hexdigest()

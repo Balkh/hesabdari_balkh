@@ -9,9 +9,11 @@ from core.catalog_api import BoundedPageQuery, BoundedSearchQuery
 from security.master_visibility import deny_scope
 from security.operation_registry import BINDING_TARGET_WAREHOUSE, OBJECT, OperationSpec, TARGET_URL_KWARG, erp_operations
 from security.permissions import HasErpOperation, IsAuthenticatedForERP, RequireStrictRBAC
+from warehouses.models import Warehouse
 
 from .models import MovementType, StockMovement
 from .stock import movements_for
+from .transfer_access import TRANSFER_CREATE_OPERATION, transfer_destinations
 
 
 STOCK_LIST_OPERATION = "inventory.movement.warehouse.stock"
@@ -66,11 +68,17 @@ def warehouse_stock(request, pk):
     products = movements.values(
         "product_id", code=F("product__code"), name=F("product__name"), name_fa=F("product__name_fa"),
         unit=F("product__primary_uom__name"), unit_fa=F("product__primary_uom__name_fa"),
+        product_active=F("product__is_active"),
     ).annotate(on_hand=Sum("quantity")).order_by("code", "product_id")
     if params["balance"] == "nonzero":
         products = products.exclude(on_hand=0)
     payload = _page(products, params)
+    may_transfer = (HasErpOperation.allows_projection_for_operation(request, TRANSFER_CREATE_OPERATION)
+                    and Warehouse.objects.filter(pk=pk, is_active=True).exists()
+                    and transfer_destinations(request, pk).exists())
     for row in payload["results"]:
+        active = row.pop("product_active")
+        row["can_transfer"] = bool(may_transfer and active and row["on_hand"] > 0)
         row["on_hand"] = str(row["on_hand"])
     return Response({"warehouse_id": pk, **payload})
 

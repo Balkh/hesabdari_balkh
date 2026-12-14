@@ -560,7 +560,7 @@ body { margin: 0; background: var(--canvas); }
 .warehouse-movement-register time, .warehouse-movement-register [data-movement-quantity] { white-space: nowrap; }
 @media (max-width: 40rem) {
   .warehouse-stock-row { grid-template-columns: minmax(0, 1fr) auto; }
-  .warehouse-stock-row > button { grid-column: 1 / -1; justify-self: start; }
+  .warehouse-stock-actions { grid-column: 1 / -1; }
 }
 .purchase-return-reversal-record, .purchase-return-reversal-record h6 { margin: 0; }
 .purchase-return-reversal-record h6 { font: inherit; font-weight: 740; }

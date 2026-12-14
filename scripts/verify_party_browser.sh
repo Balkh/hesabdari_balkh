@@ -363,7 +363,15 @@ assert JournalEntry.objects.filter(source_type="SALES_COGS").count() == 2
 assert StockMovement.objects.filter(movement_type="SALES_ISSUE").count() == 2
 allocations = SaleLineWarehouseAllocation.objects.filter(sale_line__sale=sale)
 assert {(row.warehouse.name, row.quantity) for row in allocations} == {("Keeper assigned warehouse", 1), ("Restricted warehouse", 2)}
-assert all(stock_for(product, row.warehouse) == 5 - row.quantity for row in allocations)
+transfer_journal = JournalEntry.objects.get(source_type="TRANSFER", source_id="TRF-BROWSER")
+outgoing = StockMovement.objects.get(journal_entry=transfer_journal, movement_type="TRANSFER_OUT")
+incoming = StockMovement.objects.get(journal_entry=transfer_journal, movement_type="TRANSFER_IN")
+assert outgoing.warehouse.name == "Keeper assigned warehouse" and outgoing.quantity == -2
+assert incoming.warehouse.name == "Restricted warehouse" and incoming.quantity == 2
+assert transfer_journal.lines.get(account__code="1410").credit == Decimal("8.00")
+assert transfer_journal.lines.get(account__code="1420").debit == Decimal("8.00")
+transfer_adjustments = {outgoing.warehouse_id: outgoing.quantity, incoming.warehouse_id: incoming.quantity}
+assert all(stock_for(product, row.warehouse) == 5 - row.quantity + transfer_adjustments[row.warehouse_id] for row in allocations)
 assert account_balance(Account.objects.get(code="5100"))["balance"] == Decimal("16.00")
 assert account_balance(Account.objects.get(code="1310"))["balance"] == Decimal("76.50")
 assert PartyLedgerAttribution.objects.filter(party=party).count() == 1

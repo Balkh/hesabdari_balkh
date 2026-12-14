@@ -1102,6 +1102,28 @@ try {
   await clickText('ثبت تحویل واقعی');
   await waitText('تحویل واقعی ثبت شد');
   await waitText('چکی در انتظار تأیید تحویل نیست.');
+  await evaluate('document.querySelector(".warehouse-stock-panel > summary").click()');
+  await clickText('انتقال به گدام دیگر');
+  await clickText('انتخاب گدام مقصد');
+  await clickText('گدام محدود');
+  await fill('input[name="transfer_quantity"]', '۵');
+  await fill('input[name="transfer_date"]', '2026-01-17');
+  await fill('input[name="transfer_reference"]', 'TRF-BROWSER');
+  await fill('textarea[name="transfer_reason"]', 'انتقال کالا به گدام دوم.');
+  await waitText('تعداد از موجودی مبدأ بیشتر است.');
+  assert.equal(await evaluate('document.querySelector(".warehouse-transfer-form button[type=submit]").disabled'), true);
+  await fill('input[name="transfer_quantity"]', '۲');
+  await until(() => evaluate('document.documentElement.scrollWidth <= innerWidth'), 'warehouse transfer fits narrow Dari screens');
+  await evaluate('document.querySelector(".warehouse-transfer-form").scrollIntoView({block:"center"})');
+  await screenshot('warehouse-transfer-mobile-dari');
+  await clickText('ثبت انتقال');
+  await waitText('انتقال ثبت شد.');
+  await until(() => evaluate('Boolean(document.querySelector(\'[data-stock-on-hand="2"]\'))'), 'source stock refreshed after transfer');
+  await clickText('گردش کالا');
+  await until(() => evaluate(`Array.from(document.querySelectorAll('.warehouse-movement-history tbody tr'))
+    .some(row => row.textContent.includes('انتقال خروجی') && row.querySelector('[data-movement-quantity="-2"]'))`),
+  'outgoing transfer appears in movement history with signed quantity');
+  console.log('REAL WAREHOUSE TRANSFER PASS: mobile Dari input, scoped destination, source-stock guard and refreshed movement history.');
   await call('Emulation.clearDeviceMetricsOverride');
   console.log('REAL WAREHOUSE HANDOVER PASS: GM MFA, explicit confirmation, and pending queue update on mobile.');
 } catch (error) {
