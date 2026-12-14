@@ -5,7 +5,7 @@ from django.conf import settings
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
-from rest_framework import status
+from rest_framework import serializers, status
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import (
     api_view, authentication_classes, parser_classes, permission_classes,
@@ -15,6 +15,11 @@ from rest_framework.parsers import JSONParser
 from rest_framework.permissions import BasePermission
 from rest_framework.response import Response
 
+from core.catalog_api import BoundedPageQuery
+from party_ledger.ledger import party_ledger_dimensions, party_statement
+from party_ledger.models import BalanceType
+from party_ledger.services import PartyLedgerValidationError
+from security.master_visibility import deny_scope
 from security.mfa_policy import is_active_gm_holder
 from security.models import AuditAction, UserRoleAssignment
 from security.services import record_audit_event
@@ -38,16 +43,33 @@ class RequirePartyApiRBAC(BasePermission):
         return getattr(settings, "ERP_RBAC_ENFORCEMENT", None) is True
 
 
+_PARTY_TARGET = dict(binding_kind="OBJECT", target_kind=BINDING_TARGET_PARTY,
+                     target_source=TARGET_URL_KWARG, target_kwarg="pk")
+
+
 def _object_operation(action, permission):
     return OperationSpec(
         operation_id=f"parties.party.object.{action}",
         permission_key=f"parties.party.{permission}",
-        binding_kind="OBJECT", target_kind=BINDING_TARGET_PARTY,
-        target_source=TARGET_URL_KWARG, target_kwarg="pk",
+        **_PARTY_TARGET,
     )
 
 
 _EDIT = _object_operation("edit", "edit")
+_PARTY_VIEW = _object_operation("retrieve", "view")
+_LEDGER = OperationSpec(
+    operation_id="parties.party.object.ledger", permission_key="accounting.report.view", **_PARTY_TARGET,
+)
+_LEDGER_JOURNAL = OperationSpec(
+    operation_id="parties.party.ledger.journal_reference", permission_key="accounting.journal.view", **_PARTY_TARGET,
+)
+
+
+class PartyLedgerQuery(BoundedPageQuery):
+    currency = serializers.CharField(min_length=1, max_length=3, trim_whitespace=False)
+    balance_type = serializers.ChoiceField(choices=BalanceType.values)
+    date_from = serializers.DateField(input_formats=["%Y-%m-%d"], required=False)
+    date_to = serializers.DateField(input_formats=["%Y-%m-%d"], required=False)
 
 
 def _require_unrestricted_party_read(request):
@@ -150,7 +172,7 @@ def party_collection(request):
     return Response({"id": party.pk}, status=status.HTTP_201_CREATED)
 
 
-@erp_operations(GET=_object_operation("retrieve", "view"), PATCH=_EDIT)
+@erp_operations(GET=_PARTY_VIEW, PATCH=_EDIT)
 @api_view(["GET", "HEAD", "PATCH"])
 @authentication_classes([SessionAuthentication])
 @parser_classes([JSONParser])
@@ -163,7 +185,10 @@ def party_detail(request, pk):
         # grant; view-only grants receive only the summary allowlist.
         can_edit = HasErpOperation.allows_additional_method(request, "PATCH")
         serializer = PartyDetailSerializer if can_edit else PartySummarySerializer
-        return Response(serializer(party).data)
+        data = serializer(party).data
+        if HasErpOperation.allows_projection_for_operation(request, _LEDGER.operation_id):
+            data["can_view_ledger"] = True
+        return Response(data)
     serializer = PartyUpdateSerializer(data=request.data, partial=True)
     serializer.is_valid(raise_exception=True)
     try:
@@ -173,6 +198,47 @@ def party_detail(request, pk):
     except PartyValidationError as exc:
         return _domain_error(exc)
     return Response({"id": party.pk})
+
+
+@erp_operations(GET=_LEDGER)
+@api_view(["GET", "HEAD"])
+@authentication_classes([SessionAuthentication])
+@permission_classes([IsAuthenticatedForERP, RequirePartyApiRBAC, HasErpOperation])
+def party_ledger(request, pk):
+    _require_unrestricted_party_read(request)
+    if not HasErpOperation.allows_projection_for_operation(request, _PARTY_VIEW.operation_id):
+        deny_scope(request, "PARTY_LEDGER_SCOPE_REQUIRED")
+    party = _party(pk)
+    if not request.query_params:
+        return Response({"dimensions": party_ledger_dimensions(party)})
+    query = PartyLedgerQuery(data=request.query_params)
+    query.is_valid(raise_exception=True)
+    params = query.validated_data
+    try:
+        result = party_statement(party, **params)
+    except PartyLedgerValidationError as exc:
+        return _domain_error(exc)
+    may_view_journal = HasErpOperation.allows_object_projection(request, _LEDGER_JOURNAL)
+    rows = []
+    for line in result["lines"]:
+        row = {
+            "id": line["journal_line_id"], "posting_date": line["posting_date"],
+            "debit": format(line["debit"], ".2f"), "credit": format(line["credit"], ".2f"),
+            "running_balance": format(line["running_balance"], ".2f"),
+        }
+        if may_view_journal:
+            row["journal"] = {
+                "number": line["journal_number"], "source_type": line["source_type"],
+                "source_id": line["source_id"], "reference": line["reference"],
+            }
+        rows.append(row)
+    return Response({
+        "currency": result["currency"], "balance_type": result["balance_type"],
+        "opening_balance": format(result["opening_balance"], ".2f"),
+        "closing_balance": format(result["closing_balance"], ".2f"),
+        "can_view_journals": may_view_journal, "page": params["page"], "page_size": params["page_size"],
+        "count": result["lines_count"], "results": rows,
+    })
 
 
 @erp_operations(POST=_object_operation("set_active", "deactivate"))

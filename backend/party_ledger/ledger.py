@@ -107,12 +107,15 @@ def party_balance(party, *, currency, balance_type, date_to=None):
 
 
 def party_statement(party, *, currency, balance_type, date_from=None,
-                    date_to=None):
+                    date_to=None, page=1, page_size=None):
     """Read-only statement: derived opening + ordered rows + running balance.
 
     Opening/previous balance is itself derived (§2.7): the signed balance
     of attributed lines strictly before ``date_from``. Running balance is
     calculated, never stored (§21).
+
+    A page changes only the returned rows. The count, opening and closing
+    balances cover the full requested range.
     """
     resolved_party = _resolve_party_ledger(party)
     resolved_currency = resolve_currency(currency)
@@ -123,21 +126,25 @@ def party_statement(party, *, currency, balance_type, date_from=None,
         raise PartyLedgerValidationError("date_from cannot be after date_to.")
     account = _account_for_type(type_value)
     normal = normal_balance_of(account)
-    opening = Decimal("0")
-    if start is not None:
-        earlier = _attributed_lines(
-            resolved_party, resolved_currency, type_value
-        ).filter(entry__posting_date__lt=start)
-        for line in earlier:
-            opening += _signed_for(normal, line.debit, line.credit)
+    if page < 1 or (page_size is not None and page_size < 1):
+        raise PartyLedgerValidationError("Invalid statement page.")
+    first_row = (page - 1) * page_size if page_size is not None else 0
+    last_row = first_row + page_size if page_size is not None else None
+    opening = running = Decimal("0")
     rows = []
-    running = opening
+    count = 0
     for line in _attributed_lines(
         resolved_party, resolved_currency, type_value,
-        date_from=start, date_to=end,
-    ):
+        date_to=end,
+    ).iterator():
         running += _signed_for(normal, line.debit, line.credit)
         entry = line.entry
+        if start is not None and entry.posting_date < start:
+            opening = running
+            continue
+        count += 1
+        if count <= first_row or (last_row is not None and count > last_row):
+            continue
         rows.append({
             "posting_date": entry.posting_date,
             "journal_number": entry.number,
@@ -162,11 +169,24 @@ def party_statement(party, *, currency, balance_type, date_from=None,
         "opening_balance": opening,
         "closing_balance": running,
         "lines": rows,
-        "lines_count": len(rows),
+        "lines_count": count,
         "date_from": start,
         "date_to": end,
         "chronology": list(CHRONOLOGY_ORDER) + ["line_id"],
     }
+
+
+def party_ledger_dimensions(party):
+    """Available currency/type pairs, including historical inactive currencies."""
+    pairs = JournalLine.objects.filter(
+        entry__status__in=EFFECTIVE_STATUSES,
+        account__code__in=PARTY_LEDGER_ACCOUNTS,
+        entry__currency__isnull=False,
+        party_ledger_attribution__party=party,
+    ).values_list("entry__currency__code", "account__code").order_by(
+        "entry__currency__code", "account__code",
+    ).distinct()
+    return [{"currency": currency, "balance_type": PARTY_LEDGER_ACCOUNTS[account]} for currency, account in pairs]
 
 
 def net_position(party, *, currency, side):

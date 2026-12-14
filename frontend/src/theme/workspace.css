@@ -530,6 +530,19 @@ body { margin: 0; background: var(--canvas); }
 .purchase-refund-create > summary { cursor: pointer; color: var(--primary-strong); font-weight: 740; }
 .purchase-refund-create form { max-inline-size: 30rem; }
 .purchase-refund-create label { display: grid; grid-template-columns: minmax(0, 1fr); gap: .3rem; }
+.party-ledger-panel { margin-block-start: 1rem; padding-block-start: .8rem; border-block-start: 1px solid var(--border); }
+.party-ledger-panel > summary { cursor: pointer; color: var(--primary-strong); font-weight: 740; }
+.party-ledger-body { margin-block-start: .85rem; }
+.party-ledger-balances {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr)); gap: .6rem; margin: 0;
+}
+.party-ledger-balances div {
+  padding: .7rem .85rem; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-quiet);
+}
+.party-ledger-balances div:last-child { border-inline-start: .22rem solid var(--primary); }
+.party-ledger-balances dd { margin: .2rem 0 0; font-size: 1.14em; font-weight: 740; overflow-wrap: anywhere; }
+.party-ledger-register { overflow-x: auto; font-variant-numeric: tabular-nums; }
+.party-ledger-register .register-cell { overflow-wrap: anywhere; }
 .purchase-return-reversal-record, .purchase-return-reversal-record h6 { margin: 0; }
 .purchase-return-reversal-record h6 { font: inherit; font-weight: 740; }
 
