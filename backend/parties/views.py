@@ -19,6 +19,7 @@ from core.catalog_api import BoundedPageQuery
 from party_ledger.ledger import party_ledger_dimensions, party_statement
 from party_ledger.models import BalanceType
 from party_ledger.services import PartyLedgerValidationError
+from party_ledger.source_documents import ledger_source_documents
 from security.master_visibility import deny_scope
 from security.mfa_policy import is_active_gm_holder
 from security.models import AuditAction, UserRoleAssignment
@@ -219,6 +220,7 @@ def party_ledger(request, pk):
     except PartyLedgerValidationError as exc:
         return _domain_error(exc)
     may_view_journal = HasErpOperation.allows_object_projection(request, _LEDGER_JOURNAL)
+    documents = ledger_source_documents(party, result["lines"], actor=request.user) if may_view_journal else {}
     rows = []
     for line in result["lines"]:
         row = {
@@ -231,6 +233,8 @@ def party_ledger(request, pk):
                 "number": line["journal_number"], "source_type": line["source_type"],
                 "source_id": line["source_id"], "reference": line["reference"],
             }
+            if line["journal_entry_id"] in documents:
+                row["journal"]["document"] = documents[line["journal_entry_id"]]
         rows.append(row)
     return Response({
         "currency": result["currency"], "balance_type": result["balance_type"],

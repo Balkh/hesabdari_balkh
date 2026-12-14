@@ -6,7 +6,8 @@ export type LedgerDimension = { currency: string; balance_type: BalanceType };
 export type LedgerQuery = LedgerDimension & { date_from: string; date_to: string; page: number };
 export const ledgerPageSize = 20;
 
-type JournalReference = { number: string; source_type: string; source_id: string; reference: string };
+type SourceDocument = { domain: "purchases" | "sales"; id: number };
+type JournalReference = { number: string; source_type: string; source_id: string; reference: string; document?: SourceDocument };
 type LedgerRow = {
   id: number; posting_date: string; debit: string; credit: string; running_balance: string; journal?: JournalReference;
 };
@@ -56,10 +57,15 @@ export async function getPartyLedger(id: number, query: LedgerQuery, signal: Abo
         !money(debit) || !money(credit) || !money(running_balance)) invalidResponse();
     let journal: JournalReference | undefined;
     if (can_view_journals) {
-      const { number, source_type, source_id, reference } = responseRecord(row.journal);
+      const { number, source_type, source_id, reference, document } = responseRecord(row.journal);
       if (typeof number !== "string" || typeof source_type !== "string" || typeof source_id !== "string" ||
           typeof reference !== "string") invalidResponse();
       journal = { number, source_type, source_id, reference };
+      if (document !== undefined) {
+        const { domain, id } = responseRecord(document);
+        if ((domain !== "purchases" && domain !== "sales") || !positiveId(id)) invalidResponse();
+        journal.document = { domain, id };
+      }
     } else if (row.journal !== undefined) invalidResponse();
     return { id, posting_date, debit, credit, running_balance, journal };
   });
