@@ -544,6 +544,24 @@ body { margin: 0; background: var(--canvas); }
 .party-ledger-register { overflow-x: auto; font-variant-numeric: tabular-nums; }
 .party-ledger-register .register-cell { overflow-wrap: anywhere; }
 .party-ledger-source-link { display: block; inline-size: fit-content; margin-block-start: .25rem; color: var(--primary-strong); }
+.warehouse-stock-panel { margin-block-start: 1rem; padding-block-start: .8rem; border-block-start: 1px solid var(--border); }
+.warehouse-stock-panel > summary { cursor: pointer; color: var(--primary-strong); font-weight: 740; }
+.warehouse-stock-body { margin-block-start: .85rem; }
+.warehouse-stock-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: .65rem; overflow-wrap: anywhere;
+}
+.warehouse-stock-row small { display: block; color: var(--muted); }
+.warehouse-stock-row [data-stock-on-hand] { color: var(--primary-strong); font-size: 1.12em; font-variant-numeric: tabular-nums; }
+.warehouse-stock-row [data-stock-on-hand^="-"] { color: var(--danger); }
+.warehouse-movement-history { padding-block-start: .75rem; border-block-start: 1px solid var(--border); }
+.warehouse-movement-history h5 { margin: 0; font-size: 1rem; }
+.warehouse-movement-register { overflow-x: auto; font-variant-numeric: tabular-nums; }
+.warehouse-movement-register th, .warehouse-movement-register td { --table-cell-padding: .5rem; }
+.warehouse-movement-register time, .warehouse-movement-register [data-movement-quantity] { white-space: nowrap; }
+@media (max-width: 40rem) {
+  .warehouse-stock-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .warehouse-stock-row > button { grid-column: 1 / -1; justify-self: start; }
+}
 .purchase-return-reversal-record, .purchase-return-reversal-record h6 { margin: 0; }
 .purchase-return-reversal-record h6 { font: inherit; font-weight: 740; }
 

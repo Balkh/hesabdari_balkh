@@ -74,17 +74,18 @@ class OperationSpecValidationTests(SimpleTestCase):
         ):
             OperationSpec(
                 operation_id="test.inventory.view.collection",
-                permission_key="inventory.movement.view",
+                permission_key="inventory.movement.create",
                 binding_kind=COLLECTION,
             )
 
-    def test_warehouse_check_rejects_collection_and_nonwarehouse_targets(self):
-        for binding in (
-            {"binding_kind": COLLECTION},
-            {"binding_kind": OBJECT, "target_kind": "SALE", "target_source": TARGET_URL_KWARG, "target_kwarg": "pk"},
-        ):
-            with self.subTest(binding=binding), self.assertRaisesMessage(ValueError, "must bind a warehouse URL target"):
-                OperationSpec(operation_id="test.warehousecheck", permission_key="sales.warehousecheck.issue", **binding)
+    def test_warehouse_scoped_reads_reject_collection_and_nonwarehouse_targets(self):
+        for permission in ("sales.warehousecheck.issue", "inventory.movement.view"):
+            for binding in (
+                {"binding_kind": COLLECTION},
+                {"binding_kind": OBJECT, "target_kind": "SALE", "target_source": TARGET_URL_KWARG, "target_kwarg": "pk"},
+            ):
+                with self.subTest(binding=binding, permission=permission), self.assertRaisesMessage(ValueError, "must bind a warehouse URL target"):
+                    OperationSpec(operation_id="test.warehouse.scope", permission_key=permission, **binding)
 
     def test_request_user_cannot_choose_another_model(self):
         with self.assertRaises(ValueError):
@@ -212,6 +213,8 @@ class OperationSpecValidationTests(SimpleTestCase):
             "warehouses.warehouse.object.retrieve",
             "warehouses.warehouse.object.edit",
             "warehouses.warehouse.object.set_active",
+            "inventory.movement.warehouse.stock",
+            "inventory.movement.warehouse.history",
             "products.product.collection.list",
             "products.product.collection.create",
             "products.product.object.retrieve",

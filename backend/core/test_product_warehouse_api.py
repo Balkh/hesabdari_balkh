@@ -1,5 +1,5 @@
 """Real authenticated API regressions for product privacy and warehouse scope."""
-from datetime import timedelta
+from datetime import date, timedelta
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
@@ -9,9 +9,13 @@ from rest_framework.test import APIClient
 
 from accounting.models import JournalEntry
 from categories.models import Category
+from currencies.models import Currency
 from inventory.models import StockMovement
+from inventory.services import issue_stock, receive_stock
+from inventory.stock import stock_for
 from party_ledger.models import PartyLedgerAttribution
 from products.models import Product
+from products.services import create_product
 from security.audit_chain import verify_audit_chain
 from security.models import AuditChainHead, AuditEvent, Permission, Role, UserPermissionOverride, UserRoleAssignment, UserWarehouseScope
 from security.session_service import register_login_session
@@ -230,4 +234,68 @@ class ProductWarehouseApiTests(TestCase):
         self.assertNotIn(gm.delete(detail).status_code, (200, 204))
         self.assertEqual(Warehouse.objects.get(pk=pk).name, "Renamed")
         self.assertEqual(self.financial_counts(), before)
+        self.assertTrue(verify_audit_chain()["valid"])
+
+    def test_warehouse_stock_and_movements_use_exact_scope_and_physical_quantities(self):
+        keeper, user = self.client_for("stock-keeper", "WAREHOUSE_KEEPER")
+        first = Warehouse.objects.create(name="Assigned")
+        other = Warehouse.objects.create(name="Restricted")
+        scope = UserWarehouseScope.objects.create(user=user, warehouse=first)
+        afn = Currency.objects.create(code="AFN", name="Afghani", is_base=True)
+        product = self.seed_product()
+        zero = create_product(**self.payload(code="ZERO", name="Used up"))
+        outside = create_product(**self.payload(code="OUTSIDE", name="Restricted product"))
+        day = date(2026, 1, 15)
+        for item, warehouse, units in ((product, first, 5), (zero, first, 1), (product, other, 99), (outside, other, 9)):
+            receive_stock(product=item, warehouse=warehouse, quantity=units, unit_cost="5.4321", currency=afn,
+                          movement_date=day, reference="private-ref", description="private-description")
+        issue = issue_stock(product=product, warehouse=first, quantity=2,
+                            movement_date=date(2026, 1, 16), reference="private-issue")
+        issue_stock(product=zero, warehouse=first, quantity=1, movement_date=day, reference="zero-stock")
+        before = self.financial_counts()
+        detail = f"/api/v1/warehouses/{first.pk}/"
+        stock = f"{detail}stock/"
+        history = f"{stock}{product.pk}/movements/"
+        self.assertTrue(keeper.get(detail).data["can_view_stock"])
+        registered = keeper.get(stock)
+        self.assertEqual(registered.status_code, 200, registered.data)
+        self.assertEqual((registered.data["warehouse_id"], registered.data["count"]), (first.pk, 2))
+        item, empty = registered.data["results"]
+        self.assertEqual(set(item), {"product_id", "code", "name", "name_fa", "on_hand", "unit", "unit_fa"})
+        self.assertEqual(item["on_hand"], str(stock_for(product, first)))
+        self.assertEqual(empty["on_hand"], "0")
+        self.assertEqual(keeper.get(stock, {"balance": "nonzero"}).data["count"], 1)
+        self.assertEqual(keeper.get(stock, {"q": "کالا", "page_size": 1, "page": 2}).data["results"][0]["code"], "ZERO")
+        self.assertEqual(keeper.get(stock, {"q": "OUTSIDE"}).data["count"], 0)
+        self.assertEqual(keeper.get(stock + "?warehouse_id=" + str(other.pk)).status_code, 400)
+        first_page = keeper.get(history, {"page_size": 1}).data
+        self.assertEqual((first_page["product_id"], first_page["count"]), (product.pk, 2))
+        first_row, = first_page["results"]
+        self.assertEqual(first_row, {"id": issue.pk, "movement_date": issue.movement_date,
+                                     "movement_type": "SALES_ISSUE", "quantity": -2})
+        receipts = keeper.get(history, {"date_to": "2026-01-15", "movement_type": "PURCHASE_RECEIPT"}).data
+        self.assertEqual([row["quantity"] for row in receipts["results"]], [5])
+        self.assertEqual(keeper.get(history, {"date_from": "2026-01-17", "date_to": "2026-01-16"}).status_code, 400)
+        self.assertEqual(keeper.get(f"{stock}{outside.pk}/movements/").status_code, 403)
+        self.assertEqual(keeper.get(f"/api/v1/warehouses/{other.pk}/stock/").status_code, 403)
+        self.assertEqual(keeper.post(stock, {}, format="json").status_code, 403)
+        self.assertEqual(self.financial_counts(), before)
+
+        accountant, accountant_user = self.client_for("stock-accountant", "ACCOUNTANT")
+        self.assertNotIn("can_view_stock", accountant.get(detail).data)
+        self.assertEqual(accountant.get(stock).status_code, 403)
+        UserWarehouseScope.objects.create(user=accountant_user, warehouse=first)
+        self.assertEqual(accountant.get(stock).status_code, 200)
+        self.grant(accountant_user, "warehouses.warehouse.view", "DENY")
+        self.assertEqual(accountant.get(stock).status_code, 403)
+        movement_denial = self.grant(user, "inventory.movement.view", "DENY")
+        self.assertNotIn("can_view_stock", keeper.get(detail).data)
+        self.assertEqual(keeper.get(history).status_code, 403)
+        movement_denial.delete()
+        self.assertEqual(keeper.get(history).status_code, 200)
+        gm, _ = self.client_for("stock-gm", "GM")
+        self.assertEqual(gm.get(f"/api/v1/warehouses/{other.pk}/stock/").data["results"][0]["on_hand"], "99")
+        scope.revoked_at = timezone.now()
+        scope.save(update_fields=["revoked_at"])
+        self.assertEqual(keeper.get(history).status_code, 403)
         self.assertTrue(verify_audit_chain()["valid"])

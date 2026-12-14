@@ -1,5 +1,6 @@
 from django.urls import path
 from core.catalog_api import identity_views
+from inventory.stock_views import STOCK_LIST_OPERATION, warehouse_movements, warehouse_stock
 from sales.warehouse_check_views import HANDOVER_LIST_OPERATION, LIST_OPERATION
 from security.master_visibility import keeper_limited
 from security.operation_registry import BINDING_TARGET_WAREHOUSE
@@ -9,13 +10,16 @@ from .services import WarehouseValidationError, create_warehouse, update_warehou
 
 
 def check_capability(request, warehouse):
+    capabilities = {}
+    if HasErpOperation.allows_projection_for_operation(request, STOCK_LIST_OPERATION):
+        capabilities["can_view_stock"] = True
     if (warehouse.is_active and keeper_limited(request.user)
             and HasErpOperation.allows_projection_for_operation(request, LIST_OPERATION)):
-        return {"can_issue_sale_checks": True}
-    if (IsGMWithVerifiedMFA().has_permission(request, None)
+        capabilities["can_issue_sale_checks"] = True
+    elif (IsGMWithVerifiedMFA().has_permission(request, None)
             and HasErpOperation.allows_projection_for_operation(request, HANDOVER_LIST_OPERATION)):
-        return {"can_confirm_sale_handovers": True}
-    return {}
+        capabilities["can_confirm_sale_handovers"] = True
+    return capabilities
 
 
 collection, detail, active = identity_views(
@@ -29,4 +33,6 @@ urlpatterns = [
     path("", collection, name="warehouse-collection"),
     path("<int:pk>/", detail, name="warehouse-detail"),
     path("<int:pk>/active/", active, name="warehouse-active"),
+    path("<int:pk>/stock/", warehouse_stock, name="warehouse-stock"),
+    path("<int:pk>/stock/<int:product_id>/movements/", warehouse_movements, name="warehouse-stock-movements"),
 ]
