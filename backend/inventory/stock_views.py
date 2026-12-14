@@ -13,11 +13,15 @@ from warehouses.models import Warehouse
 
 from .models import MovementType, StockMovement
 from .stock import movements_for
-from .transfer_access import TRANSFER_CREATE_OPERATION, transfer_destinations
+from .transfer_access import (
+    MOVEMENTS_LIST_OPERATION, TRANSFER_CREATE_OPERATION, WAREHOUSE_VIEW_OPERATION,
+    may_view_warehouse_movements, transfer_destinations, warehouses_in_movement_scope,
+)
+from .transfer_history import TRANSFER_TYPES, posted_transfer_pairs
 
 
 STOCK_LIST_OPERATION = "inventory.movement.warehouse.stock"
-MOVEMENTS_LIST_OPERATION = "inventory.movement.warehouse.history"
+TRANSFER_DETAIL_OPERATION = "inventory.movement.warehouse.transfer_detail"
 _TARGET = {"binding_kind": OBJECT, "target_kind": BINDING_TARGET_WAREHOUSE,
            "target_source": TARGET_URL_KWARG, "target_kwarg": "pk"}
 _PERMISSIONS = [IsAuthenticatedForERP, RequireStrictRBAC, HasErpOperation]
@@ -40,7 +44,7 @@ class WarehouseMovementQuery(BoundedPageQuery):
 
 
 def _require_warehouse_view(request):
-    if not HasErpOperation.allows_projection_for_operation(request, "warehouses.warehouse.object.retrieve"):
+    if not HasErpOperation.allows_projection_for_operation(request, WAREHOUSE_VIEW_OPERATION):
         deny_scope(request, "WAREHOUSE_STOCK_SCOPE_REQUIRED")
 
 
@@ -101,5 +105,55 @@ def warehouse_movements(request, pk, product_id):
         rows = rows.filter(movement_date__lte=params["date_to"])
     if "movement_type" in params:
         rows = rows.filter(movement_type=params["movement_type"])
-    records = rows.order_by("-movement_date", "-id").values("id", "movement_date", "movement_type", "quantity")
-    return Response({"warehouse_id": pk, "product_id": product_id, **_page(records, params)})
+    records = rows.order_by("-movement_date", "-id").values(
+        "id", "movement_date", "movement_type", "quantity", "journal_entry_id",
+    )
+    payload = _page(records, params)
+    candidates = set()
+    for record in payload["results"]:
+        journal_id = record.pop("journal_entry_id")
+        if journal_id is not None and record["movement_type"] in TRANSFER_TYPES:
+            candidates.add(journal_id)
+    if candidates:
+        pairs = posted_transfer_pairs(candidates)
+        counterpart_by_movement = {}
+        for outgoing, incoming in pairs.values():
+            counterpart_by_movement[outgoing["id"]] = incoming["warehouse_id"]
+            counterpart_by_movement[incoming["id"]] = outgoing["warehouse_id"]
+        accessible = warehouses_in_movement_scope(
+            request, Warehouse.objects.filter(pk__in=set(counterpart_by_movement.values())),
+        ).values_list("pk", flat=True)
+        accessible = set(accessible)
+        for record in payload["results"]:
+            if counterpart_by_movement.get(record["id"]) in accessible:
+                record["can_view_transfer"] = True
+    return Response({"warehouse_id": pk, "product_id": product_id, **payload})
+
+
+@erp_operations(GET=OperationSpec(operation_id=TRANSFER_DETAIL_OPERATION, permission_key="inventory.movement.view", **_TARGET))
+@api_view(["GET", "HEAD"])
+@authentication_classes([SessionAuthentication])
+@permission_classes(_PERMISSIONS)
+def warehouse_transfer_detail(request, pk, product_id, movement_id):
+    _require_warehouse_view(request)
+    journal_id = StockMovement.objects.filter(
+        pk=movement_id, product_id=product_id, warehouse_id=pk, movement_type__in=TRANSFER_TYPES,
+    ).values_list("journal_entry_id", flat=True).first()
+    pair = posted_transfer_pairs({journal_id}).get(journal_id) if journal_id is not None else None
+    if not pair or movement_id not in (pair[0]["id"], pair[1]["id"]):
+        deny_scope(request, "WAREHOUSE_TRANSFER_DETAIL_SCOPE_REQUIRED")
+    outgoing, incoming = pair
+    source_id, destination_id = outgoing["warehouse_id"], incoming["warehouse_id"]
+    counterpart_id = destination_id if source_id == pk else source_id
+    if not may_view_warehouse_movements(request, counterpart_id):
+        deny_scope(request, "WAREHOUSE_TRANSFER_DETAIL_SCOPE_REQUIRED")
+
+    warehouses = {row["id"]: row for row in Warehouse.objects.filter(
+        pk__in=(source_id, destination_id),
+    ).values("id", "name", "name_fa")}
+    return Response({
+        "movement_id": movement_id, "product_id": product_id,
+        "source": warehouses[source_id], "destination": warehouses[destination_id],
+        "movement_date": outgoing["movement_date"], "quantity": incoming["quantity"],
+        "reference": outgoing["reference"], "reason": outgoing["description"],
+    })

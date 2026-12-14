@@ -13,7 +13,7 @@ from categories.models import Category
 from currencies.models import Currency
 from fiscal_periods.services import close_period, create_period, reopen_period
 from inventory.models import StockMovement
-from inventory.services import assign_warehouse_account, issue_stock, receive_stock
+from inventory.services import assign_warehouse_account, issue_stock, receive_stock, transfer_stock
 from inventory.stock import stock_for
 from party_ledger.models import PartyLedgerAttribution
 from products.models import Product
@@ -363,4 +363,67 @@ class ProductWarehouseApiTests(TestCase):
         self.assertEqual(send().status_code, 403)
         self.assertEqual((stock_for(product, source), stock_for(product, destination)), (0, 5))
         self.assertEqual(JournalEntry.objects.count(), 1)
+        self.assertTrue(verify_audit_chain()["valid"])
+
+    def test_transfer_details_follow_the_posted_pair_under_both_warehouse_scopes(self):
+        client, user = self.client_for("transfer-reader", "WAREHOUSE_KEEPER")
+        source = Warehouse.objects.create(name="Source", name_fa="گدام مبدأ")
+        destination = Warehouse.objects.create(name="Destination", name_fa="گدام مقصد")
+        unrelated = Warehouse.objects.create(name="Unrelated")
+        for warehouse in (source, unrelated):
+            UserWarehouseScope.objects.create(user=user, warehouse=warehouse)
+        seed_chart_of_accounts()
+        assign_warehouse_account(warehouse=source, account="1410")
+        assign_warehouse_account(warehouse=destination, account="1420")
+        afn = Currency.objects.create(code="AFN", name="Afghani", is_base=True)
+        product = self.seed_product()
+        day = date(2026, 1, 15)
+        period = create_period(name="Transfer history fixture", start_date=day, end_date=day)
+        receipt = receive_stock(product=product, warehouse=source, quantity=5, unit_cost="5.4321", currency=afn,
+                                movement_date=day, reference="Receipt")
+        transfer = {"product": product, "source_warehouse": source, "destination_warehouse": destination,
+                    "movement_date": day, "reference": "Repeated reference", "user": user}
+        outgoing, incoming = transfer_stock(**transfer, quantity=2, description="Move to destination")
+        another, _ = transfer_stock(**transfer, quantity=1, description="Independent transfer")
+        close_period(period, user=user, reason="Keep the posted transfer readable after closing")
+        before = self.financial_counts()
+        source_history = f"/api/v1/warehouses/{source.pk}/stock/{product.pk}/movements/"
+        destination_history = f"/api/v1/warehouses/{destination.pk}/stock/{product.pk}/movements/"
+        outgoing_url = f"{source_history}{outgoing.pk}/transfer/"
+        incoming_url = f"{destination_history}{incoming.pk}/transfer/"
+
+        limited = client.get(source_history, {"movement_type": "TRANSFER_OUT"})
+        self.assertEqual(limited.status_code, 200)
+        self.assertEqual(set(limited.data["results"][0]), {"id", "movement_type", "movement_date", "quantity"})
+        for url in (outgoing_url, incoming_url):
+            denied = client.get(url)
+            self.assertEqual(denied.status_code, 403)
+            self.assertNotContains(denied, destination.name, status_code=403)
+            self.assertNotContains(denied, transfer["reference"], status_code=403)
+
+        scope = UserWarehouseScope.objects.create(user=user, warehouse=destination)
+        for history, movement, move_type in ((source_history, outgoing, "TRANSFER_OUT"),
+                                              (destination_history, incoming, "TRANSFER_IN")):
+            rows = client.get(history, {"movement_type": move_type}).data["results"]
+            row = next(row for row in rows if row["id"] == movement.pk)
+            self.assertTrue(row["can_view_transfer"])
+            self.assertNotIn("journal_entry_id", row)
+        expected = {
+            "product_id": product.pk, "source": {"id": source.pk, "name": source.name, "name_fa": source.name_fa},
+            "destination": {"id": destination.pk, "name": destination.name, "name_fa": destination.name_fa},
+            "movement_date": day, "quantity": 2, "reference": transfer["reference"], "reason": "Move to destination",
+        }
+        self.assertEqual(client.get(outgoing_url).data, {**expected, "movement_id": outgoing.pk})
+        self.assertEqual(client.get(incoming_url).data, {**expected, "movement_id": incoming.pk})
+        self.assertEqual(client.head(incoming_url).status_code, 200)
+        self.assertEqual(client.get(f"{source_history}{another.pk}/transfer/").data["quantity"], 1)
+        for url in (f"{source_history}{receipt.pk}/transfer/", f"{source_history}{incoming.pk}/transfer/",
+                    f"/api/v1/warehouses/{unrelated.pk}/stock/{product.pk}/movements/{outgoing.pk}/transfer/"):
+            self.assertEqual(client.get(url).status_code, 403)
+        self.assertNotIn(client.post(outgoing_url, {}, format="json").status_code, (200, 201, 204))
+
+        scope.revoked_at = timezone.now()
+        scope.save(update_fields=["revoked_at"])
+        self.assertEqual(client.get(outgoing_url).status_code, 403)
+        self.assertEqual(self.financial_counts(), before)
         self.assertTrue(verify_audit_chain()["valid"])

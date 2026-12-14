@@ -1124,7 +1124,33 @@ try {
     .some(row => row.textContent.includes('انتقال خروجی') && row.querySelector('[data-movement-quantity="-2"]'))`),
   'outgoing transfer appears in movement history with signed quantity');
   console.log('REAL WAREHOUSE TRANSFER PASS: mobile Dari input, scoped destination, source-stock guard and refreshed movement history.');
+  await until(() => evaluate(`(() => { const register = document.querySelector('.warehouse-movement-register');
+    return register.scrollWidth <= register.clientWidth; })()`), 'transfer actions fit the narrow movement register');
+  await evaluate('document.querySelector(".warehouse-movement-actions button").focus()');
+  await clickText('جزئیات انتقال');
+  await until(() => evaluate(`Boolean(document.querySelector('.warehouse-transfer-detail[open] dl'))`), 'posted transfer detail');
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.warehouse-transfer-detail dd')).map(item => item.textContent)`),
+    ['گدام مجاز', 'گدام محدود', '۲', '۱۴۰۴/۱۰/۲۷', 'TRF-BROWSER', 'انتقال کالا به گدام دوم.']);
+  assert.equal(await evaluate(`document.querySelector('.warehouse-transfer-detail').contains(document.activeElement)`), true);
+  await until(() => evaluate(`(() => { const dialog = document.querySelector('.warehouse-transfer-detail');
+    return dialog.getBoundingClientRect().width <= innerWidth && dialog.scrollWidth <= dialog.clientWidth; })()`),
+  'transfer detail fits narrow Dari screens');
+  await screenshot('warehouse-transfer-details-mobile-dari');
+  await clickText('بستن');
+  await until(() => evaluate(`!document.querySelector('.warehouse-transfer-detail') &&
+    document.activeElement === document.querySelector('.warehouse-movement-actions button')`), 'transfer details restores focus');
   await call('Emulation.clearDeviceMetricsOverride');
+  await clickText('English');
+  await evaluate(`document.querySelector('button[aria-label="Details: Restricted warehouse"]').click()`);
+  await until(() => evaluate(`Boolean(document.querySelector('.warehouse-stock-panel:not([open]) > summary'))`), 'destination stock panel');
+  await evaluate(`document.querySelector('.warehouse-stock-panel > summary').click()`);
+  await clickText('Stock movements');
+  await clickText('Transfer details');
+  await until(() => evaluate(`Boolean(document.querySelector('.warehouse-transfer-detail[open] time'))`), 'incoming transfer detail');
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.warehouse-transfer-detail dd')).map(item => item.textContent)`),
+    ['Keeper assigned warehouse', 'Restricted warehouse', '2', '2026-01-17', 'TRF-BROWSER', 'انتقال کالا به گدام دوم.']);
+  await clickText('Close');
+  console.log('REAL WAREHOUSE TRANSFER DETAIL PASS: exact source and destination from both legs, bilingual details, mobile layout and focus.');
   console.log('REAL WAREHOUSE HANDOVER PASS: GM MFA, explicit confirmation, and pending queue update on mobile.');
 } catch (error) {
   if (ws?.readyState === WebSocket.OPEN) {
