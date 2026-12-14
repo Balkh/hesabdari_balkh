@@ -543,6 +543,7 @@ body { margin: 0; background: var(--canvas); }
 .party-ledger-balances dd { margin: .2rem 0 0; font-size: 1.14em; font-weight: 740; overflow-wrap: anywhere; }
 .party-ledger-register { overflow-x: auto; font-variant-numeric: tabular-nums; }
 .party-ledger-register .register-cell { overflow-wrap: anywhere; }
+.party-ledger-source-link { display: block; inline-size: fit-content; margin-block-start: .25rem; color: var(--primary-strong); }
 .purchase-return-reversal-record, .purchase-return-reversal-record h6 { margin: 0; }
 .purchase-return-reversal-record h6 { font: inherit; font-weight: 740; }
 

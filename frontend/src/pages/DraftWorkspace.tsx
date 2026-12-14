@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
+import { Link, useParams } from "react-router-dom";
 import { ApiRequestError, invalidResponse } from "../services/api";
 import {
   approveCommercialDocument, assignDocumentReview, attachPurchaseEvidence, attachSaleEvidence, completeDraftForm, editDraftDocument, getApprovedDocuments,
@@ -68,7 +69,15 @@ export function DraftRoute({ domain, language, access, assignedOnly = false }: {
   domain: DraftDomain; language: Language; access: Access; assignedOnly?: boolean;
 }) {
   const t = translations[language], d = draftLabels[language];
-  if (access.state === "allowed") return <DraftWorkspace domain={domain} language={language} onDenied={access.block} assignedOnly={assignedOnly} />;
+  const { postedId: routeId } = useParams<"postedId">();
+  const postedId = routeId === undefined ? undefined : Number(routeId);
+  if (access.state === "allowed") {
+    if (routeId !== undefined && (!/^[1-9]\d*$/.test(routeId) || !Number.isSafeInteger(postedId))) {
+      return <Card><h2>{d[domain]}</h2><p role="alert">{t.unavailable}</p></Card>;
+    }
+    return <DraftWorkspace key={postedId} domain={domain} language={language} onDenied={access.block}
+      assignedOnly={assignedOnly} postedId={postedId} />;
+  }
   return <Card><h2>{assignedOnly ? domain === "sales" ? d.mySalesReviews : d.myPurchaseReviews : d[domain]}</h2>
     <p role={access.state === "checking" ? "status" : "alert"}>{
       access.state === "checking" ? t.loading : access.state === "denied" ? t.denied : t.unavailable
@@ -77,8 +86,8 @@ export function DraftRoute({ domain, language, access, assignedOnly = false }: {
   </Card>;
 }
 
-function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
-  domain: DraftDomain; language: Language; onDenied: () => void; assignedOnly: boolean;
+function DraftWorkspace({ domain, language, onDenied, assignedOnly, postedId }: {
+  domain: DraftDomain; language: Language; onDenied: () => void; assignedOnly: boolean; postedId?: number;
 }) {
   const t = translations[language], d = draftLabels[language];
   const [tab, setTab] = useState<Loaded["kind"]>(assignedOnly ? "submitted" : "forms");
@@ -87,7 +96,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
   const [canSearchParty, setCanSearchParty] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const [list, setList] = useState<Loaded | "error" | null>(null);
-  const [editor, setEditor] = useState<Editor | "loading" | null>(null);
+  const [editor, setEditor] = useState<Editor | "loading" | null>(postedId === undefined ? null : "loading");
   const [notice, setNotice] = useState<Notice | null>(null);
   const [busy, setBusy] = useState(false);
   const detailRequest = useRef<AbortController>(null);
@@ -97,6 +106,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
 
   useEffect(() => () => { detailRequest.current?.abort(); mutationRequest.current?.abort(); }, []);
   useEffect(() => {
+    if (postedId !== undefined) return;
     const controller = new AbortController();
     const signal = controller.signal;
     if (tab === "forms") {
@@ -140,7 +150,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
       if (denied(error)) onDenied();
     }
     return () => controller.abort();
-  }, [domain, tab, page, query, refresh, onDenied, assignedOnly]);
+  }, [domain, tab, page, query, refresh, onDenied, assignedOnly, postedId]);
 
   const panel = editor && editor !== "loading" ? editor : null;
   const editorIdentity = panel?.kind === "document" ? "document" + panel.document.id : panel?.kind;
@@ -154,17 +164,17 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
     if (next === tab) return;
     setTab(next); setPage(1); setQuery({}); refreshList();
   }
-  function formPanel(saved: SavedForm, originOf?: OriginOf): Editor {
+  const formPanel = useCallback((saved: SavedForm, originOf?: OriginOf): Editor => {
     const values = readDraftValues(domain, saved.form);
     return { kind: "form", saved, values, baseline: draftPayload(domain, values), originOf };
-  }
-  function documentPanel(document: DraftDocument): Editor {
+  }, [domain]);
+  const documentPanel = useCallback((document: DraftDocument): Editor => {
     const fields = document.edit_fields ?? document.review_fields;
     const values = fields ? readDraftValues(domain, fields) : null;
     return { kind: "document", document, values, baseline: values ? draftPayload(domain, values, true) : null };
-  }
+  }, [domain]);
 
-  async function open(kind: "form" | "document", id: number, originOf?: OriginOf) {
+  const open = useCallback(async (kind: "form" | "document", id: number, originOf?: OriginOf) => {
     if (mutationRequest.current) return;
     detailRequest.current?.abort();
     const controller = new AbortController();
@@ -180,13 +190,20 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
           next = formPanel(result, originOf);
         } else next = result.draft_id
           ? documentPanel(await getDraftDocument(domain, result.draft_id, controller.signal)) : formPanel(result);
-      } else next = documentPanel(await (assignedOnly ? getAssignedDocument(domain, id, controller.signal)
-        : getDraftDocument(domain, id, controller.signal)));
+      } else {
+        const entry = await (assignedOnly ? getAssignedDocument(domain, id, controller.signal)
+          : getDraftDocument(domain, id, controller.signal));
+        if (id === postedId && entry.status !== (domain === "purchases" ? "POSTED" : "FINALIZED")) invalidResponse();
+        next = documentPanel(entry);
+      }
       if (!controller.signal.aborted) setEditor(next);
     } catch (error) {
       if (!controller.signal.aborted) { setEditor(null); setNotice(denied(error) ? "denied" : "unavailable"); }
     }
-  }
+  }, [assignedOnly, documentPanel, domain, formPanel, postedId]);
+  useEffect(() => {
+    if (postedId !== undefined) void open("document", postedId);
+  }, [open, postedId]);
   function closeEditor() {
     detailRequest.current?.abort();
     setEditor(null);
@@ -516,13 +533,14 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
   return <div style={stackStyle}>
     <section className="workspace-banner draft-banner architectural-surface">
       <div className="draft-heading"><h2>{assignedOnly ? domain === "sales" ? d.mySalesReviews : d.myPurchaseReviews : d[domain]}</h2>
+        {postedId !== undefined && <Link className="party-ledger-source-link" to={`/${domain}`}>{d.closeDetails}</Link>}
         {list && list !== "error" && list.kind === "forms" && list.value.can_create &&
           <Button className="banner-action" disabled={busy} onClick={() => {
             closeEditor(); setNotice(null); setEditor({ kind: "form", values: { header: {}, lines: [] }, baseline: null });
           }}>{d.newForm}</Button>}
       </div>
     </section>
-    <Card className="draft-register">
+    {postedId === undefined && <Card className="draft-register">
       {!assignedOnly && <div className="draft-stages" role="group" aria-label={t.status}>
         {stages.map(stage => <Button key={stage.id} variant="secondary" aria-pressed={tab === stage.id}
           disabled={busy} onClick={() => selectTab(stage.id)}>{stage.label}</Button>)}
@@ -599,7 +617,10 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
               onClick={() => { setPage(page + 1); setList(null); }}>{t.next}</Button>
           </div>}
         </>}
-    </Card>
+    </Card>}
+    {postedId !== undefined && noticeText && <Card>
+      <p role={success ? "status" : "alert"} style={noticeStyle(success ? "success" : "danger")}>{noticeText}</p>
+    </Card>}
     {editor === "loading" && <Card><p role="status">{t.loading}</p></Card>}
     {panel && <Card className="draft-editor">
       <div className="editor-heading" style={toolbarStyle}>
@@ -611,7 +632,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly }: {
             else if (saved) void open("form", saved.id, originOf);
           }}>{d.reload}</Button>}
           {originOf ? <Button variant="secondary" disabled={busy} onClick={() => void open("document", originOf.saleId)}>{d.backToSale}</Button> :
-            <Button variant="secondary" disabled={busy} onClick={closeEditor}>
+            postedId === undefined && <Button variant="secondary" disabled={busy} onClick={closeEditor}>
               {submission || purchaseSubmission ? d.closeDetails : t.cancel}</Button>}
         </div>
       </div>

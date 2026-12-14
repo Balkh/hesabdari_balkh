@@ -14,6 +14,7 @@ from rest_framework.test import APIClient
 from accounting.balances import account_balance
 from accounting.coa import seed_chart_of_accounts
 from accounting.models import Account, JournalEntry, PostedImmutabilityError
+from accounting.services import post_journal
 from categories.services import create_category
 from core.evidence_files import MAX_EVIDENCE_BYTES
 from core.models import IdempotencyRecord
@@ -26,6 +27,7 @@ from inventory.services import InventoryValidationError, assign_warehouse_accoun
 from inventory.stock import stock_for
 from parties.services import create_party
 from party_ledger.models import PartyLedgerAttribution
+from party_ledger.services import attribute_journal_line
 from products.services import create_product
 from purchases.models import (
     Purchase, PurchaseApprovalRevocation, PurchaseCancellation, PurchaseCommercialApproval, PurchaseDeliveryMode, PurchaseEvidence,
@@ -1416,6 +1418,18 @@ class DraftDocumentApiTests(TestCase):
         self.assertEqual(account_balance(Account.objects.get(code="5100"))["balance"], Decimal("10.00"))
         self.assertEqual(account_balance(Account.objects.get(code="1310"))["balance"], Decimal("24.69"))
         self.assertTrue(PartyLedgerAttribution.objects.filter(party=self.customer).exists())
+        ledger_url = f"/api/v1/parties/{self.customer.pk}/ledger/"
+        ledger_params = {"currency": "AFN", "balance_type": "RECEIVABLE"}
+        linked, = accountant.get(ledger_url, ledger_params).data["results"]
+        self.assertEqual(linked["journal"]["document"], {"domain": "sales", "id": self.sale.pk})
+        denied_document = UserPermissionOverride.objects.create(
+            user=actor, permission=Permission.objects.get(key="sales.document.view"), effect="DENY",
+        )
+        masked, = accountant.get(ledger_url, ledger_params).data["results"]
+        self.assertEqual(masked["journal"]["number"], self.sale.journal_entry.number)
+        self.assertNotIn("document", masked["journal"])
+        self.assertEqual(accountant.get(draft_url).status_code, 403)
+        denied_document.delete()
         self.assertEqual(CustomerOwnershipEntitlement.objects.filter(sale_line_id=line_id).count(), 1)
         self.assertFalse(CustomerCustodyEvent.objects.exists())
         audit = AuditEvent.objects.get(entity="Sale", entity_id=str(self.sale.pk), action="POST")
@@ -2103,4 +2117,29 @@ class DraftDocumentApiTests(TestCase):
         self.assertEqual(stock_for(self.product, self.warehouse), 2)
         self.purchase.refresh_from_db()
         self.assertEqual(self.purchase.status, PurchaseStatus.POSTED)
+        ledger_url = f"/api/v1/parties/{self.supplier.pk}/ledger/"
+        ledger_params = {"currency": "AFN", "balance_type": "PAYABLE"}
+        unlinked = post_journal(
+            number="JE-UNLINKED-PURCHASE-REF", posting_date=day, description="Matching source text only",
+            source_type="PURCHASE", source_id=self.purchase.document_number, currency=self.purchase.currency,
+            lines=[{"account": Account.objects.get(code="1410"), "debit": "1.00"},
+                   {"account": Account.objects.get(code="2110"), "credit": "1.00"}],
+        )
+        attribute_journal_line(unlinked.lines.get(account__code="2110"), party=self.supplier, user=actor)
+        reply = writer.get(ledger_url, ledger_params)
+        self.assertEqual(reply.status_code, 200, reply.data)
+        projected = {row["journal"]["number"]: row["journal"] for row in reply.data["results"]}
+        original = PurchaseFinancialPosting.objects.get(approval=approval).journal_entry
+        for journal in (original, returned.journal_entry, reversal.journal_entry, refund.journal_entry,
+                        foreign_refund.cross_currency_refund.claim_journal, claim_reversal):
+            with self.subTest(journal=journal.number):
+                self.assertEqual(projected[journal.number]["document"], {"domain": "purchases", "id": self.purchase.pk})
+        self.assertNotIn("document", projected[unlinked.number])
+        UserPermissionOverride.objects.create(
+            user=actor, permission=Permission.objects.get(key="purchases.document.view"), effect="DENY",
+        )
+        visible = writer.get(ledger_url, ledger_params)
+        self.assertEqual(visible.status_code, 200, visible.data)
+        self.assertTrue(all("document" not in row["journal"] for row in visible.data["results"]))
+        self.assertEqual(writer.get(draft).status_code, 403)
         self.assertTrue(verify_audit_chain()["valid"])

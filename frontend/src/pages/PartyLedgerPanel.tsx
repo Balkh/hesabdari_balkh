@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { Link } from "react-router-dom";
 import { Button } from "../components";
 import { partyLedgerLabels } from "../i18n/partyLedger";
 import { translations, type Language } from "../i18n/translations";
@@ -115,7 +116,14 @@ function PartyLedgerStatement({ partyId, language }: { partyId: number; language
             <LedgerCell label={d.running}><strong><bdi>{row.running_balance}</bdi></strong></LedgerCell>
             {row.journal && <>
               <LedgerCell label={d.journal}><bdi>{row.journal.number}</bdi></LedgerCell>
-              <LedgerCell label={d.source}><bdi>{row.journal.source_id || row.journal.reference || "—"}</bdi></LedgerCell>
+              <LedgerCell label={d.source}>
+                <bdi>{row.journal.source_id || row.journal.reference || "—"}</bdi>
+                {row.journal.document && <Link className="party-ledger-source-link"
+                  to={`/${row.journal.document.domain}/posted/${row.journal.document.id}`}>
+                  {row.journal.document.domain === "purchases" && row.journal.source_type !== "PURCHASE" ?
+                    d.openRelatedPurchase : d.openSource}
+                </Link>}
+              </LedgerCell>
             </>}
           </tr>)}</tbody>
         </table>

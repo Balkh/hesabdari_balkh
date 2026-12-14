@@ -1028,9 +1028,27 @@ try {
   await until(() => evaluate('document.documentElement.scrollWidth <= innerWidth'), 'party ledger fits narrow Dari screens');
   await evaluate('document.querySelector(".party-ledger-balances").scrollIntoView({block:"center"})');
   await screenshot('supplier-ledger-mobile-dari');
+  const relatedPurchase = await evaluate('document.querySelector(".party-ledger-source-link").getAttribute("href")');
+  assert.match(relatedPurchase, /^\/purchases\/posted\/\d+$/);
+  await clickText('باز کردن خرید مرتبط');
+  await until(() => evaluate(`document.querySelector(".draft-editor h3")?.textContent.trim() === ${literal(purchaseNumber)}`),
+    'exact purchase opened from the refund or return');
+  assert.equal(await evaluate('location.pathname'), relatedPurchase);
+  await waitText('فاکتور خرید نهایی.pdf');
   await call('Emulation.clearDeviceMetricsOverride');
   await clickText('English');
+  await clickText('Customers and suppliers');
+  await until(() => evaluate('Boolean(document.querySelector(\'button[aria-label="Details: Browser created"]\'))'), 'customer detail');
+  await evaluate('document.querySelector(\'button[aria-label="Details: Browser created"]\').click()');
   await waitText('Account statement');
+  await evaluate('document.querySelector(".party-ledger-panel > summary").click()');
+  await waitText('Customer receivable');
+  await clickText('Open source document');
+  await until(() => evaluate(`document.querySelector(".draft-editor h3")?.textContent.trim() === ${literal(submittedNumber)}`),
+    'exact posted sale opened from the receivable');
+  assert.match(await evaluate('location.pathname'), /^\/sales\/posted\/\d+$/);
+  await waitText('Warehouse check progress');
+  console.log('REAL LEDGER SOURCE LINKS PASS: related supplier purchase on mobile Dari and exact posted customer sale.');
   console.log('REAL SUPPLIER LEDGER PASS: currency/type, opening and closing balances, source references and mobile Dari.');
   await clickText('Sign out');
   await login('browser-keeper');

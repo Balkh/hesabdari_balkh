@@ -159,9 +159,11 @@ export function App() {
             <Route path="/products" element={<ProductRoute language={language} access={catalogAccess.products} referencesAllowed={catalogAccess.categories.state === "allowed" && catalogAccess.uom.state === "allowed"}/>}/>
             <Route path="/warehouses" element={<CatalogRoute resource="warehouses" language={language} access={catalogAccess.warehouses}/>}/>
             <Route path="/purchases" element={<DraftRoute key="purchases" domain="purchases" language={language} access={catalogAccess.purchases}/>}/>
+            <Route path="/purchases/posted/:postedId" element={<DraftRoute domain="purchases" language={language} access={catalogAccess.purchases}/>}/>
             <Route path="/purchases/reviews" element={<DraftRoute key="purchaseReviews" domain="purchases" language={language}
               access={catalogAccess.purchaseReviews} assignedOnly/>}/>
             <Route path="/sales" element={<DraftRoute key="sales" domain="sales" language={language} access={catalogAccess.sales}/>}/>
+            <Route path="/sales/posted/:postedId" element={<DraftRoute domain="sales" language={language} access={catalogAccess.sales}/>}/>
             <Route path="/sales/reviews" element={<DraftRoute key="saleReviews" domain="sales" language={language}
               access={catalogAccess.saleReviews} assignedOnly/>}/>
             <Route path="/about" element={<Card><h2>{t.about}</h2><p>{t.subtitle}</p><p>{t.limited}</p></Card>}/>
