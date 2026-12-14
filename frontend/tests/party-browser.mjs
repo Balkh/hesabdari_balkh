@@ -1060,6 +1060,18 @@ try {
   assert.equal(await evaluate('document.querySelector(".warehouse-execution").textContent.includes("Restricted warehouse")'), false);
   await clickText('دری');
   await call('Emulation.setDeviceMetricsOverride', { width: 360, height: 800, deviceScaleFactor: 1, mobile: false });
+  await waitText('موجودی گدام');
+  await evaluate('document.querySelector(".warehouse-stock-panel > summary").click()');
+  await until(() => evaluate('Boolean(document.querySelector(\'[data-stock-on-hand="4"]\'))'), 'assigned warehouse recorded stock');
+  await clickText('گردش کالا');
+  await until(() => evaluate('Array.from(document.querySelectorAll(".warehouse-movement-history [data-movement-quantity]")).map(row => Number(row.dataset.movementQuantity)).join() === "-1,5"'),
+    'assigned warehouse movements with exact signed quantities');
+  assert.equal(await evaluate('document.querySelector(".warehouse-stock-panel").textContent.includes("Restricted warehouse")'), false);
+  await until(() => evaluate('document.documentElement.scrollWidth <= innerWidth'), 'warehouse stock fits narrow Dari screens');
+  await evaluate('document.querySelector(".warehouse-movement-register").scrollIntoView({block:"center"})');
+  await screenshot('warehouse-stock-mobile-dari');
+  await evaluate('document.querySelector(".warehouse-stock-panel > summary").click()');
+  console.log('REAL WAREHOUSE STOCK PASS: assigned warehouse stock and signed movement history on mobile Dari.');
   await clickText('انتخاب مقدار');
   await fill('.warehouse-execution input[inputmode="numeric"]', '۱');
   await evaluate('document.querySelector(".warehouse-execution-list form").scrollIntoView({block:"center"})');

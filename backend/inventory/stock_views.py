@@ -1,0 +1,97 @@
+"""Quantity-only reads of posted stock for the authorized warehouse."""
+from django.db.models import F, Q, Sum
+from rest_framework import serializers
+from rest_framework.authentication import SessionAuthentication
+from rest_framework.decorators import api_view, authentication_classes, permission_classes
+from rest_framework.response import Response
+
+from core.catalog_api import BoundedPageQuery, BoundedSearchQuery
+from security.master_visibility import deny_scope
+from security.operation_registry import BINDING_TARGET_WAREHOUSE, OBJECT, OperationSpec, TARGET_URL_KWARG, erp_operations
+from security.permissions import HasErpOperation, IsAuthenticatedForERP, RequireStrictRBAC
+
+from .models import MovementType, StockMovement
+from .stock import movements_for
+
+
+STOCK_LIST_OPERATION = "inventory.movement.warehouse.stock"
+MOVEMENTS_LIST_OPERATION = "inventory.movement.warehouse.history"
+_TARGET = {"binding_kind": OBJECT, "target_kind": BINDING_TARGET_WAREHOUSE,
+           "target_source": TARGET_URL_KWARG, "target_kwarg": "pk"}
+_PERMISSIONS = [IsAuthenticatedForERP, RequireStrictRBAC, HasErpOperation]
+
+
+class WarehouseStockQuery(BoundedSearchQuery):
+    balance = serializers.ChoiceField(choices=("all", "nonzero"), default="all")
+
+
+class WarehouseMovementQuery(BoundedPageQuery):
+    date_from = serializers.DateField(input_formats=["%Y-%m-%d"], required=False)
+    date_to = serializers.DateField(input_formats=["%Y-%m-%d"], required=False)
+    movement_type = serializers.ChoiceField(choices=MovementType.values, required=False)
+
+    def validate(self, attrs):
+        start, end = attrs.get("date_from"), attrs.get("date_to")
+        if start is not None and end is not None and start > end:
+            raise serializers.ValidationError({"date_to": ["The end date must be on or after the start date."]})
+        return attrs
+
+
+def _require_warehouse_view(request):
+    if not HasErpOperation.allows_projection_for_operation(request, "warehouses.warehouse.object.retrieve"):
+        deny_scope(request, "WAREHOUSE_STOCK_SCOPE_REQUIRED")
+
+
+def _page(rows, params):
+    page, size = params["page"], params["page_size"]
+    start = (page - 1) * size
+    return {"page": page, "page_size": size, "count": rows.count(), "results": list(rows[start:start + size])}
+
+
+@erp_operations(GET=OperationSpec(operation_id=STOCK_LIST_OPERATION, permission_key="inventory.movement.view", **_TARGET))
+@api_view(["GET", "HEAD"])
+@authentication_classes([SessionAuthentication])
+@permission_classes(_PERMISSIONS)
+def warehouse_stock(request, pk):
+    _require_warehouse_view(request)
+    query = WarehouseStockQuery(data=request.query_params)
+    query.is_valid(raise_exception=True)
+    params = query.validated_data
+    movements = StockMovement.objects.filter(warehouse_id=pk)
+    search = params["q"]
+    if search:
+        movements = movements.filter(
+            Q(product__code__icontains=search) | Q(product__name__icontains=search) | Q(product__name_fa__icontains=search)
+        )
+    products = movements.values(
+        "product_id", code=F("product__code"), name=F("product__name"), name_fa=F("product__name_fa"),
+        unit=F("product__primary_uom__name"), unit_fa=F("product__primary_uom__name_fa"),
+    ).annotate(on_hand=Sum("quantity")).order_by("code", "product_id")
+    if params["balance"] == "nonzero":
+        products = products.exclude(on_hand=0)
+    payload = _page(products, params)
+    for row in payload["results"]:
+        row["on_hand"] = str(row["on_hand"])
+    return Response({"warehouse_id": pk, **payload})
+
+
+@erp_operations(GET=OperationSpec(operation_id=MOVEMENTS_LIST_OPERATION, permission_key="inventory.movement.view", **_TARGET))
+@api_view(["GET", "HEAD"])
+@authentication_classes([SessionAuthentication])
+@permission_classes(_PERMISSIONS)
+def warehouse_movements(request, pk, product_id):
+    _require_warehouse_view(request)
+    query = WarehouseMovementQuery(data=request.query_params)
+    query.is_valid(raise_exception=True)
+    params = query.validated_data
+    rows = movements_for(product_id, pk)
+    if not rows.exists():
+        deny_scope(request, "WAREHOUSE_STOCK_PRODUCT_SCOPE_REQUIRED")
+    if "date_from" in params:
+        rows = rows.filter(movement_date__gte=params["date_from"])
+    if "date_to" in params:
+        rows = rows.filter(movement_date__lte=params["date_to"])
+    if "movement_type" in params:
+        rows = rows.filter(movement_type=params["movement_type"])
+    records = rows.order_by("-movement_date", "-id").values("id", "movement_date", "movement_type", "quantity")
+    return Response({"warehouse_id": pk, "product_id": product_id, **_page(records, params)})
