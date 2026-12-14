@@ -1,4 +1,5 @@
-import { invalidResponse, positiveId, request, responseRecord } from "./api";
+import { invalidResponse, positiveId, post, request, responseRecord } from "./api";
+import type { ReferenceOption } from "./draftApi";
 
 export const stockPageSize = 20;
 export const movementTypes = [
@@ -10,6 +11,10 @@ export type StockQuery = { page: number; q: string; balance: "all" | "nonzero" }
 export type MovementQuery = { page: number; date_from: string; date_to: string; movement_type: MovementType | "" };
 export type StockItem = {
   product_id: number; code: string; name: string; name_fa: string; unit: string; unit_fa: string; on_hand: string;
+  can_transfer: boolean;
+};
+export type WarehouseTransferInput = {
+  product_id: number; destination_id: number; quantity: number; movement_date: string; reference: string; reason: string;
 };
 type Movement = { id: number; movement_date: string; movement_type: MovementType; quantity: number };
 export type StockPage<T = StockItem> = { count: number; rows: T[] };
@@ -35,11 +40,11 @@ export async function getWarehouseStock(warehouseId: number, query: StockQuery, 
   const { count, results } = await fetchPage(stockPath(warehouseId), warehouseId, query.page,
     new URLSearchParams({ q: query.q, balance: query.balance }), signal);
   const rows = results.map((value): StockItem => {
-    const { product_id, code, name, name_fa, unit, unit_fa, on_hand } = responseRecord(value);
+    const { product_id, code, name, name_fa, unit, unit_fa, on_hand, can_transfer } = responseRecord(value);
     if (!positiveId(product_id) || typeof code !== "string" || typeof name !== "string" || typeof name_fa !== "string" ||
         typeof unit !== "string" || typeof unit_fa !== "string" || typeof on_hand !== "string" ||
-        !/^-?\d{1,20}$/.test(on_hand)) invalidResponse();
-    return { product_id, code, name, name_fa, unit, unit_fa, on_hand };
+        !/^-?\d{1,20}$/.test(on_hand) || typeof can_transfer !== "boolean") invalidResponse();
+    return { product_id, code, name, name_fa, unit, unit_fa, on_hand, can_transfer };
   });
   return { count, rows };
 }
@@ -62,4 +67,26 @@ export async function getWarehouseMovements(warehouseId: number, productId: numb
     return { id, movement_date, movement_type: kind, quantity };
   });
   return { count, rows };
+}
+
+export async function getTransferDestinations(warehouseId: number, query: { page: number; page_size: number; q?: string },
+  signal: AbortSignal): Promise<{ count: number; results: ReferenceOption[] }> {
+  const params = new URLSearchParams({ page: String(query.page), page_size: String(query.page_size), q: query.q ?? "" });
+  const { warehouse_id, page, page_size, count, results } = responseRecord(
+    await request(`${stockPath(warehouseId)}transfers/?${params}`, { signal }),
+  );
+  if (warehouse_id !== warehouseId || page !== query.page || page_size !== query.page_size ||
+      typeof count !== "number" || !Number.isSafeInteger(count) || count < 0 ||
+      !Array.isArray(results) || results.length > Math.min(count, query.page_size)) invalidResponse();
+  return { count, results: results.map(raw => {
+    const { id, name, name_fa } = responseRecord(raw);
+    if (!positiveId(id) || id === warehouseId || typeof name !== "string" || typeof name_fa !== "string") invalidResponse();
+    return { value: String(id), name, name_fa };
+  }) };
+}
+
+export async function postWarehouseTransfer(warehouseId: number, input: WarehouseTransferInput, key: string, signal: AbortSignal) {
+  const result = responseRecord(await post(`${stockPath(warehouseId)}transfers/`, input, signal, "POST", key));
+  if (!positiveId(result.id) || result.reference !== input.reference) invalidResponse();
+  return input.reference;
 }

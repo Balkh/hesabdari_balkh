@@ -74,12 +74,12 @@ class OperationSpecValidationTests(SimpleTestCase):
         ):
             OperationSpec(
                 operation_id="test.inventory.view.collection",
-                permission_key="inventory.movement.create",
+                permission_key="inventory.movement.export",
                 binding_kind=COLLECTION,
             )
 
     def test_warehouse_scoped_reads_reject_collection_and_nonwarehouse_targets(self):
-        for permission in ("sales.warehousecheck.issue", "inventory.movement.view"):
+        for permission in ("sales.warehousecheck.issue", "inventory.movement.view", "inventory.movement.create"):
             for binding in (
                 {"binding_kind": COLLECTION},
                 {"binding_kind": OBJECT, "target_kind": "SALE", "target_source": TARGET_URL_KWARG, "target_kwarg": "pk"},
@@ -215,6 +215,8 @@ class OperationSpecValidationTests(SimpleTestCase):
             "warehouses.warehouse.object.set_active",
             "inventory.movement.warehouse.stock",
             "inventory.movement.warehouse.history",
+            "inventory.movement.warehouse.transfer",
+            "inventory.movement.warehouse.transfer_destinations",
             "products.product.collection.list",
             "products.product.collection.create",
             "products.product.object.retrieve",

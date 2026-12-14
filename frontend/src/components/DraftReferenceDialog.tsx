@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { translations, type Language } from "../i18n/translations";
 import { draftLabels } from "../i18n/drafts";
 import { getDraftReferences, type DraftDomain, type ReferenceKind, type ReferenceOption } from "../services/draftApi";
@@ -6,14 +6,24 @@ import { actionsStyle, fieldStyle, referenceDialogStyle, stackStyle, toolbarStyl
 import { Button } from "./Button";
 
 const size = 25;
+export type ReferenceQuery = { page: number; page_size: number; q?: string };
+type PickerProps = {
+  label: string; language: Language; value: string;
+  onChoose: (option: ReferenceOption | null) => void; onClose: () => void;
+};
 
 export function draftReferenceName(option: ReferenceOption, language: Language) {
   return [option.code, language === "fa" ? option.name_fa || option.name : option.name].filter(Boolean).join(" · ");
 }
 
-export function DraftReferenceDialog({ domain, kind, label, language, value, onChoose, onClose }: {
-  domain: DraftDomain; kind: ReferenceKind; label: string; language: Language; value: string;
-  onChoose: (option: ReferenceOption | null) => void; onClose: () => void;
+export function DraftReferenceDialog({ domain, kind, ...picker }: PickerProps & { domain: DraftDomain; kind: ReferenceKind }) {
+  const fetchOptions = useCallback((query: ReferenceQuery, signal: AbortSignal) =>
+    getDraftReferences(domain, kind, query, signal), [domain, kind]);
+  return <ReferenceDialog {...picker} fetchOptions={fetchOptions} />;
+}
+
+export function ReferenceDialog({ label, language, value, onChoose, onClose, fetchOptions }: PickerProps & {
+  fetchOptions: (query: ReferenceQuery, signal: AbortSignal) => Promise<{ count: number; results: ReferenceOption[] }>;
 }) {
   const t = translations[language], d = draftLabels[language];
   const dialog = useRef<HTMLDialogElement>(null);
@@ -29,11 +39,11 @@ export function DraftReferenceDialog({ domain, kind, label, language, value, onC
   }, []);
   useEffect(() => {
     const controller = new AbortController();
-    getDraftReferences(domain, kind, query, controller.signal).then(rows => {
+    fetchOptions(query, controller.signal).then(rows => {
       if (!controller.signal.aborted) setLoad(rows);
     }).catch(() => { if (!controller.signal.aborted) setLoad("error"); });
     return () => controller.abort();
-  }, [domain, kind, query]);
+  }, [fetchOptions, query]);
 
   function loadPage(page: number, q = query.q) {
     setLoad(null);

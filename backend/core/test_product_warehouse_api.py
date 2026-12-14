@@ -7,11 +7,13 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from accounting.coa import seed_chart_of_accounts
 from accounting.models import JournalEntry
 from categories.models import Category
 from currencies.models import Currency
+from fiscal_periods.services import close_period, create_period, reopen_period
 from inventory.models import StockMovement
-from inventory.services import issue_stock, receive_stock
+from inventory.services import assign_warehouse_account, issue_stock, receive_stock
 from inventory.stock import stock_for
 from party_ledger.models import PartyLedgerAttribution
 from products.models import Product
@@ -261,9 +263,11 @@ class ProductWarehouseApiTests(TestCase):
         self.assertEqual(registered.status_code, 200, registered.data)
         self.assertEqual((registered.data["warehouse_id"], registered.data["count"]), (first.pk, 2))
         item, empty = registered.data["results"]
-        self.assertEqual(set(item), {"product_id", "code", "name", "name_fa", "on_hand", "unit", "unit_fa"})
+        self.assertEqual(set(item), {"product_id", "code", "name", "name_fa", "on_hand", "unit", "unit_fa", "can_transfer"})
         self.assertEqual(item["on_hand"], str(stock_for(product, first)))
         self.assertEqual(empty["on_hand"], "0")
+        self.assertFalse(item["can_transfer"])
+        self.assertFalse(empty["can_transfer"])
         self.assertEqual(keeper.get(stock, {"balance": "nonzero"}).data["count"], 1)
         self.assertEqual(keeper.get(stock, {"q": "کالا", "page_size": 1, "page": 2}).data["results"][0]["code"], "ZERO")
         self.assertEqual(keeper.get(stock, {"q": "OUTSIDE"}).data["count"], 0)
@@ -298,4 +302,65 @@ class ProductWarehouseApiTests(TestCase):
         scope.revoked_at = timezone.now()
         scope.save(update_fields=["revoked_at"])
         self.assertEqual(keeper.get(history).status_code, 403)
+        self.assertTrue(verify_audit_chain()["valid"])
+
+    def test_transfer_posts_once_with_two_live_warehouse_scopes_and_an_open_period(self):
+        client, user = self.client_for("transfer-operator", "WAREHOUSE_KEEPER")
+        source = Warehouse.objects.create(name="Source")
+        destination = Warehouse.objects.create(name="Destination")
+        restricted = Warehouse.objects.create(name="Restricted")
+        inactive = Warehouse.objects.create(name="Inactive", is_active=False)
+        for warehouse in (source, destination, inactive):
+            UserWarehouseScope.objects.create(user=user, warehouse=warehouse)
+        seed_chart_of_accounts()
+        assign_warehouse_account(warehouse=source, account="1410")
+        assign_warehouse_account(warehouse=destination, account="1420")
+        afn = Currency.objects.create(code="AFN", name="Afghani", is_base=True)
+        product = self.seed_product()
+        day = date(2026, 1, 15)
+        receive_stock(product=product, warehouse=source, quantity=5, unit_cost="5.4321", currency=afn,
+                      movement_date=day, reference="Original receipt")
+        url = f"/api/v1/warehouses/{source.pk}/stock/transfers/"
+        destinations = client.get(url).data
+        self.assertEqual(destinations["results"], [{"id": destination.pk, "name": destination.name, "name_fa": ""}])
+        self.assertTrue(client.get(f"/api/v1/warehouses/{source.pk}/stock/").data["results"][0]["can_transfer"])
+        self.assertEqual(client.get(url, {"q": "Restricted"}).data["count"], 0)
+        params = {"destination_id": destination.pk, "product_id": product.pk, "quantity": 5,
+                  "movement_date": day.isoformat(), "reference": "TRF-TEST-1", "reason": "Move for fulfilment"}
+
+        def send(payload=None):
+            return client.post(url, payload or params, format="json", HTTP_IDEMPOTENCY_KEY="transfer-once")
+
+        self.assertEqual(send({**params, "destination_id": restricted.pk}).status_code, 403)
+        self.assertEqual(send({**params, "destination_id": source.pk}).status_code, 400)
+        self.assertEqual(send({**params, "temporary_unit_cost": "1.0000"}).status_code, 400)
+        self.assertEqual(send().data["error"]["code"], "warehouse_transfer_period")
+        period = create_period(name="Transfer fixture", start_date=day, end_date=day)
+        self.assertEqual(send({**params, "quantity": 6}).data["error"]["code"], "warehouse_transfer_unavailable")
+        with patch("inventory.services.record_audit_event", side_effect=RuntimeError("transfer audit rollback")):
+            client.raise_request_exception = False
+            self.assertEqual(send().status_code, 500)
+            client.raise_request_exception = True
+        self.assertEqual(stock_for(product, source), 5)
+        self.assertEqual(stock_for(product, destination), 0)
+        self.assertFalse(JournalEntry.objects.exists())
+        result = send()
+        self.assertEqual(result.status_code, 201, result.data)
+        outgoing = StockMovement.objects.get(pk=result.data["id"])
+        incoming = StockMovement.objects.get(warehouse=destination, reference=params["reference"])
+        self.assertEqual((outgoing.quantity, incoming.quantity), (-5, 5))
+        self.assertEqual(outgoing.journal_entry_id, incoming.journal_entry_id)
+        self.assertEqual(str(outgoing.journal_entry.lines.get(account__code="1410").credit), "27.16")
+        self.assertEqual(str(outgoing.journal_entry.lines.get(account__code="1420").debit), "27.16")
+        self.assertEqual(set(result.data), {"id", "reference"})
+        close_period(period, user=user, reason="Test an exact retry after the period closed")
+        self.assertEqual(send().data, result.data)
+        self.assertEqual(send({**params, "reason": "Different payload"}).status_code, 409)
+        reopen_period(period, user=user, reason="Test destination authority")
+        scope = UserWarehouseScope.objects.get(user=user, warehouse=destination)
+        scope.revoked_at = timezone.now()
+        scope.save(update_fields=["revoked_at"])
+        self.assertEqual(send().status_code, 403)
+        self.assertEqual((stock_for(product, source), stock_for(product, destination)), (0, 5))
+        self.assertEqual(JournalEntry.objects.count(), 1)
         self.assertTrue(verify_audit_chain()["valid"])

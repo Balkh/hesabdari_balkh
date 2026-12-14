@@ -771,7 +771,7 @@ def _execute_transfer(*, product, source, dest, units, day, currency,
     journal_description = (
         f"Transfer {reference}: {product.code} x {units} "
         f"({source.name} -> {dest.name})"
-    )
+    )[:500]
     dest_leg = {
         "account": dst_account, "debit": amount,
         "description": journal_description, "reference": reference,

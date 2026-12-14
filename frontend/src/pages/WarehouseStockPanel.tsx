@@ -9,6 +9,7 @@ import {
 } from "../services/warehouseStockApi";
 import { actionsStyle, cellStyle, fieldStyle, gridStyle, stackStyle, tableStyle } from "../theme/sharedStyles";
 import { displayDraftDate } from "./draftForm";
+import { WarehouseTransferForm } from "./WarehouseTransferForm";
 
 type ReadError = "denied" | "unavailable";
 const readError = (error: unknown): ReadError => error instanceof ApiRequestError && [401, 403].includes(error.status)
@@ -29,6 +30,9 @@ function StockList({ warehouseId, language }: { warehouseId: number; language: L
   const [query, setQuery] = useState(initialStock);
   const [result, setResult] = useState<StockPage | ReadError | null>(null);
   const [selected, setSelected] = useState<StockItem | null>(null);
+  const [transfer, setTransfer] = useState<StockItem | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [receipt, setReceipt] = useState<string | null>(null);
   const number = new Intl.NumberFormat(language === "fa" ? "fa-AF" : "en");
 
   useEffect(() => {
@@ -44,12 +48,14 @@ function StockList({ warehouseId, language }: { warehouseId: number; language: L
   function load(next: StockQuery) {
     setResult(null);
     setSelected(null);
+    setTransfer(null);
     setQuery(next);
   }
 
   return <div className="warehouse-stock-body" style={stackStyle}>
     <form style={stackStyle} onSubmit={event => {
       event.preventDefault();
+      if (busy) return;
       const fields = new FormData(event.currentTarget);
       load({ page: 1, q: String(fields.get("stock_search") ?? "").trim(),
         balance: fields.get("stock_balance") === "nonzero" ? "nonzero" : "all" });
@@ -61,10 +67,11 @@ function StockList({ warehouseId, language }: { warehouseId: number; language: L
         </select></label>
       </div>
       <div style={actionsStyle}>
-        <Button type="submit">{t.search}</Button>
-        <Button type="button" variant="secondary" onClick={() => load({ ...query })}>{t.refresh}</Button>
+        <Button type="submit" disabled={busy}>{t.search}</Button>
+        <Button type="button" variant="secondary" disabled={busy} onClick={() => load({ ...query })}>{t.refresh}</Button>
       </div>
     </form>
+    {receipt && <p role="status">{d.transferSaved} <bdi>{receipt}</bdi></p>}
     {result === null && <p role="status">{t.loading}</p>}
     {typeof result === "string" && <p role="alert">{t[result]}</p>}
     {result && typeof result !== "string" && <>
@@ -77,16 +84,29 @@ function StockList({ warehouseId, language }: { warehouseId: number; language: L
               <div><strong><bdi>{name}</bdi></strong><small><bdi>{row.code}</bdi></small></div>
               <div data-stock-on-hand={row.on_hand}><strong><bdi>{number.format(BigInt(row.on_hand))}</bdi></strong>
                 <small><bdi>{unit}</bdi></small></div>
-              <Button variant="secondary" aria-label={d.movements + " " + name}
-                aria-expanded={selected?.product_id === row.product_id} onClick={() =>
-                  setSelected(selected?.product_id === row.product_id ? null : row)}>{d.movements}</Button>
+              <div className="warehouse-stock-actions" style={actionsStyle}>
+                <Button variant="secondary" aria-label={d.movements + " " + name} disabled={busy}
+                  aria-expanded={selected?.product_id === row.product_id} onClick={() => {
+                    setTransfer(null);
+                    setSelected(selected?.product_id === row.product_id ? null : row);
+                  }}>{d.movements}</Button>
+                {row.can_transfer && <Button variant="secondary" disabled={busy} aria-label={d.transfer + " " + name}
+                  aria-expanded={transfer?.product_id === row.product_id} onClick={() => {
+                    setSelected(null);
+                    setReceipt(null);
+                    setTransfer(transfer?.product_id === row.product_id ? null : row);
+                  }}>{d.transfer}</Button>}
+              </div>
             </div>
             {selected?.product_id === row.product_id && <MovementHistory warehouseId={warehouseId} productId={row.product_id}
               language={language} />}
+            {transfer?.product_id === row.product_id && <WarehouseTransferForm warehouseId={warehouseId} item={row}
+              language={language} busy={busy} onBusy={setBusy} onCancel={() => load({ ...query })}
+              onSaved={reference => { setReceipt(reference); load({ ...query }); }} />}
           </li>;
         })}
       </ul> : <p>{t.empty}</p>}
-      <StockPager page={query.page} count={result.count} language={language} move={page => load({ ...query, page })} />
+      <StockPager page={query.page} count={result.count} language={language} busy={busy} move={page => load({ ...query, page })} />
     </>}
   </div>;
 }
@@ -155,13 +175,15 @@ function MovementHistory({ warehouseId, productId, language }: { warehouseId: nu
   </section>;
 }
 
-function StockPager({ page, count, language, move }: { page: number; count: number; language: Language; move: (page: number) => void }) {
+function StockPager({ page, count, language, move, busy = false }: {
+  page: number; count: number; language: Language; move: (page: number) => void; busy?: boolean;
+}) {
   const t = translations[language];
   const pages = Math.min(100000, Math.max(1, Math.ceil(count / stockPageSize)));
   if (pages <= 1) return null;
   return <div style={actionsStyle}>
-    <Button variant="secondary" disabled={page <= 1} onClick={() => move(page - 1)}>{t.previous}</Button>
+    <Button variant="secondary" disabled={busy || page <= 1} onClick={() => move(page - 1)}>{t.previous}</Button>
     <span>{t.page} <bdi>{page} / {pages}</bdi></span>
-    <Button variant="secondary" disabled={page >= pages} onClick={() => move(page + 1)}>{t.next}</Button>
+    <Button variant="secondary" disabled={busy || page >= pages} onClick={() => move(page + 1)}>{t.next}</Button>
   </div>;
 }

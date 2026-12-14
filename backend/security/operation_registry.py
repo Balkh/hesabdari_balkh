@@ -42,7 +42,9 @@ _VALID_TARGET_KINDS = {
     BINDING_TARGET_WAREHOUSE,
 }
 _VALID_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
-_WAREHOUSE_API_PERMISSIONS = frozenset({"sales.warehousecheck.issue", "inventory.movement.view"})
+_WAREHOUSE_API_PERMISSIONS = frozenset({
+    "sales.warehousecheck.issue", "inventory.movement.view", "inventory.movement.create",
+})
 
 
 @dataclass(frozen=True)

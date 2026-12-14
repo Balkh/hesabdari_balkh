@@ -1,6 +1,7 @@
 from django.urls import path
 from core.catalog_api import identity_views
 from inventory.stock_views import STOCK_LIST_OPERATION, warehouse_movements, warehouse_stock
+from inventory.transfer_views import warehouse_transfers
 from sales.warehouse_check_views import HANDOVER_LIST_OPERATION, LIST_OPERATION
 from security.master_visibility import keeper_limited
 from security.operation_registry import BINDING_TARGET_WAREHOUSE
@@ -34,5 +35,6 @@ urlpatterns = [
     path("<int:pk>/", detail, name="warehouse-detail"),
     path("<int:pk>/active/", active, name="warehouse-active"),
     path("<int:pk>/stock/", warehouse_stock, name="warehouse-stock"),
+    path("<int:pk>/stock/transfers/", warehouse_transfers, name="warehouse-transfers"),
     path("<int:pk>/stock/<int:product_id>/movements/", warehouse_movements, name="warehouse-stock-movements"),
 ]
