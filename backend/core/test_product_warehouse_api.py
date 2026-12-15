@@ -12,12 +12,18 @@ from accounting.models import JournalEntry
 from categories.models import Category
 from currencies.models import Currency
 from fiscal_periods.services import close_period, create_period, reopen_period
+from goods_in_transit.services import receive_transit, transfer_transit_destination
 from inventory.models import StockMovement
 from inventory.services import assign_warehouse_account, issue_stock, receive_stock, transfer_stock
 from inventory.stock import stock_for
+from parties.services import create_party
 from party_ledger.models import PartyLedgerAttribution
 from products.models import Product
 from products.services import create_product
+from purchases.models import PurchaseDeliveryMode
+from purchases.services import create_purchase, post_purchase
+from sales.models import PaymentMode, SalesChannel
+from sales.services import create_sale, finalize_sale
 from security.audit_chain import verify_audit_chain
 from security.models import AuditChainHead, AuditEvent, Permission, Role, UserPermissionOverride, UserRoleAssignment, UserWarehouseScope
 from security.session_service import register_login_session
@@ -62,6 +68,78 @@ class ProductWarehouseApiTests(TestCase):
 
     def financial_counts(self):
         return tuple(model.objects.count() for model in (JournalEntry, StockMovement, PartyLedgerAttribution))
+
+    def test_transit_register_and_receipts_follow_warehouse_scope_and_recorded_quantities(self):
+        client, keeper = self.client_for("transit-keeper", "WAREHOUSE_KEEPER")
+        first = Warehouse.objects.create(name="First destination")
+        second = Warehouse.objects.create(name="Second destination")
+        source_scope = UserWarehouseScope.objects.create(user=keeper, warehouse=first)
+        seed_chart_of_accounts()
+        for warehouse, account in ((first, "1410"), (second, "1420")):
+            assign_warehouse_account(warehouse=warehouse, account=account)
+        afn = Currency.objects.create(code="AFN", name="Afghani", is_base=True)
+        product = self.seed_product()
+        supplier = create_party(name="Private transit supplier", is_supplier=True)
+        customer = create_party(name="Private transit customer", is_customer=True)
+        day = date(2026, 1, 15)
+        period = create_period(name="Transit register fixture", start_date=day, end_date=day)
+        purchase = create_purchase(supplier=supplier, warehouse=first, currency=afn, purchase_date=day,
+                                   delivery_mode=PurchaseDeliveryMode.IN_TRANSIT,
+                                   lines=[{"product": product, "quantity": 8, "unit_price": "7.1234"}], user=keeper)
+        post_purchase(purchase=purchase, user=keeper)
+        lot = purchase.transit_lots.get()
+        sale = create_sale(
+            customer=customer, sale_date=day, currency=afn, channel=SalesChannel.WHOLESALE,
+            payment_mode=PaymentMode.CREDIT, user=keeper,
+            lines=[{"product": product, "transit_lot": lot, "unit": self.unit, "quantity": 4, "unit_price": "11"}],
+        )
+        finalize_sale(sale=sale, user=keeper)
+        receive_transit(lot=lot, quantity=3, receipt_date=day, user=keeper, idempotency_key="tr-first")
+
+        first_url = f"/api/v1/warehouses/{first.pk}/transit/"
+        second_url = f"/api/v1/warehouses/{second.pk}/transit/"
+        response = client.get(first_url, {"q": "کالا", "page_size": 1})
+        self.assertEqual(response.status_code, 200, response.data)
+        [row] = response.data["results"]
+        self.assertEqual(row, {
+            "id": lot.pk, "status": "OPEN", "ownership_date": day, "original_quantity": 8, "remaining_quantity": 1,
+            "received_here": 3, "code": product.code, "name": product.name, "name_fa": product.name_fa,
+            "unit": self.unit.name, "unit_fa": self.unit.name_fa,
+        })
+        self.assertEqual(client.get(first_url, {"status": "CLOSED"}).data["count"], 0)
+        self.assertEqual(client.get(first_url, {"q": supplier.name}).data["count"], 0)
+        self.assertEqual(client.get(first_url, {"warehouse_id": second.pk}).status_code, 400)
+        self.assertEqual(client.get(second_url).status_code, 403)
+
+        transfer_transit_destination(lot=lot, warehouse=second, quantity=1, transfer_date=day,
+                                     user=keeper, idempotency_key="tr-redirect")
+        receive = receive_transit(lot=lot, quantity=3, receipt_date=day, user=keeper, idempotency_key="tr-second")
+        self.assertEqual(client.get(first_url).data["count"], 0)
+        self.assertEqual(client.get(f"{first_url}{lot.pk}/receipts/").status_code, 403)
+        UserWarehouseScope.objects.create(user=keeper, warehouse=second)
+        report = client.get(second_url).data["results"][0]
+        self.assertEqual((report["remaining_quantity"], report["received_here"], report["status"]), (0, 3, "OPEN"))
+        receipt_url = f"{second_url}{lot.pk}/receipts/"
+        self.assertEqual(client.get(receipt_url).data["results"], [{
+            "id": receive.pk, "receipt_date": day, "quantity": 3, "company_quantity": 1, "customer_custody_quantity": 2,
+        }])
+        receive_transit(lot=lot, quantity=2, receipt_date=day, user=keeper, idempotency_key="tr-final")
+        close_period(period, user=keeper, reason="Test historical receipt access")
+        before = self.financial_counts()
+        self.assertEqual(client.get(second_url).data["count"], 0)
+        self.assertEqual(client.get(second_url, {"status": "CLOSED"}).data["results"][0]["received_here"], 5)
+        receipts = client.get(receipt_url, {"page_size": 1}).data
+        self.assertEqual((receipts["count"], receipts["results"][0]["customer_custody_quantity"]), (2, 2))
+        self.assertEqual(client.head(receipt_url).status_code, 200)
+        denied = self.grant(keeper, "warehouses.warehouse.view", "DENY")
+        self.assertEqual(client.get(receipt_url).status_code, 403)
+        denied.delete()
+        source_scope.revoked_at = timezone.now()
+        source_scope.save(update_fields=["revoked_at"])
+        self.assertEqual(client.get(first_url).status_code, 403)
+        self.assertEqual((stock_for(product, first), stock_for(product, second)), (3, 1))
+        self.assertEqual(self.financial_counts(), before)
+        self.assertTrue(verify_audit_chain()["valid"])
 
     def test_product_workflow_decimal_contract_and_no_financial_effect(self):
         client, user = self.client_for("product-accountant", "ACCOUNTANT")

@@ -8,6 +8,7 @@ import { Button, Card } from "../components";
 import { WarehouseCheckQueue } from "./WarehouseCheckQueue";
 import { WarehouseHandoverQueue } from "./WarehouseHandoverQueue";
 import { WarehouseStockPanel } from "./WarehouseStockPanel";
+import { WarehouseTransitPanel } from "./WarehouseTransitPanel";
 import { actionsStyle, cellStyle, fieldStyle, gridStyle, stackStyle, tableScrollStyle, tableStyle, toolbarStyle, fieldsetStyle, helpStyle, noticeStyle } from "../theme/sharedStyles";
 
 type AccessState = "checking" | "allowed" | "denied" | "unavailable";
@@ -188,8 +189,10 @@ export function CatalogPage({ resource, language, onDenied }: { resource: Catalo
           {row.can_edit && <Button onClick={() => { setNotice(null); setPanel({ type: "edit", row, input: { name: row.name, name_fa: row.name_fa } }); }}>{t.edit}</Button>}
           {row.can_set_active && <Button variant={row.is_active ? "danger" : "secondary"} onClick={() => { setNotice(null); setPanel({ type: "status", row, reason: "" }); }}>{row.is_active ? t.deactivate : t.activate}</Button>}
         </div>}
-        {resource === "warehouses" && row.can_view_stock &&
-          <WarehouseStockPanel key={`stock-${row.id}`} warehouseId={row.id} language={language} />}
+        {resource === "warehouses" && row.can_view_stock && <>
+          <WarehouseStockPanel key={`stock-${row.id}`} warehouseId={row.id} language={language} />
+          <WarehouseTransitPanel key={`transit-${row.id}`} warehouseId={row.id} language={language} />
+        </>}
         {resource === "warehouses" && row.can_issue_sale_checks &&
           <WarehouseCheckQueue key={`issue-${row.id}`} warehouseId={row.id} language={language} />}
         {resource === "warehouses" && row.can_confirm_sale_handovers &&

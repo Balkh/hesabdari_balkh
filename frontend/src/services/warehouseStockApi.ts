@@ -24,11 +24,26 @@ export type WarehouseTransfer = {
 };
 export type StockPage<T = StockItem> = { count: number; rows: T[] };
 export type MovementPage = StockPage<Movement>;
+export const transitStatuses = ["OPEN", "CLOSED", "REVERSED"] as const;
+type TransitStatus = typeof transitStatuses[number];
+export type TransitQuery = { page: number; q: string; status: TransitStatus | "all" };
+export type TransitLot = {
+  id: number; code: string; name: string; name_fa: string; unit: string; unit_fa: string;
+  ownership_date: string; status: TransitStatus;
+  original_quantity: number; remaining_quantity: number; received_here: number;
+};
+export type TransitReceipt = {
+  id: number; receipt_date: string; quantity: number; company_quantity: number; customer_custody_quantity: number;
+};
 
-function stockPath(id: number) {
+function warehousePath(id: number) {
   if (!positiveId(id)) invalidResponse();
-  return `/warehouses/${id}/stock/`;
+  return `/warehouses/${id}/`;
 }
+
+const stockPath = (id: number) => `${warehousePath(id)}stock/`;
+const wholeQuantity = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+const recordedDate = (value: unknown): value is string => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value);
 
 async function fetchPage(path: string, warehouseId: number, page: number, params: URLSearchParams, signal: AbortSignal) {
   params.set("page", String(page));
@@ -70,6 +85,37 @@ export async function getWarehouseMovements(warehouseId: number, productId: numb
     if (!positiveId(id) || typeof movement_date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(movement_date) ||
         !kind || typeof quantity !== "number" || !Number.isSafeInteger(quantity) || !quantity) invalidResponse();
     return { id, movement_date, movement_type: kind, quantity, can_view_transfer: can_view_transfer === true };
+  });
+  return { count, rows };
+}
+
+export async function getWarehouseTransit(warehouseId: number, query: TransitQuery, signal: AbortSignal): Promise<StockPage<TransitLot>> {
+  const { count, results } = await fetchPage(`${warehousePath(warehouseId)}transit/`, warehouseId, query.page,
+    new URLSearchParams({ q: query.q, status: query.status }), signal);
+  const rows = results.map((value): TransitLot => {
+    const { id, code, name, name_fa, unit, unit_fa, ownership_date, status, original_quantity,
+      remaining_quantity, received_here } = responseRecord(value);
+    const state = transitStatuses.find(item => item === status);
+    if (!positiveId(id) || typeof code !== "string" || typeof name !== "string" || typeof name_fa !== "string" ||
+        typeof unit !== "string" || typeof unit_fa !== "string" || !recordedDate(ownership_date) || !state ||
+        !positiveId(original_quantity) || !wholeQuantity(remaining_quantity) || !wholeQuantity(received_here)) invalidResponse();
+    return { id, code, name, name_fa, unit, unit_fa, ownership_date, status: state, original_quantity,
+      remaining_quantity, received_here };
+  });
+  return { count, rows };
+}
+
+export async function getWarehouseTransitReceipts(warehouseId: number, lotId: number, page: number,
+  signal: AbortSignal): Promise<StockPage<TransitReceipt>> {
+  if (!positiveId(lotId)) invalidResponse();
+  const { data, count, results } = await fetchPage(`${warehousePath(warehouseId)}transit/${lotId}/receipts/`,
+    warehouseId, page, new URLSearchParams(), signal);
+  if (data.lot_id !== lotId) invalidResponse();
+  const rows = results.map((value): TransitReceipt => {
+    const { id, receipt_date, quantity, company_quantity, customer_custody_quantity } = responseRecord(value);
+    if (!positiveId(id) || !recordedDate(receipt_date) || !positiveId(quantity) || !wholeQuantity(company_quantity) ||
+        !wholeQuantity(customer_custody_quantity)) invalidResponse();
+    return { id, receipt_date, quantity, company_quantity, customer_custody_quantity };
   });
   return { count, rows };
 }

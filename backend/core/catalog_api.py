@@ -71,6 +71,12 @@ class BoundedSearchQuery(BoundedPageQuery):
     q = serializers.CharField(max_length=200, required=False, allow_blank=True, default="")
 
 
+def bounded_page(rows, params):
+    page, size = params["page"], params["page_size"]
+    start = (page - 1) * size
+    return {"page": page, "page_size": size, "count": rows.count(), "results": list(rows[start:start + size])}
+
+
 class CatalogQuery(BoundedSearchQuery):
     active = serializers.ChoiceField(choices=("true", "false"), required=False)
 
