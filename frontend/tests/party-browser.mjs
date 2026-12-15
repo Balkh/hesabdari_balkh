@@ -1050,6 +1050,17 @@ try {
   await waitText('Warehouse check progress');
   console.log('REAL LEDGER SOURCE LINKS PASS: related supplier purchase on mobile Dari and exact posted customer sale.');
   console.log('REAL SUPPLIER LEDGER PASS: currency/type, opening and closing balances, source references and mobile Dari.');
+  execFileSync(process.env.ERP_BROWSER_TEST_PY, [process.env.ERP_BROWSER_TRANSIT_SEED]);
+  await openWorkspace('Purchases');
+  await clickText('Approved purchases');
+  await openRegisterDocument('PI-TRANSIT-BROWSER');
+  await waitText('transit-invoice.pdf');
+  await evaluate('document.querySelector(".purchase-posting summary").click()');
+  await waitText('Posting records the supplier payable and the goods in transit.');
+  await clickText('Post this purchase');
+  await waitText('Purchase posted.');
+  await until(() => evaluate('Boolean(document.querySelector(".purchase-posting.posting-receipt"))'), 'transit purchase posting receipt');
+  console.log('REAL TRANSIT PURCHASE POSTING PASS: approved supplier invoice, multi-line purchase, and Transit posting receipt.');
   await clickText('Sign out');
   await login('browser-keeper');
   await clickText('Warehouses');
@@ -1081,10 +1092,27 @@ try {
   await waitText('چک خروج صادر شد');
   await waitText('قلمی برای صدور چک در این گدام پیدا نشد.');
   console.log('REAL WAREHOUSE CHECK PASS: scoped Keeper queue, Dari quantity input, check issuance and updated availability.');
-  execFileSync(process.env.ERP_BROWSER_TEST_PY, [process.env.ERP_BROWSER_TRANSIT_SEED]);
   await waitText('کالای در راه');
   await evaluate(`document.querySelector('.warehouse-transit-panel > summary').click()`);
   await waitText('کالای خشک در راه');
+  await until(() => evaluate(`document.querySelector('.warehouse-transit-list').children.length === 2`), 'only the two assigned lots');
+  await fill('input[name="transit_search"]', 'TRANSIT-DRY');
+  await evaluate(`document.querySelector('.warehouse-transit-panel form').requestSubmit()`);
+  await until(() => evaluate(`document.querySelector('.warehouse-transit-list')?.children.length === 1`), 'product search within warehouse');
+  await evaluate('document.querySelector(".warehouse-stock-panel > summary").click()');
+  const transitStock = () => evaluate(`Array.from(document.querySelectorAll('.warehouse-stock-items > li')).find(row =>
+    row.textContent.includes('TRANSIT-DRY'))?.querySelector('[data-stock-on-hand]').dataset.stockOnHand`);
+  await until(() => evaluate(`Boolean(document.querySelector('.warehouse-stock-items'))`), 'stock before physical receipts');
+  assert.equal(await transitStock(), undefined);
+  for (const [quantity, date, balance] of [['۲', '2026-01-19', '2'], ['۳', '2026-01-20', '5']]) {
+    await clickText('ثبت دریافت واقعی');
+    await fill('input[name="transit_receive_quantity"]', quantity);
+    await fill('input[name="transit_receive_date"]', date);
+    await clickText('ثبت رسید');
+    await waitText('رسید ثبت شد.');
+    await until(async () => await transitStock() === balance, 'open stock panel refreshed from the receipt');
+  }
+  await until(() => evaluate(`document.querySelector('.warehouse-transit-list')?.children.length === 1`), 'receipt totals refreshed');
   const lotNumbers = await evaluate(`Array.from(document.querySelectorAll('.warehouse-transit-quantities dd bdi:first-child')).map(item => item.textContent)`);
   assert.deepEqual(lotNumbers, ['۹', '۴', '۵']);
   assert.equal(await evaluate(`document.querySelector('.warehouse-transit-list').children.length`), 1);

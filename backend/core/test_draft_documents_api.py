@@ -22,6 +22,8 @@ from currencies.models import Currency
 from customer_custody.models import CustomerCustodyEvent, CustomerOwnershipEntitlement
 from documents.models import NumberSequence
 from fiscal_periods.services import close_period, create_period, reopen_period
+from goods_in_transit.models import GoodsInTransitLot, TransitReceipt
+from goods_in_transit.services import TransitValidationError, create_transit_lot
 from inventory.models import StockMovement
 from inventory.services import InventoryValidationError, assign_warehouse_account, receive_stock
 from inventory.stock import stock_for
@@ -200,7 +202,7 @@ class DraftDocumentApiTests(TestCase):
 
         other = f"/api/v1/purchases/drafts/{self.next_purchase.pk}/"
         Purchase.objects.filter(pk=self.next_purchase.pk).update(delivery_mode=PurchaseDeliveryMode.IN_TRANSIT)
-        self.assertNotIn("review_version", client.get(other).data)
+        self.assertNotEqual(client.get(other).data["review_version"], version)
         self.assertEqual(submit(client, version, "purchase-transit", route=other).status_code, 409)
 
         with patch("purchases.review.record_audit_event", side_effect=RuntimeError("fixture purchase submission rollback")):
@@ -758,6 +760,100 @@ class DraftDocumentApiTests(TestCase):
         audit = AuditEvent.objects.get(entity="Purchase", action="POST")
         self.assertEqual((audit.new_state["approval_id"], audit.new_state["invoice_id"], audit.new_state["submitted_version"]),
                          (approval.pk, invoice_id, version))
+        self.assertTrue(verify_audit_chain()["valid"])
+
+    def test_transit_purchase_and_physical_receipts_use_separate_authorized_postings(self):
+        accountant, actor = self.session("transit-accountant", "ACCOUNTANT")
+        keeper, keeper_user = self.session("transit-receiver", "WAREHOUSE_KEEPER")
+        gm, manager, gm_session = self.gm_session("transit-purchase-gm")
+        gm_session.mfa_verified_at = timezone.now()
+        gm_session.save(update_fields=["mfa_verified_at"])
+        other = create_product(code="TRANSIT-SECOND", name="Second item", name_fa="کالای دوم",
+                               category=self.product.category, primary_uom=self.unit)
+        input_data = {**self.purchase_input(), "delivery_mode": "IN_TRANSIT", "lines": [
+            {"product": self.product.pk, "quantity": 5, "unit_price": "8.00"},
+            {"product": other.pk, "quantity": 3, "unit_price": "7.00"},
+        ]}
+
+        def submit(client, url, body, key):
+            return client.post(url, body, format="json", HTTP_IDEMPOTENCY_KEY=key)
+
+        created = submit(accountant, "/api/v1/purchases/drafts/", input_data, "transit-draft")
+        self.assertEqual(created.status_code, 201, created.data)
+        purchase = Purchase.objects.get(pk=created.data["id"])
+        # Existing valid document numbers can fill the entire field.
+        Purchase.objects.filter(pk=purchase.pk).update(document_number="PI-" + "T" * 27)
+        draft = f"/api/v1/purchases/drafts/{purchase.pk}/"
+        submitted = f"/api/v1/purchases/submitted/{purchase.pk}/"
+        posting_url = f"/api/v1/purchases/approved/{purchase.pk}/post/"
+        version = accountant.get(draft).data["review_version"]
+        self.assertEqual(submit(accountant, draft + "submit/", {"version": version}, "transit-submit").status_code, 200)
+        self.assertEqual(submit(gm, submitted + "approve/", {
+            "version": version, "invoice_id": 1, "invoice_check": "MATCHED",
+        }, "transit-no-invoice").status_code, 400)
+        invoice_bytes = b"%PDF-1.4\n1 0 obj\n(Approved Transit invoice)\nendobj\n%%EOF\n"
+        invoice = accountant.post(submitted + "invoices/", {
+            "version": version, "file": SimpleUploadedFile("transit.pdf", invoice_bytes),
+        }, format="multipart")
+        self.assertEqual(invoice.status_code, 200, invoice.data)
+        self.assertEqual(submit(gm, submitted + "approve/", {
+            "version": version, "invoice_id": invoice.data["id"], "invoice_check": "MATCHED",
+        }, "transit-approve").status_code, 200)
+        self.assertFalse(JournalEntry.objects.exists())
+        self.assertFalse(GoodsInTransitLot.objects.exists())
+
+        seed_chart_of_accounts()
+        period = create_period(name="Transit purchase and arrival", start_date=date(2026, 1, 14), end_date=date(2026, 1, 16))
+        approval = PurchaseCommercialApproval.objects.get(purchase=purchase)
+        posting = {"version": version, "approval_id": approval.pk}
+
+        def reject_second_lot(**kwargs):
+            if kwargs["purchase_line"].product_id == other.pk:
+                raise TransitValidationError("Second line failed")
+            return create_transit_lot(**kwargs)
+
+        with patch("goods_in_transit.services.create_transit_lot", side_effect=reject_second_lot):
+            self.assertEqual(submit(accountant, posting_url, posting, "transit-post").status_code, 409)
+        self.assertFalse(JournalEntry.objects.exists())
+        self.assertFalse(GoodsInTransitLot.objects.exists())
+        for _ in range(2):
+            posted = submit(accountant, posting_url, posting, "transit-post")
+            self.assertEqual(posted.status_code, 200, posted.data)
+        journal = PurchaseFinancialPosting.objects.get(approval=approval).journal_entry
+        self.assertEqual(journal.lines.get(account__code="1430").debit, Decimal("61.00"))
+        self.assertEqual(journal.lines.get(account__code="2110").credit, Decimal("61.00"))
+        self.assertEqual(set(journal.goods_in_transit_lots.values_list("product_id", "original_quantity")),
+                         {(self.product.pk, 5), (other.pk, 3)})
+        self.assertFalse(StockMovement.objects.exists())
+        self.assertEqual(len(accountant.get(draft).data["review_fields"]["lines"]), 2)
+
+        lot = journal.goods_in_transit_lots.get(product=self.product)
+        receipts = f"/api/v1/warehouses/{self.warehouse.pk}/transit/{lot.pk}/receipts/"
+        receipt_input = {"quantity": 2, "receipt_date": "2026-01-16"}
+        self.assertEqual(submit(keeper, receipts, receipt_input, "transit-receipt").status_code, 403)
+        scope = UserWarehouseScope.objects.create(user=keeper_user, warehouse=self.warehouse)
+        self.assertEqual(submit(keeper, receipts, {**receipt_input, "quantity": 6}, "too-much").status_code, 409)
+        self.assertEqual(submit(keeper, receipts, receipt_input, "transit-receipt").status_code, 409)
+        self.assertFalse(TransitReceipt.objects.exists())
+        assign_warehouse_account(warehouse=self.warehouse, account="1410")
+        self.assertEqual(submit(keeper, receipts, {**receipt_input, "receipt_date": "2026-01-14"}, "early").status_code, 409)
+        receipt = submit(keeper, receipts, receipt_input, "transit-receipt")
+        self.assertEqual(receipt.status_code, 201, receipt.data)
+        receipt_id = receipt.data["id"]
+        self.assertEqual(receipt.data, {"id": receipt_id, "quantity": 2, "company_quantity": 2, "customer_custody_quantity": 0})
+        self.assertEqual(submit(keeper, receipts, {**receipt_input, "quantity": 1}, "transit-receipt").status_code, 409)
+        record = TransitReceipt.objects.get(pk=receipt_id)
+        self.assertLessEqual(len(record.journal_entry.source_id), 80)
+        self.assertEqual(record.journal_entry.lines.get(account__code="1430").credit, Decimal("16.00"))
+        self.assertEqual(record.journal_entry.lines.get(account__code="1410").debit, Decimal("16.00"))
+        close_period(period, user=actor, reason="Verify exact receipt retry")
+        self.assertEqual(submit(keeper, receipts, receipt_input, "transit-receipt").data, receipt.data)
+        self.assertEqual(submit(keeper, receipts, receipt_input, "new-closed-period").status_code, 409)
+        scope.revoked_at = timezone.now()
+        scope.save(update_fields=["revoked_at"])
+        self.assertEqual(submit(keeper, receipts, receipt_input, "transit-receipt").status_code, 403)
+        self.assertEqual((stock_for(self.product, self.warehouse), stock_for(other, self.warehouse)), (2, 0))
+        self.assertEqual(TransitReceipt.objects.count(), 1)
         self.assertTrue(verify_audit_chain()["valid"])
 
     def test_approved_purchase_cancellation_is_terminal_permissioned_and_audited(self):

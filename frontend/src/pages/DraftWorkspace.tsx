@@ -520,6 +520,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly, postedId }: 
   const purchaseSubmission = document?.purchase_submission;
   const returned = document?.returned_review;
   const warehouseId = panel?.values?.header.warehouse;
+  const purchaseInTransit = panel?.values?.header.delivery_mode === "IN_TRANSIT";
   const warehouse = document?.references[`warehouse:${warehouseId}`];
   const stages = [
     { id: "forms", label: d.forms }, { id: "documents", label: d.documents }, { id: "submitted", label: d.submitted },
@@ -654,7 +655,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly, postedId }: 
         <DocumentEvidencePanel evidence={returned.evidence} language={language} purchase={domain === "purchases"} historical busy={busy}
           downloadUrl={file => domain === "purchases" ? purchaseEvidenceDownloadUrl(document.id, file, false) :
             saleEvidenceDownloadUrl(document.id, file.id, false)} />}
-      {domain === "purchases" && document?.status === "POSTED" && <PurchaseReturnPanel key={`return:${document.id}`}
+      {domain === "purchases" && document?.status === "POSTED" && !purchaseInTransit && <PurchaseReturnPanel key={`return:${document.id}`}
         purchaseId={document.id} purchaseDate={document.document_date} currency={document.currency_code}
         language={language} busy={busy} onPost={returnPostedPurchase} onReverse={reversePostedPurchaseReturn}
         onPostRefund={postPostedPurchaseRefund} onReverseRefund={reversePostedPurchaseRefund} />}
@@ -686,6 +687,7 @@ function DraftWorkspace({ domain, language, onDenied, assignedOnly, postedId }: 
         onRevoke={purchaseSubmission.can_revoke_approval ? revokeApproval : undefined} />}
       {document && purchaseSubmission && <PurchasePostingPanel submission={purchaseSubmission}
         warehouse={warehouse ? draftReferenceName(warehouse, language) : warehouseId} currency={document.currency_code}
+        inTransit={purchaseInTransit}
         language={language} busy={busy} onPost={postPurchase} />}
       {document && purchaseSubmission && <PurchaseCancellationPanel key={`cancellation:${purchaseSubmission.version}`}
         submission={purchaseSubmission} language={language} busy={busy} onCancel={cancelPurchase} />}

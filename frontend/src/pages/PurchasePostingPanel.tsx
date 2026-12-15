@@ -5,8 +5,8 @@ import type { Language } from "../i18n/translations";
 import type { PurchaseSubmission } from "../services/draftApi";
 import { displayDraftDate } from "./draftForm";
 
-export function PurchasePostingPanel({ language, submission, warehouse, currency, busy, onPost }: {
-  language: Language; submission: PurchaseSubmission; warehouse?: string; currency: string; busy: boolean;
+export function PurchasePostingPanel({ language, submission, warehouse, currency, inTransit, busy, onPost }: {
+  language: Language; submission: PurchaseSubmission; warehouse?: string; currency: string; inTransit: boolean; busy: boolean;
   onPost: () => void;
 }) {
   const d = draftLabels[language];
@@ -32,7 +32,7 @@ export function PurchasePostingPanel({ language, submission, warehouse, currency
         {warehouse && <div><dt>{d.warehouse}</dt><dd><bdi>{warehouse}</bdi></dd></div>}
         <div><dt>{d.total}</dt><dd><bdi>{submission.total} {currency}</bdi></dd></div>
       </dl>
-      <p className="posting-help">{d.purchasePostingEffects}</p>
+      <p className="posting-help">{inTransit ? d.transitPurchasePostingEffects : d.purchasePostingEffects}</p>
       <Button type="submit" disabled={busy}>{d.confirmPurchasePosting}</Button>
     </form>
   </details>;

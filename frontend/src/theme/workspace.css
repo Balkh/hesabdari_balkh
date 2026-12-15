@@ -576,6 +576,7 @@ body { margin: 0; background: var(--canvas); }
 .warehouse-transit-quantities dt { font-size: .875rem; color: var(--muted); }
 .warehouse-transit-quantities dd { margin: .25rem 0 0; font-weight: 650; }
 .warehouse-transit-receipt-table { overflow-x: auto; font-variant-numeric: tabular-nums; }
+.warehouse-transit-receipt-form h3 { margin: 0; }
 @media (max-width: 40rem) {
   .warehouse-stock-row { grid-template-columns: minmax(0, 1fr) auto; }
   .warehouse-stock-actions { grid-column: 1 / -1; }

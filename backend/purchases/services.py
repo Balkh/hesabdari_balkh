@@ -314,7 +314,7 @@ def update_purchase(purchase, *, supplier=_UNSET, purchase_date=_UNSET, currency
                     warehouse=_UNSET, delivery_mode=_UNSET, description=_UNSET,
                     discount=_UNSET, freight=_UNSET, rate=_UNSET, rate_date=_UNSET,
                     lines=_UNSET, correction_version=None, user=None):
-    """Recalculate draft terms or edit an ordinary purchase returned for correction."""
+    """Recalculate draft terms or edit a purchase returned for correction."""
     actor = _actor(user)
     try:
         purchase_id = purchase.pk if isinstance(purchase, Purchase) else purchase
@@ -334,9 +334,8 @@ def update_purchase(purchase, *, supplier=_UNSET, purchase_date=_UNSET, currency
                 delivery_mode = PurchaseDeliveryMode(delivery_mode)
             except ValueError as exc:
                 raise PurchaseValidationError("Invalid purchase delivery mode.") from exc
-            if correcting and (current.delivery_mode != PurchaseDeliveryMode.IMMEDIATE
-                               or delivery_mode != PurchaseDeliveryMode.IMMEDIATE):
-                raise PurchaseValidationError("Corrections must preserve the ordinary purchase delivery mode.")
+            if correcting and current.delivery_mode != delivery_mode:
+                raise PurchaseValidationError("Corrections must preserve the submitted purchase delivery mode.")
             purchase_day = current.purchase_date if purchase_date is _UNSET else _date(purchase_date, "purchase_date")
             currency = current.currency if currency is _UNSET else resolve_currency(currency)
             if not currency.is_active:
