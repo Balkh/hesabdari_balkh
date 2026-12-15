@@ -1,4 +1,4 @@
-"""Commercial approval and revocation of an exact ordinary purchase version."""
+"""Commercial approval and revocation of an exact purchase version."""
 import json
 
 from django.db import transaction

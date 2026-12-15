@@ -25,6 +25,10 @@ class TransitValidationError(ValueError):
     """Deterministic Goods in Transit rejection."""
 
 
+class TransitDestinationChanged(RuntimeError):
+    """The requested warehouse is no longer the lot's receiving destination."""
+
+
 TRANSIT_ACCOUNT = "1430"
 TRANSIT_RECEIPT_OPERATION = "goods_in_transit.receipt"
 
@@ -225,7 +229,7 @@ def transfer_transit_destination(*, lot, warehouse, quantity, transfer_date, use
 
 
 @transaction.atomic
-def _receive_transit_core(*, lot, quantity, receipt_date, user=None, idempotency_key=None):
+def _receive_transit_core(*, lot, quantity, receipt_date, user=None, idempotency_key=None, expected_warehouse_id=None):
     actor = _actor(user)
     if not isinstance(quantity, int) or isinstance(quantity, bool) or quantity <= 0:
         raise TransitValidationError("Receipt quantity must be a positive integer.")
@@ -237,6 +241,11 @@ def _receive_transit_core(*, lot, quantity, receipt_date, user=None, idempotency
     with idempotent_operation(key=idempotency_key, operation=TRANSIT_RECEIPT_OPERATION) as record:
         with transaction.atomic():
             lot = GoodsInTransitLot.objects.select_for_update().select_related("purchase", "product", "currency", "destination_warehouse").get(pk=lot_id)
+            if expected_warehouse_id is not None:
+                if lot.destination_warehouse_id != expected_warehouse_id:
+                    raise TransitDestinationChanged("The transit lot destination changed.")
+                if not lot.destination_warehouse.is_active or receipt_date < lot.ownership_date:
+                    raise TransitValidationError("Choose an active destination and a receipt date on or after ownership.")
             if lot.status != TransitLotStatus.OPEN:
                 raise TransitValidationError("Transit lot is not open.")
             if has_unvalued_transit_loss(lot.pk):
@@ -287,7 +296,21 @@ def _receive_transit_core(*, lot, quantity, receipt_date, user=None, idempotency
                 from sales.services import resolve_negative_obligations
                 resolve_negative_obligations(receipt_movement=movement)
                 amount = quantize_half_up(lot.unit_cost * company_qty, 2)
-                entry = post_journal(number=f"JE-TR-{lot.pk}-{hashlib.sha256(idempotency_key.encode()).hexdigest()[:12]}", posting_date=receipt_date, description=f"Goods in Transit receipt {lot.purchase.document_number}", lines=[{"account": resolve_warehouse_account(warehouse), "debit": amount, "reference": reference}, {"account": Account.objects.get(code=TRANSIT_ACCOUNT), "credit": amount, "reference": reference}], source_type="GOODS_IN_TRANSIT_RECEIPT", source_id=reference, currency=lot.currency, rate=lot.rate, rate_date=lot.rate_date, created_by=actor, idempotency_key=f"{idempotency_key}:journal")
+                key_digest = hashlib.sha256(idempotency_key.encode()).hexdigest()
+                source_id = reference
+                if len(source_id) > 80:
+                    source_id = f"TRANSIT:LOT:{lot.pk}:RECEIPT:{key_digest[:32]}"
+                entry = post_journal(
+                    number=f"JE-TR-{lot.pk}-{key_digest[:12]}", posting_date=receipt_date,
+                    description=f"Goods in Transit receipt {lot.purchase.document_number}",
+                    lines=[
+                        {"account": resolve_warehouse_account(warehouse), "debit": amount, "reference": reference},
+                        {"account": Account.objects.get(code=TRANSIT_ACCOUNT), "credit": amount, "reference": reference},
+                    ],
+                    source_type="GOODS_IN_TRANSIT_RECEIPT", source_id=source_id,
+                    currency=lot.currency, rate=lot.rate, rate_date=lot.rate_date, created_by=actor,
+                    idempotency_key=f"{idempotency_key}:journal",
+                )
             before = lot.remaining_quantity
             lot.remaining_quantity = before - company_qty
             outstanding_after_receipt = outstanding - custody_qty
@@ -337,13 +360,19 @@ def _receive_transit_core(*, lot, quantity, receipt_date, user=None, idempotency
 
 
 @transaction.atomic
-def receive_transit(*, lot, quantity, receipt_date, user=None, idempotency_key=None):
+def receive_transit(*, lot, quantity, receipt_date, user=None, idempotency_key=None, expected_warehouse_id=None):
     try:
-        return _receive_transit_core(lot=lot, quantity=quantity, receipt_date=receipt_date, user=user, idempotency_key=idempotency_key)
+        return _receive_transit_core(
+            lot=lot, quantity=quantity, receipt_date=receipt_date, user=user, idempotency_key=idempotency_key,
+            expected_warehouse_id=expected_warehouse_id,
+        )
     except DuplicateOperationError:
         record = IdempotencyRecord.objects.filter(key=idempotency_key).first()
         if record is not None and (record.response_body or {}).get("receipt_id"):
-            return TransitReceipt.objects.get(pk=record.response_body["receipt_id"])
+            receipt = TransitReceipt.objects.get(pk=record.response_body["receipt_id"])
+            if expected_warehouse_id is not None and receipt.warehouse_id != expected_warehouse_id:
+                raise TransitDestinationChanged("The receipt belongs to another warehouse.")
+            return receipt
         raise
 
 

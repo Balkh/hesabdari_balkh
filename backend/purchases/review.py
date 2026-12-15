@@ -1,4 +1,4 @@
-"""Submission, assignment and correction in the ordinary purchase workflow."""
+"""Submission, assignment and correction in the purchase workflow."""
 import hashlib
 import json
 
@@ -64,7 +64,7 @@ def require_purchase_assignment(purchase, actor):
 
 
 def _review_snapshot(purchase):
-    if (purchase.status not in EDITABLE_PURCHASE_STATUSES or purchase.delivery_mode != PurchaseDeliveryMode.IMMEDIATE
+    if (purchase.status not in EDITABLE_PURCHASE_STATUSES or purchase.delivery_mode not in PurchaseDeliveryMode.values
             or purchase.posted_at is not None or purchase.lines.filter(
                 Q(transit_lot__isnull=False) | Q(landed_cost_allocations__isnull=False),
             ).exists()):
@@ -116,7 +116,7 @@ def submit_purchase_for_review(purchase_id, *, version, actor):
         return purchase
     snapshot = _review_snapshot(purchase)
     if snapshot is None:
-        raise PurchaseReviewConflict("Only a complete ordinary purchase draft can enter review.")
+        raise PurchaseReviewConflict("Only a complete purchase draft can enter review.")
     if version != _review_version(purchase, snapshot):
         raise PurchaseReviewConflict("The purchase draft changed. Reload it before submitting for review.")
     validate_purchase(purchase)

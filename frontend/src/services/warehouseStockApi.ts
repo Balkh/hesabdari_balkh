@@ -30,11 +30,10 @@ export type TransitQuery = { page: number; q: string; status: TransitStatus | "a
 export type TransitLot = {
   id: number; code: string; name: string; name_fa: string; unit: string; unit_fa: string;
   ownership_date: string; status: TransitStatus;
-  original_quantity: number; remaining_quantity: number; received_here: number;
+  original_quantity: number; remaining_quantity: number; received_here: number; can_receive: boolean;
 };
-export type TransitReceipt = {
-  id: number; receipt_date: string; quantity: number; company_quantity: number; customer_custody_quantity: number;
-};
+export type PostedTransitReceipt = { id: number; quantity: number; company_quantity: number; customer_custody_quantity: number };
+export type TransitReceipt = PostedTransitReceipt & { receipt_date: string };
 
 function warehousePath(id: number) {
   if (!positiveId(id)) invalidResponse();
@@ -94,15 +93,25 @@ export async function getWarehouseTransit(warehouseId: number, query: TransitQue
     new URLSearchParams({ q: query.q, status: query.status }), signal);
   const rows = results.map((value): TransitLot => {
     const { id, code, name, name_fa, unit, unit_fa, ownership_date, status, original_quantity,
-      remaining_quantity, received_here } = responseRecord(value);
+      remaining_quantity, received_here, can_receive } = responseRecord(value);
     const state = transitStatuses.find(item => item === status);
     if (!positiveId(id) || typeof code !== "string" || typeof name !== "string" || typeof name_fa !== "string" ||
         typeof unit !== "string" || typeof unit_fa !== "string" || !recordedDate(ownership_date) || !state ||
         !positiveId(original_quantity) || !wholeQuantity(remaining_quantity) || !wholeQuantity(received_here)) invalidResponse();
     return { id, code, name, name_fa, unit, unit_fa, ownership_date, status: state, original_quantity,
-      remaining_quantity, received_here };
+      remaining_quantity, received_here, can_receive: state === "OPEN" && can_receive === true };
   });
   return { count, rows };
+}
+
+export async function postWarehouseTransitReceipt(warehouseId: number, lotId: number,
+  input: { quantity: number; receipt_date: string }, key: string, signal: AbortSignal): Promise<PostedTransitReceipt> {
+  if (!positiveId(lotId)) invalidResponse();
+  const result = responseRecord(await post(`${warehousePath(warehouseId)}transit/${lotId}/receipts/`, input, signal, "POST", key));
+  const { id, quantity, company_quantity, customer_custody_quantity } = result;
+  if (!positiveId(id) || quantity !== input.quantity || !wholeQuantity(company_quantity) ||
+      !wholeQuantity(customer_custody_quantity) || company_quantity + customer_custody_quantity !== quantity) invalidResponse();
+  return { id, quantity, company_quantity, customer_custody_quantity };
 }
 
 export async function getWarehouseTransitReceipts(warehouseId: number, lotId: number, page: number,

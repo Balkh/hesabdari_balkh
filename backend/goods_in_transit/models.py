@@ -33,7 +33,7 @@ class GoodsInTransitLot(models.Model):
     rate = models.DecimalField(max_digits=20, decimal_places=4)
     rate_date = models.DateField()
     ownership_date = models.DateField()
-    journal_entry = models.OneToOneField(JournalEntry, on_delete=models.PROTECT, related_name="goods_in_transit_lot")
+    journal_entry = models.ForeignKey(JournalEntry, on_delete=models.PROTECT, related_name="goods_in_transit_lots")
     status = models.CharField(max_length=10, choices=TransitLotStatus.choices, default=TransitLotStatus.OPEN)
     idempotency_key = models.CharField(max_length=128, unique=True)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="goods_in_transit_lots_created")
