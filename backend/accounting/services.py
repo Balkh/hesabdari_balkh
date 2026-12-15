@@ -45,6 +45,9 @@ def _persist_entry(*, number, posting_date, description, lines, source_type, sou
                    currency, debit_total, credit_total, afn_total, rate_value,
                    rate_date_value, direction, created_by, idempotency_key=None):
     """Insert one POSTED entry with its lines. Caller owns the transaction."""
+    # Recheck under the transaction-scoped shared period lock. The earlier
+    # preflight is insufficient when another connection closes the period.
+    assert_posting_date_open(posting_date)
     entry = JournalEntry.objects.create(
         number=number, posting_date=posting_date, description=description,
         source_type=source_type, source_id=str(source_id), status=JournalStatus.POSTED,

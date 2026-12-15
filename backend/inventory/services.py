@@ -71,7 +71,7 @@ from .models import (
     StockMovement,
     WarehouseInventoryAccount,
 )
-from .stock import avco_for, stock_for
+from .stock import avco_for, stock_for, HistoricalValuationError
 
 
 class InventoryValidationError(ValueError):
@@ -384,7 +384,7 @@ def _create_movement(*, movement_type, product, warehouse, signed_quantity,
                      is_temporary_cost, idempotency_key, audit_reason,
                      gross_quantity=None, waste_quantity=None, source_party=None):
     product, warehouse = _lock_stock_identity(product, warehouse)
-    before = stock_for(product, warehouse)
+    before = stock_for(product, warehouse, as_of=movement_day)
     after = before + signed_quantity
     movement = StockMovement.objects.create(
         movement_type=movement_type,
@@ -540,6 +540,21 @@ def receive_stock(*, product, warehouse, quantity, unit_cost, currency,
     )
 
 
+def _check_historical_outflow(product, warehouse, day, resulting):
+    later = StockMovement.objects.filter(product=product, warehouse=warehouse, movement_date__gt=day)
+    if later.filter(quantity__lt=0).exists() or (resulting < 0 and later.exists()):
+        raise InventoryValidationError(
+            "Historical stock insertion requires reconciliation of later posted movements."
+        )
+
+
+def _historical_avco(product, warehouse, day):
+    try:
+        return avco_for(product, warehouse, as_of=day)
+    except HistoricalValuationError as exc:
+        raise InventoryValidationError(str(exc)) from exc
+
+
 @transaction.atomic
 def issue_stock(*, product, warehouse, quantity, movement_date, reference,
                 description="", user=None, idempotency_key=None,
@@ -566,7 +581,7 @@ def issue_stock(*, product, warehouse, quantity, movement_date, reference,
     resolved_product, resolved_warehouse = _lock_stock_identity(
         resolved_product, resolved_warehouse
     )
-    current = stock_for(resolved_product, resolved_warehouse)
+    current = stock_for(resolved_product, resolved_warehouse, as_of=day)
     resulting = current - units
     if resulting < 0:
         if not acknowledge_negative:
@@ -597,7 +612,7 @@ def issue_stock(*, product, warehouse, quantity, movement_date, reference,
     else:
         _require_active_masters(
             resolved_product, resolved_warehouse, _base_currency())
-        average = avco_for(resolved_product, resolved_warehouse)
+        average = _historical_avco(resolved_product, resolved_warehouse, day)
         if average is None:  # pragma: no cover - defensive; qty > 0 here
             raise InventoryValidationError(
                 "No cost basis is available for this issue."
@@ -608,6 +623,7 @@ def issue_stock(*, product, warehouse, quantity, movement_date, reference,
         clean_rate_day = day
         temporary = False
         reason = ""
+    _check_historical_outflow(resolved_product, resolved_warehouse, day, resulting)
     return _post_movement(
         movement_type=MovementType.SALES_ISSUE,
         product=resolved_product, warehouse=resolved_warehouse,
@@ -861,7 +877,7 @@ def transfer_stock(*, product, source_warehouse, destination_warehouse,
         resolved_product, resolved_source, resolved_dest
     )
     resolved_source, resolved_dest = locked_warehouses
-    current = stock_for(resolved_product, resolved_source)
+    current = stock_for(resolved_product, resolved_source, as_of=day)
     resulting = current - units
     if resulting < 0:
         if not acknowledge_negative:
@@ -898,7 +914,7 @@ def transfer_stock(*, product, source_warehouse, destination_warehouse,
             resolved_product, resolved_source, basis_currency)
         _require_active_masters(
             resolved_product, resolved_dest, basis_currency)
-        average = avco_for(resolved_product, resolved_source)
+        average = _historical_avco(resolved_product, resolved_source, day)
         if average is None:  # pragma: no cover - defensive; qty > 0 here
             raise InventoryValidationError(
                 "No cost basis is available for this transfer."
@@ -908,6 +924,9 @@ def transfer_stock(*, product, source_warehouse, destination_warehouse,
         clean_rate_day = day
         temporary = False
         reason = ""
+    _check_historical_outflow(resolved_product, resolved_source, day, resulting)
+    if StockMovement.objects.filter(product=resolved_product, warehouse=resolved_dest, movement_date__gt=day, quantity__lt=0).exists():
+        raise InventoryValidationError("Historical transfer requires reconciliation of later destination movements.")
     execute_kwargs = dict(
         product=resolved_product, source=resolved_source,
         dest=resolved_dest, units=units, day=day, currency=basis_currency,

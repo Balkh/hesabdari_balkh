@@ -158,6 +158,18 @@ class FoundationTests(InventoryFixture, TestCase):
         self.assertEqual(StockMovement.objects.count(), before)
         self.assertEqual(stock_for(self.product, self.warehouse), 5)
 
+    def test_historical_issue_uses_only_cost_available_on_its_date(self):
+        self._receive(quantity=5, unit_cost="100")
+        receive_stock(product=self.product, warehouse=self.warehouse,
+                      quantity=5, unit_cost="200", currency=self.afn,
+                      movement_date=date(2026, 1, 17), reference="LATER-RECEIPT", user=self.user)
+        issued = issue_stock(product=self.product, warehouse=self.warehouse,
+                             quantity=1, movement_date=date(2026, 1, 16),
+                             reference="EARLIER-ISSUE", user=self.user)
+        self.assertEqual(issued.unit_cost_afn, Decimal("100.0000"))
+        self.assertEqual((issued.qty_before, issued.qty_after), (5, 4))
+        self.assertEqual(stock_for(self.product, self.warehouse), 9)
+
     def test_valid_movement_creation(self):
         movement = self._receive()
         self.assertEqual(movement.movement_type, MovementType.PURCHASE_RECEIPT)

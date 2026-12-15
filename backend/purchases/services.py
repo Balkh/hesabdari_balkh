@@ -809,7 +809,9 @@ def reverse_purchase_return(purchase_return, *, reason, user=None, idempotency_k
     try:
         with idempotent_operation(key=idempotency_key, operation=PURCHASE_RETURN_REVERSE_OPERATION) as idem:
             with transaction.atomic():
-                result = PurchaseReturn.objects.select_for_update().select_related(
+                purchase_id = PurchaseReturn.objects.values_list("purchase_id", flat=True).get(pk=return_id)
+                Purchase.objects.select_for_update().get(pk=purchase_id)
+                result = PurchaseReturn.objects.select_for_update(of=("self",)).select_related(
                     "purchase", "supplier", "currency", "journal_entry"
                 ).get(pk=return_id)
                 if result.status == PurchaseReturnStatus.REVERSED:

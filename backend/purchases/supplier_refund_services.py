@@ -183,7 +183,11 @@ def create_supplier_refund(
     reason = str(reason).strip() or "Supplier refund"
 
     with transaction.atomic():
-        ret = PurchaseReturn.objects.select_for_update().get(pk=getattr(purchase_return, "pk", purchase_return))
+        from .models import Purchase
+        return_id = getattr(purchase_return, "pk", purchase_return)
+        purchase_id = PurchaseReturn.objects.values_list("purchase_id", flat=True).get(pk=return_id)
+        Purchase.objects.select_for_update().get(pk=purchase_id)
+        ret = PurchaseReturn.objects.select_for_update().get(pk=return_id)
         claim_currency = ret.currency
         amount = _amount(claim_amount, "Claim settlement amount")
 
@@ -357,7 +361,10 @@ def reverse_supplier_refund(refund, *, reason, user=None, idempotency_key=None, 
     with transaction.atomic():
         refund_id = getattr(refund, "pk", refund)
         return_id = SupplierRefund.objects.values_list("purchase_return_id", flat=True).get(pk=refund_id)
-        # Refund creation and purchase-return reversal also start with this row.
+        # Serialize claim changes with advance allocation on the owning purchase.
+        from .models import Purchase
+        purchase_id = PurchaseReturn.objects.values_list("purchase_id", flat=True).get(pk=return_id)
+        Purchase.objects.select_for_update().get(pk=purchase_id)
         PurchaseReturn.objects.select_for_update().get(pk=return_id)
         obj = SupplierRefund.objects.select_for_update().get(pk=refund_id)
         existing = SupplierRefundReversal.objects.filter(idempotency_key=idempotency_key).first()
