@@ -118,6 +118,37 @@ class GoodsInTransitTests(TestCase):
             ).exists()
         )
 
+
+    def test_transit_receipt_partitions_reconcile_same_source_value(self):
+        """Approved allocation totals must reconcile irrespective of truck partitions."""
+        for partition in ((1, 1, 1), (2, 1), (1, 2), (3,)):
+            with self.subTest(partition=partition):
+                suffix = "-".join(str(quantity) for quantity in partition)
+                purchase = self._purchase(
+                    document_number=f"PI-ROUND-{suffix}", currency=self.afn, rate="1",
+                    discount="1.00",
+                    lines=[{"product": self.product, "quantity": 3, "unit_price": "100.00"}],
+                )
+                post_purchase(purchase=purchase, user=self.user)
+                lot = GoodsInTransitLot.objects.get(purchase_line=purchase.lines.get())
+                self.assertEqual(purchase.total, Decimal("299.00"))
+                self.assertEqual(lot.journal_entry.lines.get(account__code="1430").debit, purchase.total)
+                records = []
+                for index, quantity in enumerate(partition):
+                    records.append(receive_transit(
+                        lot=lot, quantity=quantity, receipt_date=date(2026, 2, 5 + index),
+                        user=self.user, idempotency_key=f"round-{suffix}-{index}",
+                    ))
+                lot.refresh_from_db()
+                self.assertEqual(lot.remaining_quantity, 0)
+                self.assertEqual(lot.status, TransitLotStatus.CLOSED)
+                self.assertEqual(sum(record.company_quantity for record in records), 3)
+                credits = [record.journal_entry.lines.get(account__code="1430").credit for record in records]
+                debits = [record.journal_entry.lines.get(account__code="1410").debit for record in records]
+                self.assertEqual(credits, debits)
+                self.assertEqual(sum(credits, Decimal("0.00")), purchase.total,
+                                 f"Partition {partition}: source {purchase.total}, receipt credits {credits}")
+
     def test_partial_receipt_moves_only_received_quantity_to_warehouse(self):
         purchase = self._purchase(document_number="PI-TRANSIT-002")
         post_purchase(purchase=purchase, user=self.user)

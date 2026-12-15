@@ -856,6 +856,78 @@ class DraftDocumentApiTests(TestCase):
         self.assertEqual(TransitReceipt.objects.count(), 1)
         self.assertTrue(verify_audit_chain()["valid"])
 
+
+    def test_transit_partial_receipts_reconcile_invoice_backed_value(self):
+        """Release blocker: AFN 299 must not become AFN 299.01 on physical receipt."""
+        accountant, actor = self.session("rounding-accountant", "ACCOUNTANT")
+        keeper, keeper_user = self.session("rounding-keeper", "WAREHOUSE_KEEPER")
+        gm, _, gm_session = self.gm_session("rounding-gm")
+        gm_session.mfa_verified_at = timezone.now()
+        gm_session.save(update_fields=["mfa_verified_at"])
+        seed_chart_of_accounts()
+        create_period(name="Transit rounding", start_date=date(2026, 1, 15), end_date=date(2026, 1, 31))
+        assign_warehouse_account(warehouse=self.warehouse, account="1410")
+        UserWarehouseScope.objects.create(user=keeper_user, warehouse=self.warehouse)
+
+        def submit(client, url, body, key):
+            return client.post(url, body, format="json", HTTP_IDEMPOTENCY_KEY=key)
+
+        created = submit(accountant, "/api/v1/purchases/drafts/", {
+            **self.purchase_input(), "delivery_mode": "IN_TRANSIT", "discount": "1.00",
+            "lines": [{"product": self.product.pk, "quantity": 3, "unit_price": "100.00"}],
+        }, "rounding-draft")
+        self.assertEqual(created.status_code, 201, created.data)
+        purchase = Purchase.objects.get(pk=created.data["id"])
+        self.assertEqual(purchase.total, Decimal("299.00"))
+        self.assertEqual(purchase.lines.get().net_total, Decimal("299.00"))
+        draft = f"/api/v1/purchases/drafts/{purchase.pk}/"
+        submitted = f"/api/v1/purchases/submitted/{purchase.pk}/"
+        version = accountant.get(draft).data["review_version"]
+        self.assertEqual(submit(accountant, draft + "submit/", {"version": version}, "rounding-submit").status_code, 200)
+        invoice = accountant.post(submitted + "invoices/", {
+            "version": version,
+            "file": SimpleUploadedFile("rounding.pdf", b"%PDF-1.4\n1 0 obj\n(AFN 299 invoice)\nendobj\n%%EOF\n"),
+        }, format="multipart")
+        self.assertEqual(invoice.status_code, 200, invoice.data)
+        approved = submit(gm, submitted + "approve/", {
+            "version": version, "invoice_id": invoice.data["id"], "invoice_check": "MATCHED",
+        }, "rounding-approve")
+        self.assertEqual(approved.status_code, 200, approved.data)
+        approval = PurchaseCommercialApproval.objects.get(purchase=purchase)
+        posted = submit(accountant, f"/api/v1/purchases/approved/{purchase.pk}/post/", {
+            "version": version, "approval_id": approval.pk,
+        }, "rounding-post")
+        self.assertEqual(posted.status_code, 200, posted.data)
+        source = PurchaseFinancialPosting.objects.get(approval=approval).journal_entry
+        self.assertEqual(source.lines.get(account__code="1430").debit, Decimal("299.00"))
+        lot = GoodsInTransitLot.objects.get(purchase=purchase)
+        self.assertEqual(stock_for(self.product, self.warehouse), 0)
+        url = f"/api/v1/warehouses/{self.warehouse.pk}/transit/{lot.pk}/receipts/"
+        receipt_ids = []
+        for index in range(3):
+            values = {"quantity": 1, "receipt_date": f"2026-01-{16 + index:02d}"}
+            key = f"rounding-arrival-{index}"
+            received = submit(keeper, url, values, key)
+            self.assertEqual(received.status_code, 201, received.data)
+            receipt_ids.append(received.data["id"])
+            retry = submit(keeper, url, values, key)
+            self.assertEqual(retry.status_code, 201, retry.data)
+            self.assertEqual(retry.data, received.data)
+        lot.refresh_from_db()
+        self.assertEqual(lot.remaining_quantity, 0)
+        self.assertEqual(lot.status, "CLOSED")
+        self.assertEqual(stock_for(self.product, self.warehouse), 3)
+        records = list(TransitReceipt.objects.filter(lot=lot).order_by("id"))
+        self.assertEqual([record.pk for record in records], receipt_ids)
+        self.assertEqual(len({record.journal_entry_id for record in records}), 3)
+        self.assertTrue(verify_audit_chain()["valid"])
+        credits = [record.journal_entry.lines.get(account__code="1430").credit for record in records]
+        debits = [record.journal_entry.lines.get(account__code="1410").debit for record in records]
+        self.assertEqual(debits, credits)
+        self.assertEqual(sum(credits, Decimal("0.00")), purchase.total,
+                         f"Invoice {purchase.total}; receipt credits {credits}; unexplained 1430 residual "
+                         f"{purchase.total - sum(credits, Decimal('0.00'))}")
+
     def test_approved_purchase_cancellation_is_terminal_permissioned_and_audited(self):
         writer, _ = self.session("cancel-purchase-writer", "ACCOUNTANT")
         gm, _, gm_session = self.gm_session("cancel-purchase-gm")
