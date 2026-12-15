@@ -18,6 +18,7 @@ from security.services import record_audit_event
 from customer_custody.models import CustomerCustodyEvent, CustomerOwnershipEntitlement, CustodyEventType
 from customer_custody.services import place_customer_custody
 
+from .valuation import allocate_transit_base_value
 from .models import GoodsInTransitLot, TransitCustomerCustody, TransitDestinationTransfer, TransitLotStatus, TransitReceipt, TransitLossEvent, TransitPurchaseCompletion, has_unvalued_transit_loss
 
 
@@ -125,6 +126,10 @@ def _receive_transit_legacy(*, lot, quantity, receipt_date, user=None,
                 warehouse_account = resolve_warehouse_account(warehouse)
                 base_before = lot.remaining_quantity
                 movement_reference = f"TRANSIT:{lot.purchase.document_number}:LOT:{lot.pk}:RECEIPT:{idempotency_key}"
+                try:
+                    amount = allocate_transit_base_value(lot, quantity)
+                except ValueError as exc:
+                    raise TransitValidationError(str(exc)) from exc
                 movement = receive_stock(
                     product=lot.product, warehouse=warehouse, quantity=quantity,
                     unit_cost=lot.unit_cost, currency=lot.currency,
@@ -136,7 +141,6 @@ def _receive_transit_legacy(*, lot, quantity, receipt_date, user=None,
                 )
                 from sales.services import resolve_negative_obligations
                 resolve_negative_obligations(receipt_movement=movement)
-                amount = quantize_half_up(lot.unit_cost * quantity, 2)
                 entry = post_journal(
                     number=f"JE-TR-{lot.pk}-{hashlib.sha256(idempotency_key.encode()).hexdigest()[:12]}",
                     posting_date=receipt_date,
@@ -292,10 +296,13 @@ def _receive_transit_core(*, lot, quantity, receipt_date, user=None, idempotency
             entry = None
             reference = f"TRANSIT:{lot.purchase.document_number}:LOT:{lot.pk}:RECEIPT:{idempotency_key}"
             if company_qty:
+                try:
+                    amount = allocate_transit_base_value(lot, company_qty)
+                except ValueError as exc:
+                    raise TransitValidationError(str(exc)) from exc
                 movement = receive_stock(product=lot.product, warehouse=warehouse, quantity=company_qty, unit_cost=lot.unit_cost, currency=lot.currency, rate=lot.rate, rate_date=lot.rate_date, movement_date=receipt_date, reference=reference, description=f"Goods in Transit receipt for {lot.purchase.document_number}", user=actor, party=lot.supplier, idempotency_key=f"{idempotency_key}:movement")
                 from sales.services import resolve_negative_obligations
                 resolve_negative_obligations(receipt_movement=movement)
-                amount = quantize_half_up(lot.unit_cost * company_qty, 2)
                 key_digest = hashlib.sha256(idempotency_key.encode()).hexdigest()
                 source_id = reference
                 if len(source_id) > 80:

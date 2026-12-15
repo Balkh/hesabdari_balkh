@@ -543,7 +543,11 @@ def _finalize_sale(*, sale, user, allocations, approval=None, idempotency_key=No
                 raise SalesValidationError("Sale exceeds remaining Transit quantity.")
             if line.product_id != lot.product_id:
                 raise SalesValidationError("Transit lot product does not match SaleLine.")
-            cogs_value = quantize_half_up(Decimal(line.quantity) * lot.unit_cost, 2)
+            from goods_in_transit.valuation import allocate_transit_base_value
+            try:
+                cogs_value = allocate_transit_base_value(lot, line.quantity)
+            except ValueError as exc:
+                raise SalesValidationError(str(exc)) from exc
             cogs_journal = post_journal(
                 number=f"JE-TCOGS-{hashlib.sha256(f'{sale.pk}:{line.pk}'.encode()).hexdigest()[:20]}",
                 posting_date=sale.sale_date,

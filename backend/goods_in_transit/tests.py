@@ -149,6 +149,32 @@ class GoodsInTransitTests(TestCase):
                 self.assertEqual(sum(credits, Decimal("0.00")), purchase.total,
                                  f"Partition {partition}: source {purchase.total}, receipt credits {credits}")
 
+    def test_transit_base_value_shared_by_receipts_and_supplier_return(self):
+        from purchases.services import post_transit_purchase_return, reverse_purchase_return
+        purchase = self._purchase(
+            document_number="PI-ROUND-MIX", currency=self.afn, rate="1",
+            discount="1.00",
+            lines=[{"product": self.product, "quantity": 3, "unit_price": "100.00"}],
+        )
+        post_purchase(purchase=purchase, user=self.user)
+        lot = GoodsInTransitLot.objects.get(purchase_line=purchase.lines.get())
+        first = receive_transit(lot=lot, quantity=1, receipt_date=date(2026, 2, 5),
+                                user=self.user, idempotency_key="round-mix-first")
+        returned = post_transit_purchase_return(
+            purchase=purchase, transit_lot=lot, quantity=1, return_date=date(2026, 2, 6),
+            reason="Supplier return", user=self.user, idempotency_key="round-mix-return",
+        )
+        self.assertEqual(first.journal_entry.lines.get(account__code="1430").credit, Decimal("99.67"))
+        self.assertEqual(returned.amount, Decimal("99.66"))
+        reverse_purchase_return(returned, reason="Return reversed", user=self.user,
+                                idempotency_key="round-mix-reverse")
+        last = receive_transit(lot=lot, quantity=2, receipt_date=date(2026, 2, 7),
+                               user=self.user, idempotency_key="round-mix-last")
+        lot.refresh_from_db()
+        self.assertEqual(lot.remaining_quantity, 0)
+        self.assertEqual(last.journal_entry.lines.get(account__code="1430").credit, Decimal("199.33"))
+        self.assertEqual(stock_for(self.product, self.warehouse), 3)
+
     def test_partial_receipt_moves_only_received_quantity_to_warehouse(self):
         purchase = self._purchase(document_number="PI-TRANSIT-002")
         post_purchase(purchase=purchase, user=self.user)

@@ -760,7 +760,11 @@ def post_transit_purchase_return(*, purchase, transit_lot, quantity, return_date
                 if PurchaseReturn.objects.filter(document_number=document_number).exists():
                     raise PurchaseValidationError("Purchase return document number already exists.")
                 assert_posting_date_open(day)
-                amount = quantize_half_up(lot.unit_cost * Decimal(quantity), 2)
+                from goods_in_transit.valuation import allocate_transit_base_value
+                try:
+                    amount = allocate_transit_base_value(lot, quantity)
+                except ValueError as exc:
+                    raise PurchaseValidationError(str(exc)) from exc
                 payable = Account.objects.get(code=PAYABLE_ACCOUNT)
                 transit_account = Account.objects.get(code="1430")
                 journal = post_journal(
