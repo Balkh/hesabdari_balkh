@@ -126,6 +126,38 @@ class InventoryFixture:
 
 
 class FoundationTests(InventoryFixture, TestCase):
+    def test_transfer_cannot_consume_receipt_from_future_date(self):
+        """Unacknowledged ordinary transfer cannot use future physical stock."""
+        self._map()
+        destination = create_warehouse(name="Historical destination", user=self.user)
+        self._map(destination)
+        self._receive(quantity=5, unit_cost="100")
+        before = (StockMovement.objects.count(), JournalEntry.objects.count())
+        with self.assertRaises(InventoryValidationError):
+            transfer_stock(
+                product=self.product, source_warehouse=self.warehouse,
+                destination_warehouse=destination, quantity=1,
+                movement_date=date(2026, 1, 14), reference="HISTORICAL-TRANSFER",
+                description="No future stock consumption", user=self.user,
+                idempotency_key="historical-transfer",
+            )
+        self.assertEqual((StockMovement.objects.count(), JournalEntry.objects.count()), before)
+        self.assertEqual(stock_for(self.product, self.warehouse), 5)
+        self.assertEqual(stock_for(self.product, destination), 0)
+
+    def test_ordinary_issue_cannot_consume_receipt_from_future_date(self):
+        """Manual negative-stock policy is not authorized by an ordinary issue."""
+        self._receive(quantity=5, unit_cost="100")
+        before = StockMovement.objects.count()
+        with self.assertRaises(InventoryValidationError):
+            issue_stock(
+                product=self.product, warehouse=self.warehouse, quantity=1,
+                movement_date=date(2026, 1, 14), reference="HISTORICAL-ISSUE",
+                user=self.user, idempotency_key="historical-issue",
+            )
+        self.assertEqual(StockMovement.objects.count(), before)
+        self.assertEqual(stock_for(self.product, self.warehouse), 5)
+
     def test_valid_movement_creation(self):
         movement = self._receive()
         self.assertEqual(movement.movement_type, MovementType.PURCHASE_RECEIPT)
