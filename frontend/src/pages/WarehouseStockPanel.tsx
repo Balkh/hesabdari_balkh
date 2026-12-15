@@ -107,7 +107,7 @@ function StockList({ warehouseId, language }: { warehouseId: number; language: L
           </li>;
         })}
       </ul> : <p>{t.empty}</p>}
-      <StockPager page={query.page} count={result.count} language={language} busy={busy} move={page => load({ ...query, page })} />
+      <WarehousePager page={query.page} count={result.count} language={language} busy={busy} move={page => load({ ...query, page })} />
     </>}
   </div>;
 }
@@ -179,14 +179,14 @@ function MovementHistory({ warehouseId, productId, language }: { warehouseId: nu
           </Fragment>)}</tbody>
         </table>
       </div> : <p>{t.empty}</p>}
-      <StockPager page={query.page} count={result.count} language={language} move={page => load({ ...query, page })} />
+      <WarehousePager page={query.page} count={result.count} language={language} move={page => load({ ...query, page })} />
     </>}
     {transferId !== null && <WarehouseTransferDetails warehouseId={warehouseId} productId={productId}
       movementId={transferId} language={language} onClose={() => setTransferId(null)} />}
   </section>;
 }
 
-function StockPager({ page, count, language, move, busy = false }: {
+export function WarehousePager({ page, count, language, move, busy = false }: {
   page: number; count: number; language: Language; move: (page: number) => void; busy?: boolean;
 }) {
   const t = translations[language];

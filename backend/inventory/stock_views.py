@@ -5,7 +5,7 @@ from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import api_view, authentication_classes, permission_classes
 from rest_framework.response import Response
 
-from core.catalog_api import BoundedPageQuery, BoundedSearchQuery
+from core.catalog_api import BoundedPageQuery, BoundedSearchQuery, bounded_page
 from security.master_visibility import deny_scope
 from security.operation_registry import BINDING_TARGET_WAREHOUSE, OBJECT, OperationSpec, TARGET_URL_KWARG, erp_operations
 from security.permissions import HasErpOperation, IsAuthenticatedForERP, RequireStrictRBAC
@@ -48,12 +48,6 @@ def _require_warehouse_view(request):
         deny_scope(request, "WAREHOUSE_STOCK_SCOPE_REQUIRED")
 
 
-def _page(rows, params):
-    page, size = params["page"], params["page_size"]
-    start = (page - 1) * size
-    return {"page": page, "page_size": size, "count": rows.count(), "results": list(rows[start:start + size])}
-
-
 @erp_operations(GET=OperationSpec(operation_id=STOCK_LIST_OPERATION, permission_key="inventory.movement.view", **_TARGET))
 @api_view(["GET", "HEAD"])
 @authentication_classes([SessionAuthentication])
@@ -76,7 +70,7 @@ def warehouse_stock(request, pk):
     ).annotate(on_hand=Sum("quantity")).order_by("code", "product_id")
     if params["balance"] == "nonzero":
         products = products.exclude(on_hand=0)
-    payload = _page(products, params)
+    payload = bounded_page(products, params)
     may_transfer = (HasErpOperation.allows_projection_for_operation(request, TRANSFER_CREATE_OPERATION)
                     and Warehouse.objects.filter(pk=pk, is_active=True).exists()
                     and transfer_destinations(request, pk).exists())
@@ -108,7 +102,7 @@ def warehouse_movements(request, pk, product_id):
     records = rows.order_by("-movement_date", "-id").values(
         "id", "movement_date", "movement_type", "quantity", "journal_entry_id",
     )
-    payload = _page(records, params)
+    payload = bounded_page(records, params)
     candidates = set()
     for record in payload["results"]:
         journal_id = record.pop("journal_entry_id")

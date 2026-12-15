@@ -1080,9 +1080,28 @@ try {
   await clickText('صدور چک خروج');
   await waitText('چک خروج صادر شد');
   await waitText('قلمی برای صدور چک در این گدام پیدا نشد.');
-  await call('Emulation.clearDeviceMetricsOverride');
   console.log('REAL WAREHOUSE CHECK PASS: scoped Keeper queue, Dari quantity input, check issuance and updated availability.');
+  execFileSync(process.env.ERP_BROWSER_TEST_PY, [process.env.ERP_BROWSER_TRANSIT_SEED]);
+  await waitText('کالای در راه');
+  await evaluate(`document.querySelector('.warehouse-transit-panel > summary').click()`);
+  await waitText('کالای خشک در راه');
+  const lotNumbers = await evaluate(`Array.from(document.querySelectorAll('.warehouse-transit-quantities dd bdi:first-child')).map(item => item.textContent)`);
+  assert.deepEqual(lotNumbers, ['۹', '۴', '۵']);
+  assert.equal(await evaluate(`document.querySelector('.warehouse-transit-list').children.length`), 1);
+  await clickText('رسیدهای محموله');
+  await until(() => evaluate(`document.querySelectorAll('.warehouse-transit-receipts tbody tr').length === 2`), 'both partial receipts');
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.warehouse-transit-receipts tbody tr')).map(row =>
+    Array.from(row.querySelectorAll('td > bdi')).map(cell => cell.textContent))`), [['۳', '۳', '۰'], ['۲', '۲', '۰']]);
+  await until(() => evaluate(`(() => { const receipts = document.querySelector('.warehouse-transit-receipt-table');
+    return document.documentElement.scrollWidth <= innerWidth && receipts.scrollWidth <= receipts.clientWidth; })()`),
+  'transit receipts fit narrow Dari screens');
+  await evaluate(`document.querySelector('.warehouse-transit-list li').scrollIntoView({block:'center'})`);
+  await screenshot('warehouse-transit-dari');
+  await call('Emulation.clearDeviceMetricsOverride');
   await clickText('English');
+  await waitText('Transit dry goods');
+  await waitText('Customer custody');
+  console.log('REAL TRANSIT REGISTER PASS: exact partial receipts, warehouse scope, bilingual labels and quantities.');
   await clickText('Sign out');
   await login('browser-gm');
   await clickText('Warehouses');

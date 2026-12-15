@@ -20,6 +20,7 @@ export ERP_BROWSER_EVIDENCE="$EVIDENCE"
 export ERP_BROWSER_TEST_PY="$PY"
 export ERP_BROWSER_GM_TOTP_FILE="$WORK/browser-gm-totp"
 export ERP_BROWSER_POSTING_SEED="$WORK/browser_posting_seed.py"
+export ERP_BROWSER_TRANSIT_SEED="$WORK/browser_transit_seed.py"
 cat > "$WORK/erp_browser_test_settings.py" <<'PYSETTINGS'
 import os
 from config.settings.test import *
@@ -90,6 +91,45 @@ invoice_id = attach_purchase_evidence(
 )
 approve_purchase_version(purchase.pk, version=version, invoice_id=invoice_id, invoice_check="MATCHED", actor=manager)
 PYPOSTING
+cat > "$ERP_BROWSER_TRANSIT_SEED" <<'PYTRANSIT'
+import os
+from datetime import date
+
+import django
+
+assert os.environ["DJANGO_SETTINGS_MODULE"] == "erp_browser_test_settings"
+django.setup()
+
+from django.contrib.auth import get_user_model
+from currencies.models import Currency
+from goods_in_transit.services import receive_transit
+from parties.services import create_party
+from products.models import Product
+from products.services import create_product
+from purchases.models import PurchaseDeliveryMode
+from purchases.services import create_purchase, post_purchase
+from warehouses.models import Warehouse
+
+original = Product.objects.get(code="BROWSER-ITEM")
+operator = get_user_model().objects.get(username="browser-accountant")
+currency = Currency.objects.get(code="AFN")
+supplier = create_party(name="Browser transit supplier", is_supplier=True, user=operator)
+for code, label, name_fa, warehouse_name in (
+    ("TRANSIT-DRY", "Transit dry goods", "کالای خشک در راه", "Keeper assigned warehouse"),
+    ("TRANSIT-PRIVATE", "Unassigned transit goods", "کالای گدام دیگر", "Restricted warehouse"),
+):
+    warehouse = Warehouse.objects.get(name=warehouse_name)
+    product = create_product(code=code, name=label, name_fa=name_fa, category=original.category,
+                             primary_uom=original.primary_uom, user=operator)
+    purchase = create_purchase(supplier=supplier, warehouse=warehouse, currency=currency, purchase_date=date(2026, 1, 18),
+                               delivery_mode=PurchaseDeliveryMode.IN_TRANSIT, document_number=f"PI-{code}",
+                               lines=[{"product": product, "quantity": 9, "unit_price": "6.50"}], user=operator)
+    post_purchase(purchase=purchase, user=operator)
+    if code == "TRANSIT-DRY":
+        lot = purchase.transit_lots.get()
+        receive_transit(lot=lot, quantity=2, receipt_date=date(2026, 1, 19), user=operator, idempotency_key="trb-a")
+        receive_transit(lot=lot, quantity=3, receipt_date=date(2026, 1, 20), user=operator, idempotency_key="trb-b")
+PYTRANSIT
 cd "$ROOT/backend"
 "$PY" manage.py migrate --no-input > "$EVIDENCE/migrate.log" 2>&1
 "$PY" manage.py shell -c '
@@ -212,6 +252,7 @@ from warehouses.models import Warehouse
 from accounting.models import JournalEntry
 from inventory.models import StockMovement
 from inventory.stock import stock_for
+from goods_in_transit.models import GoodsInTransitLot, TransitReceipt
 from party_ledger.models import PartyLedgerAttribution
 from documents.models import DraftForm
 from purchases.models import Purchase, PurchaseApprovalRevocation, PurchaseCancellation, PurchaseCommercialApproval, PurchaseEvidence, PurchaseEvidenceKind, PurchaseFinancialPosting, PurchaseReviewAssignment, PurchaseReviewReturn, PurchaseStatus
@@ -230,7 +271,7 @@ assert str(product.ref_purchase_price) == "123.4567" and str(product.ref_sales_p
 assert product.is_active and product.category.name == "Browser category" and product.primary_uom.name == "Browser unit"
 warehouse = Warehouse.objects.get(name="Browser warehouse")
 assert warehouse.name_fa == "گدام آزمایشی" and warehouse.is_active
-purchase = Purchase.objects.get(status=PurchaseStatus.POSTED)
+purchase = Purchase.objects.get(status=PurchaseStatus.POSTED, delivery_mode="IMMEDIATE")
 assert purchase.status == PurchaseStatus.POSTED and purchase.supplier.name == "Browser seed"
 assert purchase.submitted_by.username == "browser-gm" and purchase.posted_at and len(purchase.submitted_version) == 64
 assert AuditEvent.objects.filter(entity="Purchase", entity_id=str(purchase.pk), reason="Submitted for review").count() == 1
@@ -389,6 +430,10 @@ assert handover.confirmed_by.username == "browser-gm" and handover.confirmed_at 
 assert AuditEvent.objects.filter(entity="WarehouseCheckHandover", entity_id=str(handover.pk), action="CREATE",
                                  user__username="browser-gm").count() == 1
 assert AuditEvent.objects.filter(entity="Sale", action="POST", user__username="browser-accountant").count() == 1
+lot = GoodsInTransitLot.objects.get(product__code="TRANSIT-DRY")
+assert (lot.original_quantity, lot.remaining_quantity, lot.status) == (9, 4, "OPEN")
+assert list(lot.receipts.values_list("quantity", "company_quantity", "customer_custody_quantity")) == [(2, 2, 0), (3, 3, 0)]
+assert TransitReceipt.objects.count() == 2 and stock_for(lot.product, lot.destination_warehouse) == 5
 assert verify_audit_chain()["valid"]
 print("Browser persistence, exact posting effects and audit integrity: PASS")
 '

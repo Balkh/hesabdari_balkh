@@ -544,8 +544,8 @@ body { margin: 0; background: var(--canvas); }
 .party-ledger-register { overflow-x: auto; font-variant-numeric: tabular-nums; }
 .party-ledger-register .register-cell { overflow-wrap: anywhere; }
 .party-ledger-source-link { display: block; inline-size: fit-content; margin-block-start: .25rem; color: var(--primary-strong); }
-.warehouse-stock-panel { margin-block-start: 1rem; padding-block-start: .8rem; border-block-start: 1px solid var(--border); }
-.warehouse-stock-panel > summary { cursor: pointer; color: var(--primary-strong); font-weight: 740; }
+:is(.warehouse-stock-panel, .warehouse-transit-panel) { margin-block-start: 1rem; padding-block-start: .8rem; border-block-start: 1px solid var(--border); }
+:is(.warehouse-stock-panel, .warehouse-transit-panel) > summary { cursor: pointer; color: var(--primary-strong); font-weight: 740; }
 .warehouse-stock-body { margin-block-start: .85rem; }
 .warehouse-stock-row {
   display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: .65rem; overflow-wrap: anywhere;
@@ -567,6 +567,15 @@ body { margin: 0; background: var(--canvas); }
 .warehouse-transfer-summary dd { margin: .25rem 0 0; font-weight: 600; overflow-wrap: anywhere; }
 .warehouse-transfer-summary dt { color: var(--muted); font-size: .875rem; }
 .warehouse-transfer-detail-wide { grid-column: 1 / -1; }
+.warehouse-transit-heading { display: flex; flex-wrap: wrap; align-items: start; justify-content: space-between; gap: .5rem; }
+.warehouse-transit-heading small { display: block; color: var(--muted); }
+.warehouse-transit-heading span { color: var(--primary-strong); }
+.warehouse-transit-date { margin: 0; color: var(--muted); }
+.warehouse-transit-quantities { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr)); gap: .65rem; margin: 0; }
+.warehouse-transit-quantities > div { padding-block-start: .45rem; border-block-start: 1px solid var(--border); }
+.warehouse-transit-quantities dt { font-size: .875rem; color: var(--muted); }
+.warehouse-transit-quantities dd { margin: .25rem 0 0; font-weight: 650; }
+.warehouse-transit-receipt-table { overflow-x: auto; font-variant-numeric: tabular-nums; }
 @media (max-width: 40rem) {
   .warehouse-stock-row { grid-template-columns: minmax(0, 1fr) auto; }
   .warehouse-stock-actions { grid-column: 1 / -1; }
