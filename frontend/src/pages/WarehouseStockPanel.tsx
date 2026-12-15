@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { Button } from "../components";
 import { translations, type Language } from "../i18n/translations";
 import { warehouseStockLabels } from "../i18n/warehouseStock";
@@ -9,6 +9,7 @@ import {
 } from "../services/warehouseStockApi";
 import { actionsStyle, cellStyle, fieldStyle, gridStyle, stackStyle, tableStyle } from "../theme/sharedStyles";
 import { displayDraftDate } from "./draftForm";
+import { WarehouseTransferDetails } from "./WarehouseTransferDetails";
 import { WarehouseTransferForm } from "./WarehouseTransferForm";
 
 type ReadError = "denied" | "unavailable";
@@ -116,6 +117,7 @@ function MovementHistory({ warehouseId, productId, language }: { warehouseId: nu
   const [query, setQuery] = useState(initialMovements);
   const [result, setResult] = useState<MovementPage | ReadError | null>(null);
   const [dateError, setDateError] = useState(false);
+  const [transferId, setTransferId] = useState<number | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const number = new Intl.NumberFormat(language === "fa" ? "fa-AF" : "en", { signDisplay: "always" });
 
@@ -163,15 +165,24 @@ function MovementHistory({ warehouseId, productId, language }: { warehouseId: nu
       {result.rows.length ? <div className="warehouse-movement-register">
         <table style={tableStyle} aria-label={d.movements}>
           <thead><tr>{[d.day, d.type, d.change].map(label => <th scope="col" style={cellStyle} key={label}>{label}</th>)}</tr></thead>
-          <tbody>{result.rows.map(row => <tr key={row.id}>
-            <td style={cellStyle}><time dateTime={row.movement_date}><bdi>{displayDraftDate(row.movement_date, language)}</bdi></time></td>
-            <td style={cellStyle}>{d[row.movement_type]}</td>
-            <td style={cellStyle}><strong data-movement-quantity={row.quantity}><bdi>{number.format(row.quantity)}</bdi></strong></td>
-          </tr>)}</tbody>
+          <tbody>{result.rows.map(row => <Fragment key={row.id}>
+            <tr className={row.can_view_transfer ? "warehouse-movement-with-action" : undefined}>
+              <td style={cellStyle}><time dateTime={row.movement_date}><bdi>{displayDraftDate(row.movement_date, language)}</bdi></time></td>
+              <td style={cellStyle}>{d[row.movement_type]}</td>
+              <td style={cellStyle}><strong data-movement-quantity={row.quantity}><bdi>{number.format(row.quantity)}</bdi></strong></td>
+            </tr>
+            {row.can_view_transfer && <tr className="warehouse-movement-actions"><td colSpan={3} style={cellStyle}>
+              <Button variant="secondary" aria-haspopup="dialog" onClick={() => setTransferId(row.id)}>
+                {d.transferDetails}
+              </Button>
+            </td></tr>}
+          </Fragment>)}</tbody>
         </table>
       </div> : <p>{t.empty}</p>}
       <StockPager page={query.page} count={result.count} language={language} move={page => load({ ...query, page })} />
     </>}
+    {transferId !== null && <WarehouseTransferDetails warehouseId={warehouseId} productId={productId}
+      movementId={transferId} language={language} onClose={() => setTransferId(null)} />}
   </section>;
 }
 

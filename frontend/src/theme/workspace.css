@@ -558,6 +558,15 @@ body { margin: 0; background: var(--canvas); }
 .warehouse-movement-register { overflow-x: auto; font-variant-numeric: tabular-nums; }
 .warehouse-movement-register th, .warehouse-movement-register td { --table-cell-padding: .5rem; }
 .warehouse-movement-register time, .warehouse-movement-register [data-movement-quantity] { white-space: nowrap; }
+.warehouse-movement-with-action td { --table-cell-border: 0; }
+.warehouse-movement-register .warehouse-movement-actions td { --table-cell-padding: 0 .5rem .5rem; }
+.warehouse-movement-actions .button { padding-inline: .5rem; white-space: nowrap; }
+.warehouse-transfer-detail h3 { margin: 0; }
+.warehouse-transfer-summary { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; margin: 0; }
+.warehouse-transfer-summary > div { border-block-start: 1px solid var(--border); padding-block-start: .625rem; }
+.warehouse-transfer-summary dd { margin: .25rem 0 0; font-weight: 600; overflow-wrap: anywhere; }
+.warehouse-transfer-summary dt { color: var(--muted); font-size: .875rem; }
+.warehouse-transfer-detail-wide { grid-column: 1 / -1; }
 @media (max-width: 40rem) {
   .warehouse-stock-row { grid-template-columns: minmax(0, 1fr) auto; }
   .warehouse-stock-actions { grid-column: 1 / -1; }

@@ -217,6 +217,7 @@ class OperationSpecValidationTests(SimpleTestCase):
             "inventory.movement.warehouse.history",
             "inventory.movement.warehouse.transfer",
             "inventory.movement.warehouse.transfer_destinations",
+            "inventory.movement.warehouse.transfer_detail",
             "products.product.collection.list",
             "products.product.collection.create",
             "products.product.object.retrieve",

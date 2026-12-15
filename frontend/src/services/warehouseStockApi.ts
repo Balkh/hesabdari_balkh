@@ -16,7 +16,12 @@ export type StockItem = {
 export type WarehouseTransferInput = {
   product_id: number; destination_id: number; quantity: number; movement_date: string; reference: string; reason: string;
 };
-type Movement = { id: number; movement_date: string; movement_type: MovementType; quantity: number };
+type Movement = { id: number; movement_date: string; movement_type: MovementType; quantity: number; can_view_transfer: boolean };
+type TransferWarehouse = { id: number; name: string; name_fa: string };
+export type WarehouseTransfer = {
+  source: TransferWarehouse; destination: TransferWarehouse; movement_date: string;
+  quantity: number; reference: string; reason: string;
+};
 export type StockPage<T = StockItem> = { count: number; rows: T[] };
 export type MovementPage = StockPage<Movement>;
 
@@ -60,13 +65,32 @@ export async function getWarehouseMovements(warehouseId: number, productId: numb
     warehouseId, query.page, params, signal);
   if (data.product_id !== productId) invalidResponse();
   const rows = results.map((value): Movement => {
-    const { id, movement_date, movement_type, quantity } = responseRecord(value);
+    const { id, movement_date, movement_type, quantity, can_view_transfer } = responseRecord(value);
     const kind = movementTypes.find(type => type === movement_type);
     if (!positiveId(id) || typeof movement_date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(movement_date) ||
         !kind || typeof quantity !== "number" || !Number.isSafeInteger(quantity) || !quantity) invalidResponse();
-    return { id, movement_date, movement_type: kind, quantity };
+    return { id, movement_date, movement_type: kind, quantity, can_view_transfer: can_view_transfer === true };
   });
   return { count, rows };
+}
+
+function transferWarehouse(value: unknown): TransferWarehouse {
+  const { id, name, name_fa } = responseRecord(value);
+  if (!positiveId(id) || typeof name !== "string" || typeof name_fa !== "string") invalidResponse();
+  return { id, name, name_fa };
+}
+
+export async function getWarehouseTransfer(warehouseId: number, productId: number, movementId: number,
+  signal: AbortSignal): Promise<WarehouseTransfer> {
+  if (!positiveId(productId) || !positiveId(movementId)) invalidResponse();
+  const data = responseRecord(await request(`${stockPath(warehouseId)}${productId}/movements/${movementId}/transfer/`, { signal }));
+  const { movement_date, quantity, reference, reason } = data;
+  const source = transferWarehouse(data.source), destination = transferWarehouse(data.destination);
+  if (data.product_id !== productId || data.movement_id !== movementId || source.id === destination.id ||
+      (source.id !== warehouseId && destination.id !== warehouseId) || typeof movement_date !== "string" ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(movement_date) || !positiveId(quantity) ||
+      typeof reference !== "string" || typeof reason !== "string") invalidResponse();
+  return { source, destination, movement_date, quantity, reference, reason };
 }
 
 export async function getTransferDestinations(warehouseId: number, query: { page: number; page_size: number; q?: string },
