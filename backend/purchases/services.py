@@ -501,6 +501,10 @@ def _post_effects(purchase, actor, idempotency_key, *, approval=None):
     assert_posting_date_open(purchase.purchase_date)
     from inventory.services import resolve_warehouse_account
     if purchase.delivery_mode == PurchaseDeliveryMode.IN_TRANSIT:
+        # Each lot must be receivable through a positive 1430 journal, even
+        # when the invoice as a whole has other, positive-value lines.
+        if purchase.lines.filter(net_total=0, freight_allocated=0).exists():
+            raise PurchaseValidationError("Each Transit line needs a positive value including freight.")
         inventory_account = Account.objects.get(code="1430")
         inventory_description = f"Goods in Transit {purchase.document_number}"
     else:

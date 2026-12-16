@@ -19,6 +19,8 @@ def cumulative_base_amount(*, source, original_quantity, remaining_quantity,
         raise ValueError("Transit source value or posted allocation is inconsistent.")
     consumed_after = original_quantity - remaining_quantity + quantity
     target = quantize_half_up(source * Decimal(consumed_after) / Decimal(original_quantity), 2)
+    if consumed_after < original_quantity and target == source:
+        raise ValueError("Combine Transit units to leave a positive value for the remaining quantity.")
     amount = target - already_allocated
     if amount <= 0:
         # Preserve the positive-journal invariant. Do not fabricate a penny or

@@ -188,6 +188,40 @@ class GoodsInTransitTests(TestCase):
                 self.assertEqual(credits, [Decimal("0.33"), Decimal("0.34"), Decimal("0.33")])
                 self.assertEqual(sum(credits), posted.journal_entry.lines.get(account__code="1430").debit)
 
+    def test_zero_value_transit_line_cannot_leave_an_unreceivable_lot(self):
+        from purchases.services import PurchaseValidationError
+        purchase = self._purchase(
+            document_number="PI-ZERO", currency=self.afn, rate="1",
+            lines=[{"product": self.product, "quantity": 1, "unit_price": "0"},
+                   {"product": self.product, "quantity": 1, "unit_price": "100"}],
+        )
+        with self.assertRaises(PurchaseValidationError):
+            post_purchase(purchase=purchase, user=self.user)
+        purchase.refresh_from_db()
+        self.assertEqual(purchase.status, "DRAFT")
+        self.assertFalse(purchase.transit_lots.exists())
+        self.assertFalse(JournalEntry.objects.exists())
+
+    def test_partial_receipt_cannot_leave_unreceivable_zero_value_remainder(self):
+        purchase = self._purchase(
+            document_number="PI-TINY", currency=self.afn, rate="1",
+            lines=[{"product": self.product, "quantity": 3, "unit_price": "0.0040"}],
+        )
+        post_purchase(purchase=purchase, user=self.user)
+        lot = purchase.transit_lots.get()
+        self.assertEqual(purchase.total, Decimal("0.01"))
+        for qty in (1, 2):
+            with self.subTest(quantity=qty), self.assertRaises(TransitValidationError):
+                receive_transit(lot=lot, receipt_date=self.day, quantity=qty,
+                                user=self.user, idempotency_key="tiny-trip")
+        lot.refresh_from_db()
+        self.assertEqual(lot.remaining_quantity, 3)
+        self.assertFalse(lot.receipts.exists())
+        receipt = receive_transit(lot=lot, receipt_date=self.day, quantity=3,
+                                  user=self.user, idempotency_key="tiny-trip")
+        self.assertEqual(receipt.journal_entry.lines.get(account__code="1430").credit, Decimal("0.01"))
+        self.assertEqual(stock_for(self.product, self.warehouse), 3)
+
     def test_transit_base_value_shared_by_receipts_and_supplier_return(self):
         from purchases.services import post_transit_purchase_return, reverse_purchase_return
         purchase = self._purchase(
