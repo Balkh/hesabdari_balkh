@@ -149,6 +149,45 @@ class GoodsInTransitTests(TestCase):
                 self.assertEqual(sum(credits, Decimal("0.00")), purchase.total,
                                  f"Partition {partition}: source {purchase.total}, receipt credits {credits}")
 
+    def test_transit_cost_reconciles_for_early_midway_and_late_freight(self):
+        from purchases.landed_cost_services import create_landed_cost_draft, post_landed_cost
+        from purchases.models import LandedCostAllocationMethod
+        for timing in (0, 1, 2, 3, "mixed"):
+            with self.subTest(post_after=timing):
+                purchase = self._purchase(
+                    document_number=f"PI-COST-{timing}", currency=self.afn, rate="1",
+                    lines=[{"product": self.product, "quantity": 3, "unit_price": "100"}],
+                )
+                post_purchase(purchase=purchase, user=self.user)
+                line = purchase.lines.get()
+                lot = GoodsInTransitLot.objects.get(purchase_line=line)
+                for step in range(4):
+                    if step == timing or (timing == "mixed" and step == 0):
+                        cost = create_landed_cost_draft(
+                            document_number=f"LC-SPLIT-{timing}", payee=self.supplier,
+                            cost_date=self.day, currency=self.afn, amount="1.00",
+                            exchange_rate="1", rate_date=self.day, category="FREIGHT",
+                            purchase_line_ids=[line.pk], allocation_method=LandedCostAllocationMethod.DIRECT,
+                            user=self.user, idempotency_key=f"split-cost-{timing}",
+                        )
+                        posted = post_landed_cost(cost_document=cost, user=self.user)
+                    if timing == "mixed" and step == 1:
+                        sale = create_sale(
+                            customer=self.customer, sale_date=self.day, currency=self.afn,
+                            channel=SalesChannel.WHOLESALE, payment_mode=PaymentMode.CREDIT,
+                            lines=[{"product": self.product, "unit": self.product.primary_uom,
+                                    "quantity": 1, "unit_price": "120", "transit_lot": lot}],
+                            user=self.user, document_number="SI-COST-MIXED",
+                        )
+                        finalize_sale(sale=sale, user=self.user)
+                    elif step < 3:
+                        receive_transit(lot=lot, quantity=1, receipt_date=self.day,
+                                        user=self.user, idempotency_key=f"trip-{timing}-{step}")
+                credits = [a.journal_entry.lines.get(account__code="1430").credit
+                           for a in posted.valuation_adjustments.order_by("pk")]
+                self.assertEqual(credits, [Decimal("0.33"), Decimal("0.34"), Decimal("0.33")])
+                self.assertEqual(sum(credits), posted.journal_entry.lines.get(account__code="1430").debit)
+
     def test_transit_base_value_shared_by_receipts_and_supplier_return(self):
         from purchases.services import post_transit_purchase_return, reverse_purchase_return
         purchase = self._purchase(
@@ -255,6 +294,19 @@ class GoodsInTransitTests(TestCase):
         self.assertEqual(first.pk, second.pk)
         self.assertEqual(TransitReceipt.objects.filter(lot=lot).count(), 1)
         self.assertEqual(stock_for(self.product, self.warehouse), 25)
+
+    def test_receipt_retry_conflict_and_pre_ownership_date_are_rejected(self):
+        purchase = self._purchase(document_number="PI-RETRY")
+        post_purchase(purchase=purchase, user=self.user)
+        lot = GoodsInTransitLot.objects.get(purchase_line=purchase.lines.get())
+        args = dict(lot=lot, quantity=2, receipt_date=self.day, user=self.user, idempotency_key="trip")
+        receive_transit(**args)
+        for change in ({"quantity": 3}, {"receipt_date": date(2026, 2, 2)},
+                       {"receipt_date": date(2026, 1, 31), "idempotency_key": "prior"}):
+            with self.subTest(change=change), self.assertRaises(TransitValidationError):
+                receive_transit(**{**args, **change})
+        self.assertEqual(lot.receipts.count(), 1)
+        self.assertEqual(stock_for(self.product, self.warehouse), 2)
 
     def test_sale_from_transit_consumes_owned_transit_and_posts_cogs(self):
         purchase = self._purchase(document_number="PI-TRANSIT-SALE-001")

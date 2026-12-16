@@ -11,7 +11,7 @@ from collections import defaultdict
 from decimal import Decimal
 
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Q, Sum
 from django.utils import timezone
 
 from accounting.models import Account, JournalEntry
@@ -509,6 +509,60 @@ def _post_purchase_return_adjustment(*, document, reference, movement,
     )
 
 
+class _TransitCostPool:
+    """Release one cost allocation from 1430 in cents under the lot lock.
+
+    At invoice posting replay existing dispositions from zero. For subsequent
+    trips the lot has already been decremented, so resume from linked credits
+    and the quantity consumed before the new receipt or sale.
+    """
+
+    def __init__(self, allocation, lot, *, new_units=None):
+        self.total = allocation.afn_amount
+        self.units = _good_quantity_for_line(allocation.purchase_line, lot=lot)
+        self.used = 0
+        self.released = Decimal("0.00")
+        if self.units <= 0:
+            raise LandedCostPostingError("Transit cost requires positive good quantity.")
+        if new_units is not None:
+            self.used = self.units - lot.remaining_quantity - new_units
+            if self.used < 0:
+                raise LandedCostPostingError("Transit cost quantities do not reconcile.")
+            if self.used:
+                self.released = self._prior_credits(allocation, lot)
+
+    @staticmethod
+    def _prior_credits(allocation, lot):
+        from sales.models import NegativeCOGSReceiptAllocation
+
+        movements = lot.receipts.exclude(stock_movement_id=None).values_list("stock_movement_id", flat=True)
+        sales = [f"TRANSIT-SALE:{pk}" for pk in lot.sale_allocations.values_list("sale_line_id", flat=True)]
+        links = NegativeCOGSReceiptAllocation.objects.filter(receipt_movement_id__in=movements)
+        resolved = [f"{ref}:NEGATIVE-RECEIPT:{pk}"[:200] for ref, pk in links.values_list(
+            "obligation__movement__reference", "receipt_movement_id")]
+        # One invoice can cover several lots. Never use the document-wide or
+        # account-wide balance as the amount already credited for this line.
+        rows = allocation.cost_document.valuation_adjustments.filter(
+            Q(adjustment_type="TRANSIT_RECEIPT", movement_id__in=movements)
+            | Q(adjustment_type="TRANSIT_SALE", source_reference__in=sales)
+            | Q(adjustment_type="NEGATIVE_COGS_OBLIGATION", source_reference__in=resolved)
+        ).filter(journal_entry__lines__account__code=TRANSIT_ACCOUNT)
+        return rows.aggregate(amount=Sum("journal_entry__lines__credit"))["amount"] or Decimal("0.00")
+
+    def take(self, quantity):
+        if not quantity:
+            return Decimal("0.00")
+        if quantity < 0 or self.used + quantity > self.units:
+            raise LandedCostPostingError("Transit cost exceeds the available good quantity.")
+        self.used += quantity
+        target = _q2(self.total * self.used / self.units)
+        share = target - self.released
+        if share < 0:
+            raise LandedCostPostingError("Prior Transit cost credits exceed the cumulative entitlement.")
+        self.released = target
+        return share
+
+
 @transaction.atomic
 def post_landed_cost(*, cost_document, user=None):
     """Post one landed-cost invoice and all traceable AFN valuation adjustments.
@@ -686,7 +740,8 @@ def post_landed_cost(*, cost_document, user=None):
 
     # Transit allocations: invoice source is Dr 1430. Reclass cost for goods
     # already physically received; sold-in-transit goods go directly to COGS.
-    transit_delta_by_line = {}
+    transit_sale_delta = Decimal("0.00")
+    transit_remaining_delta = Decimal("0.00")
     transit_negative_cogs_delta = Decimal("0.00")
     from goods_in_transit.models import TransitReceipt
     from sales.models import NegativeCOGSReceiptAllocation, SalesReturn, TransitSaleAllocation
@@ -695,8 +750,7 @@ def post_landed_cost(*, cost_document, user=None):
         if line.pk not in transit_lots:
             continue
         lot = transit_lots[line.pk]
-        per_unit = _q4(row.afn_amount / Decimal(_good_quantity_for_line(line, lot=lot)))
-        transit_delta_by_line[line.pk] = per_unit
+        pool = _TransitCostPool(row, lot)
         receipts = list(TransitReceipt.objects.filter(
             lot=lot, company_quantity__gt=0, stock_movement__isnull=False
         ).select_related("stock_movement", "warehouse").order_by("id"))
@@ -716,7 +770,7 @@ def post_landed_cost(*, cost_document, user=None):
                 resolved_by_obligation[link.obligation_id] += link.quantity
         for receipt in receipts:
             remaining_company_qty = receipt.company_quantity - resolved_by_receipt[receipt.pk]
-            value = _q2(per_unit * Decimal(remaining_company_qty))
+            value = pool.take(remaining_company_qty)
             _post_adjustment(
                 document=document, adjustment_type="TRANSIT_RECEIPT",
                 reference=receipt.stock_movement.reference,
@@ -733,7 +787,7 @@ def post_landed_cost(*, cost_document, user=None):
                     obligation_id=obligation_id,
                 ).select_related("obligation", "obligation__movement", "obligation__warehouse")
             )
-            amount = _q2(per_unit * Decimal(resolved_quantity))
+            amount = pool.take(resolved_quantity)
             if amount:
                 reference = f"{link.obligation.movement.reference}:NEGATIVE-RECEIPT:{link.receipt_movement_id}"
                 _post_adjustment(
@@ -746,8 +800,9 @@ def post_landed_cost(*, cost_document, user=None):
                 transit_negative_cogs_delta += amount
         for sale_allocation in TransitSaleAllocation.objects.filter(
             transit_lot=lot
-        ).select_related("sale_line", "cogs_journal"):
-            value = _q2(per_unit * Decimal(sale_allocation.quantity))
+        ).select_related("sale_line", "cogs_journal").order_by("pk"):
+            value = pool.take(sale_allocation.quantity)
+            transit_sale_delta += value
             _post_adjustment(
                 document=document, adjustment_type="TRANSIT_SALE",
                 reference=f"TRANSIT-SALE:{sale_allocation.sale_line_id}",
@@ -756,7 +811,11 @@ def post_landed_cost(*, cost_document, user=None):
                 posting_day=day, actor=actor,
             )
 
-    cogs_delta = transit_negative_cogs_delta
+        if pool.used + lot.remaining_quantity != pool.units:
+            raise LandedCostPostingError("Transit cost dispositions do not reconcile with the lot.")
+        transit_remaining_delta += pool.total - pool.released
+
+    cogs_delta = transit_negative_cogs_delta + transit_sale_delta
     purchase_return_delta = Decimal("0.00")
     inventory_delta = Decimal("0.00")
 
@@ -895,22 +954,6 @@ def post_landed_cost(*, cost_document, user=None):
             before = base_state.get(warehouse_id, [0, Decimal("0")])
             inventory_delta += _q2(pair[1] - before[1])
 
-    # Current landed cost sold directly from Transit is a COGS delta even
-    # though no company StockMovement exists for the sale.
-    transit_sale_delta = sum(
-        (_q2(_q4(row.afn_amount / Decimal(_good_quantity_for_line(row.purchase_line, lot=transit_lots[row.purchase_line_id])))
-             * Decimal(allocation.quantity))
-         for row in allocations if row.purchase_line_id in transit_lots
-         for allocation in TransitSaleAllocation.objects.filter(transit_lot=transit_lots[row.purchase_line_id])),
-        Decimal("0.00"),
-    )
-    cogs_delta += transit_sale_delta
-    transit_remaining_delta = sum(
-        (_q2(_q4(row.afn_amount / Decimal(_good_quantity_for_line(row.purchase_line, lot=transit_lots[row.purchase_line_id])))
-             * Decimal(transit_lots[row.purchase_line_id].remaining_quantity))
-         for row in allocations if row.purchase_line_id in transit_lots),
-        Decimal("0.00"),
-    )
     # Every allocated AFN must reconcile to current assets, COGS, and supplier
     # claims. Cent-level residuals are posted as a visible rounding adjustment.
     distributed = _q2(inventory_delta + transit_remaining_delta + cogs_delta + purchase_return_delta)
@@ -1030,8 +1073,8 @@ def post_transit_receipt_landed_cost_adjustments(*, lot, receipt, user=None):
         cost_document__status=LandedCostStatus.POSTED,
         cost_document__reversal__isnull=True,
     ).select_related("cost_document").order_by("cost_document__cost_date", "id"):
-        per_unit = _q4(allocation.afn_amount / Decimal(_good_quantity_for_line(lot.purchase_line, lot=lot)))
-        amount = _q2(per_unit * Decimal(remaining_company_quantity))
+        pool = _TransitCostPool(allocation, lot, new_units=receipt.company_quantity)
+        amount = pool.take(remaining_company_quantity)
         if amount:
             row = _post_adjustment(
                 document=allocation.cost_document,
@@ -1045,7 +1088,7 @@ def post_transit_receipt_landed_cost_adjustments(*, lot, receipt, user=None):
             if row is not None:
                 created.append(row)
         for link in links:
-            negative_amount = _q2(per_unit * Decimal(link.quantity))
+            negative_amount = pool.take(link.quantity)
             if not negative_amount:
                 continue
             reference = f"{link.obligation.movement.reference}:NEGATIVE-RECEIPT:{receipt.stock_movement_id}"
@@ -1072,8 +1115,8 @@ def post_transit_sale_landed_cost_adjustments(*, lot, sale_allocation, posting_d
         cost_document__status=LandedCostStatus.POSTED,
         cost_document__reversal__isnull=True,
     ).select_related("cost_document").order_by("cost_document__cost_date", "id"):
-        per_unit = _q4(allocation.afn_amount / Decimal(_good_quantity_for_line(lot.purchase_line, lot=lot)))
-        amount = _q2(per_unit * Decimal(sale_allocation.quantity))
+        pool = _TransitCostPool(allocation, lot, new_units=sale_allocation.quantity)
+        amount = pool.take(sale_allocation.quantity)
         if not amount:
             continue
         row = _post_adjustment(

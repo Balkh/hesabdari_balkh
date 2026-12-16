@@ -6,7 +6,7 @@ import hashlib
 from django.db import transaction
 
 from accounting.models import Account
-from accounting.services import post_journal
+from accounting.services import _as_date, post_journal
 from core.idempotency import DuplicateOperationError, idempotent_operation
 from core.models import IdempotencyRecord
 from core.money import quantize_half_up
@@ -245,11 +245,10 @@ def _receive_transit_core(*, lot, quantity, receipt_date, user=None, idempotency
     with idempotent_operation(key=idempotency_key, operation=TRANSIT_RECEIPT_OPERATION) as record:
         with transaction.atomic():
             lot = GoodsInTransitLot.objects.select_for_update().select_related("purchase", "product", "currency", "destination_warehouse").get(pk=lot_id)
-            if expected_warehouse_id is not None:
-                if lot.destination_warehouse_id != expected_warehouse_id:
-                    raise TransitDestinationChanged("The transit lot destination changed.")
-                if not lot.destination_warehouse.is_active or receipt_date < lot.ownership_date:
-                    raise TransitValidationError("Choose an active destination and a receipt date on or after ownership.")
+            if expected_warehouse_id is not None and lot.destination_warehouse_id != expected_warehouse_id:
+                raise TransitDestinationChanged("The transit lot destination changed.")
+            if not lot.destination_warehouse.is_active or receipt_date < lot.ownership_date:
+                raise TransitValidationError("Choose an active destination and a receipt date on or after ownership.")
             if lot.status != TransitLotStatus.OPEN:
                 raise TransitValidationError("Transit lot is not open.")
             if has_unvalued_transit_loss(lot.pk):
@@ -368,6 +367,7 @@ def _receive_transit_core(*, lot, quantity, receipt_date, user=None, idempotency
 
 @transaction.atomic
 def receive_transit(*, lot, quantity, receipt_date, user=None, idempotency_key=None, expected_warehouse_id=None):
+    receipt_date = _as_date(receipt_date, "receipt_date")
     try:
         return _receive_transit_core(
             lot=lot, quantity=quantity, receipt_date=receipt_date, user=user, idempotency_key=idempotency_key,
@@ -375,8 +375,12 @@ def receive_transit(*, lot, quantity, receipt_date, user=None, idempotency_key=N
         )
     except DuplicateOperationError:
         record = IdempotencyRecord.objects.filter(key=idempotency_key).first()
-        if record is not None and (record.response_body or {}).get("receipt_id"):
+        if (record is not None and record.operation == TRANSIT_RECEIPT_OPERATION
+                and (record.response_body or {}).get("receipt_id")):
             receipt = TransitReceipt.objects.get(pk=record.response_body["receipt_id"])
+            if (receipt.lot_id != getattr(lot, "pk", lot) or receipt.quantity != quantity
+                    or receipt.receipt_date != receipt_date or receipt.created_by_id != getattr(user, "pk", None)):
+                raise TransitValidationError("This key was used for a different Transit receipt.")
             if expected_warehouse_id is not None and receipt.warehouse_id != expected_warehouse_id:
                 raise TransitDestinationChanged("The receipt belongs to another warehouse.")
             return receipt
