@@ -37,6 +37,19 @@ class TransitLossReversalTests(TransitLossValuationTests):
         )
         return purchase, lot, event
 
+    def test_backdated_issue_cannot_use_future_receipt_after_loss_valuation(self):
+        from inventory.services import InventoryValidationError, issue_stock, receive_stock
+        from inventory.stock import stock_for
+
+        self._posted_loss("HISTORY")
+        receive_stock(product=self.product, warehouse=self.warehouse, quantity=1,
+                      unit_cost="500", currency=self.afn, movement_date=date(2026, 2, 6),
+                      reference="AFTER-LOSS", user=self.user)
+        with self.assertRaises(InventoryValidationError):
+            issue_stock(product=self.product, warehouse=self.warehouse, quantity=1,
+                        movement_date=date(2026, 2, 5), reference="BEFORE-RECEIPT", user=self.user)
+        self.assertEqual(stock_for(self.product, self.warehouse), 99)
+
     def test_reversal_restores_balances_lot_and_original_history(self):
         purchase, lot, event = self._posted_loss()
         self.assertEqual(self._balance("1430"), Decimal("0.00"))

@@ -57,17 +57,21 @@ def valuation_for(product, warehouse, *, as_of=None):
 
     if as_of is not None:
         from purchases.models import LandedCostAllocation, LandedCostStatus
-        from goods_in_transit.models import TransitLossEvent
+        from goods_in_transit.models import TransitLossEvent, TransitLossValuationStatus
         # The current landed-cost replay does not expose effective historical
         # layers. Fail closed for a date whose valuation would require them.
         active_layers = LandedCostAllocation.objects.filter(
             purchase_line__product=product, cost_document__status=LandedCostStatus.POSTED,
             cost_document__reversal__isnull=True,
         )
+        losses = TransitLossEvent.objects.filter(lot__product=product)
         later_movements = StockMovement.objects.filter(product=product, movement_date__gt=as_of).exists()
         if (active_layers.filter(cost_document__cost_date__gt=as_of).exists()
-                or (later_movements and active_layers.exists())
-                or TransitLossEvent.objects.filter(lot__product=product, loss_date__gt=as_of).exists()):
+                or (later_movements and (
+                    active_layers.exists() or losses.filter(valuation_status=TransitLossValuationStatus.POSTED).exists()
+                ))
+                or losses.filter(loss_date__gt=as_of).exists()
+                or losses.filter(valuation_reversal__reversal_date__gt=as_of).exists()):
             raise HistoricalValuationError("Historical landed-cost/loss replay is required before posting.")
     layered = effective_valuation_for_product_warehouse(product, warehouse)
     if layered is not None:
