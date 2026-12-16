@@ -7,7 +7,7 @@ from django.utils import timezone
 from accounting.models import Account
 from accounting.services import _as_date, post_journal, reverse_journal
 from core.dates import gregorian_to_jalali
-from core.idempotency import DuplicateOperationError, IdempotencyRecord, idempotent_operation
+from core.idempotency import DuplicateOperationError, IdempotencyRecord, bounded_reference, idempotent_operation
 from core.money import normalize_rate, quantize_half_up
 from currencies.models import Currency
 from documents.services import next_document_number
@@ -69,7 +69,7 @@ def _amount(value):
         amount = quantize_half_up(Decimal(str(value)), 2)
     except (InvalidOperation, TypeError, ValueError, ArithmeticError) as exc:
         raise PaymentValidationError("Amount must be a valid positive number.") from exc
-    if amount <= 0:
+    if not amount.is_finite() or amount <= 0:
         raise PaymentValidationError("Amount must be greater than zero.")
     return amount
 
@@ -178,7 +178,7 @@ def create_payment(*, party, payment_date, currency, amount, purpose=PaymentPurp
                             {"account": obligation, "credit": amount, "description": "Customer payment", "reference": reference or document_number},
                         ], source_type="PAYMENT", source_id=document_number,
                         currency=currency, rate=rate, rate_date=rate_date,
-                        created_by=actor, idempotency_key=f"{idempotency_key}:journal",
+                        created_by=actor, idempotency_key=bounded_reference(f"{idempotency_key}:journal"),
                         allow_unvalued_foreign=allow_unvalued_foreign,
                     )
                     if credit_account_code is None:
@@ -239,6 +239,8 @@ def reverse_payment(payment, *, reason, user=None):
     if CustomerAllocation.objects.filter(payment=payment, reversal__isnull=True).exists():
         raise PaymentValidationError("Reverse active allocations before reversing the payment.")
     reversal = reverse_journal(payment.journal_entry, reason, actor)
+    attribute_journal_line(reversal.lines.get(account__code=PURPOSE_ACCOUNTS[payment.purpose]),
+                           party=payment.party, user=actor)
     return reversal
 
 
@@ -249,36 +251,39 @@ CROSS_CURRENCY_REVERSAL_OPERATION = "payment.cross_currency_settlement.reverse"
 
 def _rate_8(value):
     try:
-        rate_value = Decimal(str(value)).quantize(Decimal("0.00000001"))
+        rate_value = quantize_half_up(Decimal(str(value)), 8)
     except (InvalidOperation, TypeError, ValueError, ArithmeticError) as exc:
         raise PaymentValidationError("Settlement rate must be a valid positive number.") from exc
-    if rate_value <= 0:
+    if not rate_value.is_finite() or rate_value <= 0:
         raise PaymentValidationError("Settlement rate must be greater than zero.")
     return rate_value
 
 
 def _ccs_amount(value, field):
     try:
-        amount = Decimal(str(value)).quantize(Decimal("0.01"))
+        amount = quantize_half_up(Decimal(str(value)), 2)
     except (InvalidOperation, TypeError, ValueError, ArithmeticError) as exc:
         raise PaymentValidationError(f"{field} must be a valid positive number.") from exc
-    if amount <= 0:
+    if not amount.is_finite() or amount <= 0:
         raise PaymentValidationError(f"{field} must be greater than zero.")
     return amount
 
 
-def _ccs_retry(key, fingerprint):
+def _ccs_retry(key, fingerprint, actor):
     record = IdempotencyRecord.objects.get(key=key)
     stored = record.response_body or {}
-    if stored.get("fingerprint") != fingerprint:
+    if record.operation != CROSS_CURRENCY_OPERATION or stored.get("fingerprint") != fingerprint:
         raise PaymentValidationError("This idempotency key was used for a different settlement.")
     settlement_id = stored.get("settlement_id")
     if not settlement_id:
         raise DuplicateOperationError("Original settlement is still in progress; retry.")
-    return CrossCurrencySettlement.objects.select_related(
+    settlement = CrossCurrencySettlement.objects.select_related(
         "payment", "party", "debt_currency", "payment_currency",
         "cash_journal", "receivable_journal",
     ).get(pk=settlement_id)
+    if settlement.cash_journal.created_by_id != getattr(actor, "pk", None):
+        raise PaymentValidationError("This settlement belongs to a different user.")
+    return settlement
 
 
 @transaction.atomic
@@ -298,7 +303,10 @@ def create_cross_currency_settlement(*, party, payment_date, payment_currency,
     payment_amount = _ccs_amount(payment_amount, "payment_amount")
     debt_amount = _ccs_amount(debt_amount, "debt_amount")
     rate = _rate_8(agreed_rate)
-    expected_payment = (debt_amount * rate).quantize(Decimal("0.01"))
+    try:
+        expected_payment = quantize_half_up(debt_amount * rate, 2)
+    except ArithmeticError as exc:
+        raise PaymentValidationError("The converted payment exceeds monetary precision.") from exc
     if expected_payment != payment_amount:
         raise PaymentValidationError(
             "payment_amount must equal debt_amount multiplied by agreed_rate, rounded to 2 decimals."
@@ -318,7 +326,7 @@ def create_cross_currency_settlement(*, party, payment_date, payment_currency,
                     description=description, reference=reference, user=actor,
                     document_number=document_number,
                     rate=None, rate_date=None,
-                    idempotency_key=f"{idempotency_key}:payment",
+                    idempotency_key=bounded_reference(f"{idempotency_key}:payment"),
                     credit_account_code=CROSS_CURRENCY_CLEARING_ACCOUNT,
                     allow_unvalued_foreign=True,
                 )
@@ -335,10 +343,10 @@ def create_cross_currency_settlement(*, party, payment_date, payment_currency,
                         {"account": receivable, "credit": debt_amount, "description": "Customer receivable settlement", "reference": payment.document_number},
                     ],
                     source_type="CROSS_CURRENCY_SETTLEMENT",
-                    source_id=idempotency_key,
+                    source_id=bounded_reference(idempotency_key, limit=80),
                     currency=debt_currency,
                     rate=None, rate_date=None, created_by=actor,
-                    idempotency_key=f"{idempotency_key}:receivable",
+                    idempotency_key=bounded_reference(f"{idempotency_key}:receivable"),
                     allow_unvalued_foreign=True,
                 )
                 attribute_journal_line(
@@ -371,7 +379,7 @@ def create_cross_currency_settlement(*, party, payment_date, payment_currency,
                 return settlement
     except DuplicateOperationError:
         if IdempotencyRecord.objects.filter(key=idempotency_key).exists():
-            return _ccs_retry(idempotency_key, fingerprint)
+            return _ccs_retry(idempotency_key, fingerprint, actor)
         raise
 
 
@@ -385,21 +393,33 @@ def reverse_cross_currency_settlement(settlement, *, reason, user=None, idempote
         raise PaymentValidationError("A valid idempotency key is required.")
     settlement_id = getattr(settlement, "pk", settlement)
     try:
-        settlement = CrossCurrencySettlement.objects.select_for_update().select_related(
+        # Match allocate_payment's lock order before checking either journal.
+        payment_id = CrossCurrencySettlement.objects.values_list("payment_id", flat=True).get(pk=settlement_id)
+        Payment.objects.select_for_update().get(pk=payment_id)
+        settlement = CrossCurrencySettlement.objects.select_for_update(of=("self",)).select_related(
             "payment", "cash_journal", "receivable_journal", "party"
         ).get(pk=settlement_id)
     except CrossCurrencySettlement.DoesNotExist as exc:
         raise PaymentValidationError("Cross-currency settlement does not exist.") from exc
-    if settlement.status == CrossCurrencySettlementStatus.REVERSED:
-        raise PaymentValidationError("Cross-currency settlement has already been reversed.")
-    if CustomerAllocation.objects.filter(settlement=settlement).exclude(reversal__isnull=False).exists():
-        raise PaymentValidationError("Reverse active customer allocations before reversing the settlement.")
     fingerprint = f"{settlement.pk}|{reason.strip()}"
+    if settlement.status == CrossCurrencySettlementStatus.REVERSED:
+        record = IdempotencyRecord.objects.filter(
+            key=idempotency_key, operation=CROSS_CURRENCY_REVERSAL_OPERATION,
+        ).first()
+        if record and (record.response_body or {}).get("fingerprint") == fingerprint:
+            return settlement
+        raise PaymentValidationError("Cross-currency settlement has already been reversed.")
+    if CustomerAllocation.objects.filter(payment_id=payment_id, reversal__isnull=True).exists():
+        raise PaymentValidationError("Reverse active customer allocations before reversing the settlement.")
     try:
         with idempotent_operation(key=idempotency_key, operation=CROSS_CURRENCY_REVERSAL_OPERATION) as record:
             with transaction.atomic():
                 cash_reversal = reverse_journal(settlement.cash_journal, reason.strip(), actor, _allow_cross_currency_settlement=True)
                 receivable_reversal = reverse_journal(settlement.receivable_journal, reason.strip(), actor, _allow_cross_currency_settlement=True)
+                attribute_journal_line(
+                    receivable_reversal.lines.get(account__code=PURPOSE_ACCOUNTS[PaymentPurpose.RECEIVABLE]),
+                    party=settlement.party, user=actor,
+                )
                 CrossCurrencySettlement.objects.filter(pk=settlement.pk).update(status=CrossCurrencySettlementStatus.REVERSED)
                 settlement.status = CrossCurrencySettlementStatus.REVERSED
                 record.response_body = {"settlement_id": settlement.pk,
@@ -418,7 +438,6 @@ def reverse_cross_currency_settlement(settlement, *, reason, user=None, idempote
                 )
                 return settlement
     except DuplicateOperationError:
-        record = IdempotencyRecord.objects.filter(key=idempotency_key).first()
-        if record is not None and (record.response_body or {}).get("fingerprint") == fingerprint:
-            return CrossCurrencySettlement.objects.get(pk=settlement.pk)
+        if IdempotencyRecord.objects.filter(key=idempotency_key).exists():
+            raise PaymentValidationError("This key was already used for another reversal.") from None
         raise

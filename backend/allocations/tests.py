@@ -277,3 +277,62 @@ def test_cross_currency_allocation_rejects_over_invoice_amount(master_data):
             payment=settlement.payment, sale=sale, amount=Decimal("4000.00"),
             settlement=settlement, user=user, idempotency_key="alloc-ccs-2",
         )
+
+
+def _split_settlement(master_data, rate="70.33333333", amount="211.00"):
+    from payments.services import create_cross_currency_settlement
+
+    user, afn, usd, customer, _ = master_data
+    return create_cross_currency_settlement(
+        party=customer, payment_date=date(2026, 9, 28), payment_currency=afn,
+        payment_amount=amount, debt_currency=usd, debt_amount="3.00",
+        agreed_rate=rate, user=user, idempotency_key="split-fx",
+    )
+
+
+@pytest.mark.parametrize("rate,total,parts", [
+    ("70.33333333", "211.00", ["70.33", "70.34", "70.33"]),
+    ("70.66666667", "212.00", ["70.67", "70.66", "70.67"]),
+])
+def test_split_fx_settlement_conserves_both_currencies_after_reallocation(master_data, rate, total, parts):
+    user, _, usd, customer, product = master_data
+    settlement = _split_settlement(master_data, rate, total)
+    sale = make_sale(user, customer, usd, product, total=Decimal("3"))
+    args = dict(payment=settlement.payment, settlement=settlement, sale=sale, amount=1, user=user)
+    rows = [allocate_payment(**args, idempotency_key=f"leg-{n}") for n in range(3)]
+    assert [row.payment_amount for row in rows] == list(map(Decimal, parts))
+    assert invoice_outstanding(sale) == payment_available(settlement.payment) == 0
+    reverse_allocation(rows[1], reason="Correction", user=user, idempotency_key="undo-middle")
+    assert payment_available(settlement.payment) == Decimal(parts[1])
+    replacement = allocate_payment(**args, idempotency_key="replace-middle")
+    assert replacement.payment_amount == Decimal(parts[1])
+    assert invoice_outstanding(sale) == payment_available(settlement.payment) == 0
+    assert allocate_payment(**args, idempotency_key="replace-middle").pk == replacement.pk
+    with pytest.raises(AllocationValidationError):
+        allocate_payment(**{**args, "settlement": None}, idempotency_key="replace-middle")
+
+
+def test_fx_cash_leg_cannot_be_spent_as_an_unrelated_same_currency_payment(master_data):
+    user, afn, _, customer, product = master_data
+    settlement = _split_settlement(master_data)
+    sale = make_sale(user, customer, afn, product)
+    with pytest.raises(AllocationValidationError):
+        allocate_payment(payment=settlement.payment, sale=sale, amount=10, user=user,
+                         idempotency_key="bypass")
+    assert invoice_outstanding(sale) == sale.total
+    assert payment_available(settlement.payment) == settlement.payment_amount
+
+
+def test_reversed_payment_and_allocation_offset_customer_ledger(master_data):
+    from party_ledger.ledger import party_balance
+    from payments.services import reverse_payment
+    user, afn, _, customer, product = master_data
+    sale = make_sale(user, customer, afn, product)
+    payment = make_payment(user, customer, afn, 110)
+    allocation = allocate_payment(payment=payment, sale=sale, amount=110, user=user,
+                                  idempotency_key="apply-with-excess")
+    reverse_allocation(allocation, reason="Correction", user=user, idempotency_key="undo-excess")
+    reverse_payment(payment, reason="Correction", user=user)
+    assert party_balance(customer, currency=afn, balance_type="CUSTOMER_CREDIT")["balance"] == 0
+    assert party_balance(customer, currency=afn, balance_type="RECEIVABLE")["balance"] == invoice_outstanding(sale)
+    assert payment_available(payment) == 0

@@ -642,12 +642,14 @@ def reverse_refund(refund, *, reason, user=None):
         if cross is not None:
             if cross.status != CrossCurrencyRefundStatus.POSTED:
                 raise ReturnValidationError("Cross-currency Refund is already reversed")
-            reverse_journal(cross.entitlement_journal, reason, actor, _allow_cross_currency_refund=True)
+            credit_reversal = reverse_journal(cross.entitlement_journal, reason, actor, _allow_cross_currency_refund=True)
             reverse_journal(cross.cash_journal, reason, actor, _allow_cross_currency_refund=True)
             CrossCurrencyRefund.objects.filter(pk=cross.pk).update(status=CrossCurrencyRefundStatus.REVERSED)
             cross.status = CrossCurrencyRefundStatus.REVERSED
         else:
-            reverse_journal(obj.journal_entry, reason, actor)
+            credit_reversal = reverse_journal(obj.journal_entry, reason, actor)
+        attribute_journal_line(credit_reversal.lines.get(account__code=CUSTOMER_CREDIT_ACCOUNT),
+                               party=obj.sales_return.sale.customer, user=actor)
         Refund.objects.filter(pk=obj.pk).update(status=RefundStatus.REVERSED)
         obj.status = RefundStatus.REVERSED
         record_audit_event(
@@ -755,6 +757,8 @@ def reverse_sales_return(sales_return, *, reversal_date, reason, user=None,
         entitlement_reversal = reverse_journal(
             ret.entitlement_journal, reason, actor
         )
+        for line in entitlement_reversal.lines.filter(account__code__in=(RECEIVABLE_ACCOUNT, CUSTOMER_CREDIT_ACCOUNT)):
+            attribute_journal_line(line, party=ret.sale.customer, user=actor)
         cogs_reversal = reverse_journal(ret.cogs_journal, reason, actor)
 
         reversal = SalesReturnReversal.objects.create(

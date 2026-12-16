@@ -17,6 +17,7 @@ from currencies.models import Currency
 from inventory.services import InventoryValidationError, assign_warehouse_account, issue_stock, receive_stock
 from inventory.stock import stock_for
 from parties.services import create_party
+from party_ledger.ledger import party_balance
 from products.services import create_product
 from uom.services import create_uom
 from warehouses.services import create_warehouse
@@ -247,6 +248,7 @@ class Phase11WorkflowTests(TestCase):
         reverse_payment(payment, reason="Released")
         reverse_sales_return(returned, reversal_date=self.day, reason="Correction")
         self.assertEqual(invoice_outstanding(sale), 1000)
+        self.assertEqual(party_balance(self.customer, currency=self.afn, balance_type="RECEIVABLE")["balance"], 1000)
 
     def test_return_refund_and_reversal_cannot_predate_their_source(self):
         _, line = self.make_sale(currency=self.afn, payment_mode=PaymentMode.CASH,
@@ -385,6 +387,7 @@ class Phase11WorkflowTests(TestCase):
             )
         reversed_refund = reverse_refund(refund, reason="Refund correction")
         self.assertEqual(reversed_refund.status, RefundStatus.REVERSED)
+        self.assertEqual(party_balance(self.customer, currency=self.usd, balance_type="CUSTOMER_CREDIT")["balance"], 200)
         reversal = reverse_sales_return(
             returned, reversal_date=self.day, reason="Return correction",
             document_number="P11-SRV-1", idempotency_key="p11-srv-1",
@@ -392,6 +395,7 @@ class Phase11WorkflowTests(TestCase):
         returned.refresh_from_db()
         self.assertEqual(returned.status, SalesReturnStatus.REVERSED)
         self.assertEqual(reversal.sales_return_id, returned.pk)
+        self.assertEqual(party_balance(self.customer, currency=self.usd, balance_type="CUSTOMER_CREDIT")["balance"], 0)
         self.assertEqual(stock_for(self.product, self.warehouse), 10)
 
 
