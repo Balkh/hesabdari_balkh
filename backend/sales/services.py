@@ -98,13 +98,19 @@ def _customer(ref):
     return party
 
 
+def _validate_sale_unit(product, unit):
+    if not unit.is_active or unit.pk not in (product.primary_uom_id, product.secondary_uom_id):
+        raise SalesValidationError("Choose an active unit assigned to the sale product.")
+
+
 def _line_rows(lines):
     rows = []
     from goods_in_transit.models import GoodsInTransitLot
     for row in lines:
         try:
-            product = resolve_product(row["product"])
-            unit = row["unit"] if isinstance(row["unit"], UnitOfMeasure) else UnitOfMeasure.objects.get(pk=row["unit"])
+            product = resolve_product(getattr(row["product"], "pk", row["product"]))
+            unit = UnitOfMeasure.objects.get(pk=getattr(row["unit"], "pk", row["unit"]))
+            _validate_sale_unit(product, unit)
             warehouse = row.get("warehouse")
             transit_lot_ref = row.get("transit_lot")
             transit_lot = None
@@ -506,6 +512,8 @@ def _finalize_sale(*, sale, user, allocations, approval=None, idempotency_key=No
             raise SaleReviewConflict("The approval or sale version changed.")
         before = _sale_audit_snapshot(sale)
         assert_posting_date_open(sale.sale_date)
+        for line in sale.lines.select_related("product", "unit"):
+            _validate_sale_unit(line.product, line.unit)
         revenue = Account.objects.get(code=REVENUE_ACCOUNTS[sale.channel])
         debit = Account.objects.get(code=CASH_ACCOUNT if sale.payment_mode == PaymentMode.CASH else RECEIVABLE_ACCOUNT)
         journal = post_journal(

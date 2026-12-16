@@ -143,17 +143,7 @@ def _remaining_invoice_receivable(sale):
     """
     from allocations.services import invoice_outstanding
 
-    outstanding = invoice_outstanding(sale)
-    prior = SalesReturn.objects.filter(
-        sale=sale, status=SalesReturnStatus.POSTED
-    ).aggregate(
-        entitlement=Sum("entitlement_amount"),
-        refundable=Sum("refundable_amount"),
-    )
-    prior_entitlement = prior["entitlement"] or Decimal("0.00")
-    prior_refundable = prior["refundable"] or Decimal("0.00")
-    prior_receivable_reduction = prior_entitlement - prior_refundable
-    return max(quantize_half_up(outstanding - prior_receivable_reduction, 2), Decimal("0.00"))
+    return invoice_outstanding(sale)
 
 
 def _remaining_line_entitlement(sale_line):
@@ -256,6 +246,8 @@ def create_sales_return(*, sale_line, warehouse, quantity, return_date,
         sale = line.sale
         if sale.status != SaleStatus.FINALIZED:
             raise ReturnValidationError("Only finalized Sales can be returned")
+        if day < sale.sale_date:
+            raise ReturnValidationError("A return cannot predate the sale")
         assert_posting_date_open(day)
 
         if idempotency_key:
@@ -511,6 +503,8 @@ def create_refund(*, sales_return, refund_date, refund_currency, entitlement_amo
         ).get(pk=getattr(sales_return, "pk", sales_return))
         if ret.status != SalesReturnStatus.POSTED:
             raise ReturnValidationError("Only a posted Sales Return can be refunded")
+        if day < ret.return_date:
+            raise ReturnValidationError("A refund cannot predate the return")
         assert_posting_date_open(day)
         entitlement_currency = ret.entitlement_currency
         refund_currency = _currency(refund_currency)
@@ -723,6 +717,8 @@ def reverse_sales_return(sales_return, *, reversal_date, reason, user=None,
                         "Transit return reversal is blocked because this lot has confirmed loss without "
                         "a posted purchase-wide loss valuation replay."
                     )
+        if day < ret.return_date:
+            raise ReturnValidationError("A reversal cannot predate the return")
         if ret.refunds.filter(status=RefundStatus.POSTED).exists():
             raise ReturnValidationError(
                 "Reverse all posted Refunds before reversing the Sales Return"

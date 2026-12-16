@@ -1,7 +1,7 @@
 import hashlib
 import json
 from datetime import date as date_class
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.utils import timezone
@@ -152,6 +152,17 @@ def _resolve_idempotent_retry(key, fingerprint):
         raise DuplicateOperationError("Original submission is still in progress; retry") from None
 
 
+def _journal_amount(value):
+    # Each stored line must be representable at the same precision as the header.
+    try:
+        amount = Decimal(str(value))
+        if amount.is_finite() and amount == quantize_half_up(amount, 2):
+            return amount
+    except (InvalidOperation, ValueError, TypeError):
+        pass
+    raise JournalValidationError("Journal amounts must be finite with at most two decimal places")
+
+
 def post_journal(*, number, posting_date, description, lines, source_type="", source_id="",
                  currency=None, rate=None, rate_date=None, created_by=None, idempotency_key=None,
                  allow_unvalued_foreign=False):
@@ -170,10 +181,11 @@ def post_journal(*, number, posting_date, description, lines, source_type="", so
     original entry instead of posting again, and key reuse for a different
     operation is rejected.
     """
+    lines = list(lines or ())
     if not lines:
         raise JournalValidationError("A journal entry requires at least one line")
-    debit_total = sum((Decimal(str(line.get("debit", 0))) for line in lines), Decimal("0"))
-    credit_total = sum((Decimal(str(line.get("credit", 0))) for line in lines), Decimal("0"))
+    debit_total = sum((_journal_amount(line.get("debit", 0)) for line in lines), Decimal("0"))
+    credit_total = sum((_journal_amount(line.get("credit", 0)) for line in lines), Decimal("0"))
     if debit_total != credit_total:
         raise JournalValidationError("Total debit must equal total credit")
     if debit_total <= 0:

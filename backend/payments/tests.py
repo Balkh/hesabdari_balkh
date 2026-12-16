@@ -85,6 +85,17 @@ def test_closed_period_rejects_payment(setup_payment):
     assert Payment.objects.count() == 0
 
 
+def test_automatic_payment_number_survives_retry(setup_payment):
+    user, afn, customer = setup_payment
+    kwargs = dict(party=customer, payment_date=date(2026, 9, 28), currency=afn,
+                  amount=300, user=user, idempotency_key="payment-auto")
+    payment = create_payment(**kwargs)
+    assert create_payment(**kwargs).pk == payment.pk
+    assert Payment.objects.count() == 1
+    with pytest.raises(PaymentValidationError):
+        create_payment(**{**kwargs, "amount": 301})
+
+
 def test_idempotent_retry_returns_same_payment(setup_payment):
     user, afn, customer = setup_payment
     kwargs = dict(party=customer, payment_date=date(2026, 9, 28), currency=afn, amount=300,

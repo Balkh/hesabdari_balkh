@@ -17,7 +17,7 @@ from security.models import AuditAction
 from security.services import record_audit_event
 
 from payments.models import Payment, PaymentPurpose, CrossCurrencySettlement, CrossCurrencySettlementStatus
-from sales.models import PaymentMode, Sale, SaleStatus
+from sales.models import PaymentMode, Sale, SaleStatus, SalesReturn, SalesReturnStatus
 
 from .models import CustomerAllocation, CustomerAllocationReversal
 
@@ -89,7 +89,13 @@ def invoice_outstanding(sale):
     """Invoice outstanding in the invoice currency; cash Sales are always settled."""
     if sale.payment_mode == PaymentMode.CASH:
         return Decimal("0.00")
-    return quantize_half_up(sale.total - invoice_allocated(sale), 2)
+    # The refundable portion went to customer credit, not receivables.
+    returns = SalesReturn.objects.filter(sale=sale, status=SalesReturnStatus.POSTED).aggregate(
+        entitlement=models.Sum("entitlement_amount"), refundable=models.Sum("refundable_amount"),
+    )
+    reduction = (returns["entitlement"] or 0) - (returns["refundable"] or 0)
+    outstanding = quantize_half_up(sale.total - invoice_allocated(sale) - reduction, 2)
+    return max(Decimal("0.00"), outstanding)
 
 
 def _assert_same_currency(payment, sale):

@@ -129,11 +129,11 @@ def create_payment(*, party, payment_date, currency, amount, purpose=PaymentPurp
         raise PaymentValidationError("Invalid payment purpose.")
     description = str(description).strip()
     reference = str(reference).strip()
-    if document_number is None:
-        document_number = next_document_number("PMT", int(gregorian_to_jalali(payment_day).split("/")[0]))
-    if not isinstance(document_number, str) or not document_number.strip():
-        raise PaymentValidationError("Document number is required.")
-    document_number = document_number.strip()
+    if document_number is not None:
+        if not isinstance(document_number, str) or not document_number.strip():
+            raise PaymentValidationError("Document number is required.")
+        document_number = document_number.strip()
+    year = int(gregorian_to_jalali(payment_day).split("/")[0])
     cash = Account.objects.get(code=CASH_ACCOUNT)
     if credit_account_code is not None:
         if purpose != PaymentPurpose.RECEIVABLE:
@@ -146,13 +146,15 @@ def create_payment(*, party, payment_date, currency, amount, purpose=PaymentPurp
 
     fingerprint = _fingerprint(party=party, payment_date=payment_day, currency=currency,
                                amount=amount, purpose=purpose, description=description,
-                               reference=reference, number=document_number)
+                               reference=reference, number=document_number or "")
     if idempotency_key is not None:
         try:
             with idempotent_operation(key=idempotency_key, operation=OPERATION) as record:
                 with transaction.atomic():
+                    # Automatic numbers belong to the reserved operation, not its input.
+                    document_number = document_number or next_document_number("PMT", year)
                     entry = post_journal(
-                        number=next_document_number("JE", int(gregorian_to_jalali(payment_day).split("/")[0])),
+                        number=next_document_number("JE", year),
                         posting_date=payment_day,
                         description=description or f"Customer payment {document_number}",
                         lines=[
@@ -182,8 +184,9 @@ def create_payment(*, party, payment_date, currency, amount, purpose=PaymentPurp
                 return _retry(idempotency_key, fingerprint)
             raise
 
+    document_number = document_number or next_document_number("PMT", year)
     entry = post_journal(
-        number=next_document_number("JE", int(gregorian_to_jalali(payment_day).split("/")[0])),
+        number=next_document_number("JE", year),
         posting_date=payment_day, description=description or f"Customer payment {document_number}",
         lines=[
             {"account": cash, "debit": amount, "description": "Customer cash receipt", "reference": reference or document_number},
@@ -204,18 +207,20 @@ def create_payment(*, party, payment_date, currency, amount, purpose=PaymentPurp
     return payment
 
 
+@transaction.atomic
 def reverse_payment(payment, *, reason, user=None):
     """Reverse the posted payment journal; the original Payment remains immutable."""
     actor = _actor(user)
-    if not isinstance(payment, Payment):
-        try:
-            payment = Payment.objects.select_related("journal_entry").get(pk=payment)
-        except Payment.DoesNotExist as exc:
-            raise PaymentValidationError("Payment does not exist.") from exc
+    try:
+        payment = Payment.objects.select_for_update().get(pk=getattr(payment, "pk", payment))
+    except Payment.DoesNotExist as exc:
+        raise PaymentValidationError("Payment does not exist.") from exc
     if hasattr(payment, "cross_currency_settlement"):
         raise PaymentValidationError(
             "A cross-currency settlement payment must be reversed through the settlement aggregate."
         )
+    if CustomerAllocation.objects.filter(payment=payment, reversal__isnull=True).exists():
+        raise PaymentValidationError("Reverse active allocations before reversing the payment.")
     reversal = reverse_journal(payment.journal_entry, reason, actor)
     return reversal
 
