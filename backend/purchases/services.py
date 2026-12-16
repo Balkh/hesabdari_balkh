@@ -847,6 +847,10 @@ def reverse_purchase_return(purchase_return, *, reason, user=None, idempotency_k
                 elif result.transit_lot_id:
                     from goods_in_transit.models import GoodsInTransitLot, TransitLotStatus
                     lot = GoodsInTransitLot.objects.select_for_update().get(pk=result.transit_lot_id)
+                    if lot.loss_events.exclude(valuation_status="REVERSED").exists():
+                        raise PurchaseValidationError(
+                            "Reverse the dependent Transit loss valuation before restoring supplier-returned goods."
+                        )
                     lot.remaining_quantity += result.quantity
                     lot.status = TransitLotStatus.OPEN
                     lot.save(allow_state_transition=True, update_fields={"remaining_quantity", "status"})

@@ -39,7 +39,7 @@ from .models import GoodsInTransitLot, TransitLossEvent, TransitLossValuationAdj
 from .services import (TransitValidationError, receive_transit, record_transit_loss as record_transit_loss_service, complete_transit_purchase)
 
 
-class TransitLossValuationTests(TestCase):
+class _TransitLossFixture:
     @classmethod
     def setUpTestData(cls):
         seed_chart_of_accounts()
@@ -100,6 +100,9 @@ class TransitLossValuationTests(TestCase):
             idempotency_key=idempotency_key, user=user or self.user,
         )
 
+
+
+class TransitLossValuationTests(_TransitLossFixture, TestCase):
     def test_loss_is_blocked_until_whole_purchase_completion(self):
         purchase = self._purchase("PI-LV-COMPLETE-GATE")
         lot = self._lot(purchase)
@@ -540,3 +543,111 @@ class TransitLossMasterScenarioTests(TransitLossValuationTests):
         self.assertEqual(self._balance("1410"), Decimal("9980.00"))
         self.assertEqual(stock_for(self.product, self.warehouse), 88)
         self._assert_journals_balanced()
+
+
+class TransitLossReconciliationTests(_TransitLossFixture, TestCase):
+    def test_loss_without_freight_changes_next_issue_and_reversal_restores_cost(self):
+        from inventory.stock import avco_for
+        from purchases.landed_cost_posting import reverse_transit_loss_valuation
+
+        lot = self._lot(self._purchase("PI-NO-LC", quantity=5))
+        receive_transit(lot=lot, quantity=4, receipt_date=self.day,
+                        user=self.user, idempotency_key="no-lc-receipt")
+        event = self._record_loss_after_completion(
+            lot=lot, quantity=1, loss_date=date(2026, 2, 3), reason="Lost",
+            idempotency_key="no-lc-loss", user=self.user,
+        )
+        self.assertEqual(avco_for(self.product, self.warehouse), Decimal("125.0000"))
+        reverse_transit_loss_valuation(
+            loss_event=event, reversal_date=date(2026, 2, 4), reason="Incorrect evidence",
+            user=self.user, idempotency_key="no-lc-reversal",
+        )
+        self.assertEqual(avco_for(self.product, self.warehouse), Decimal("100.0000"))
+        self.assertEqual(self._balance("1430"), Decimal("100.00"))
+
+    def test_half_cent_trip_remainder_reconciles_to_actual_invoice_credits(self):
+        from inventory.services import issue_stock
+
+        purchase = create_purchase(
+            supplier=self.supplier, purchase_date=self.day, currency=self.afn, warehouse=self.warehouse,
+            lines=[{"product": self.product, "quantity": 4, "unit_price": "100"}],
+            discount="0.02", delivery_mode=PurchaseDeliveryMode.IN_TRANSIT,
+            user=self.user, document_number="PI-EXACT",
+        )
+        post_purchase(purchase=purchase, user=self.user)
+        lot = self._lot(purchase)
+        receive_transit(lot=lot, quantity=3, receipt_date=self.day,
+                        user=self.user, idempotency_key="fraction-trip")
+        self.assertEqual(self._balance("1430"), Decimal("99.99"))
+        event = self._record_loss_after_completion(
+            lot=lot, quantity=1, loss_date=date(2026, 2, 3), reason="Lost",
+            idempotency_key="fraction-loss", user=self.user,
+        )
+        self.assertEqual(self._balance("1430"), Decimal("0.00"))
+        self.assertEqual(self._balance("1410") + self._balance("5100"), purchase.total)
+        issue = issue_stock(product=self.product, warehouse=self.warehouse, quantity=1,
+                            movement_date=date(2026, 2, 4), reference="AFTER-LOSS", user=self.user)
+        self.assertEqual(issue.unit_cost_afn, event.final_unit_cost_afn)
+
+    def test_foreign_loss_uses_posted_afn_equivalent_for_the_received_share(self):
+        from inventory.stock import avco_for
+
+        usd = Currency.objects.create(code="USD", name="Dollar")
+        purchase = create_purchase(
+            supplier=self.supplier, purchase_date=self.day, currency=usd, warehouse=self.warehouse,
+            lines=[{"product": self.product, "quantity": 4, "unit_price": "100"}],
+            rate="70", rate_date=self.day, discount="0.02", delivery_mode=PurchaseDeliveryMode.IN_TRANSIT,
+            user=self.user, document_number="PI-FX-LOSS",
+        )
+        post_purchase(purchase=purchase, user=self.user)
+        lot = self._lot(purchase)
+        receipt = receive_transit(lot=lot, quantity=3, receipt_date=self.day,
+                                  user=self.user, idempotency_key="fx-trip")
+        event = self._record_loss_after_completion(
+            lot=lot, quantity=1, loss_date=date(2026, 2, 3), reason="Lost",
+            idempotency_key="fx-loss", user=self.user,
+        )
+        self.assertEqual(receipt.journal_entry.afn_total, Decimal("20999.30"))
+        adjustment = event.valuation_adjustments.get().journal_entry
+        self.assertEqual(adjustment.currency_id, self.afn.pk)
+        self.assertEqual(adjustment.lines.get(account__code="1430").credit, Decimal("6999.30"))
+        self.assertEqual(receipt.journal_entry.afn_total + adjustment.afn_total, lot.journal_entry.afn_total)
+        self.assertEqual(avco_for(self.product, self.warehouse), Decimal("9332.8667"))
+
+    def test_posted_loss_preserves_its_freight_and_supplier_return_inputs(self):
+        from purchases.landed_cost_reversal import reverse_landed_cost
+        from purchases.landed_cost_posting import LandedCostPostingError, reverse_transit_loss_valuation
+        from purchases.services import post_transit_purchase_return, reverse_purchase_return, PurchaseValidationError
+
+        purchase = self._purchase("PI-LOCKED-LOSS", quantity=5)
+        lot = self._lot(purchase)
+        returned = post_transit_purchase_return(
+            purchase=purchase, transit_lot=lot, quantity=1, return_date=self.day,
+            reason="Defective", user=self.user, idempotency_key="before-loss",
+        )
+        receive_transit(lot=lot, quantity=3, receipt_date=self.day,
+                        user=self.user, idempotency_key="lock-receipt")
+        freight = create_landed_cost_draft(
+            document_number="LC-LOCK", payee=self.supplier, currency=self.afn, amount="40",
+            cost_date=self.day, exchange_rate="1", rate_date=self.day, category="FREIGHT",
+            purchase_line_ids=[lot.purchase_line_id], user=self.user, idempotency_key="lock-cost",
+        )
+        post_landed_cost(cost_document=freight, user=self.user)
+        event = self._record_loss_after_completion(
+            lot=lot, quantity=1, loss_date=date(2026, 2, 3), reason="Lost",
+            idempotency_key="lock-loss", user=self.user,
+        )
+        count = JournalEntry.objects.count()
+        kwargs = dict(reversal_date=date(2026, 2, 4), reason="Correct inputs", user=self.user)
+        with self.assertRaises(LandedCostPostingError):
+            reverse_landed_cost(cost_document=freight, idempotency_key="undo-cost", **kwargs)
+        with self.assertRaises(PurchaseValidationError):
+            reverse_purchase_return(returned, reason="Correct inputs", user=self.user, idempotency_key="undo-return")
+        self.assertEqual(JournalEntry.objects.count(), count)
+        self.assertEqual(self._balance("1430"), Decimal("0.00"))
+        reverse_transit_loss_valuation(loss_event=event, idempotency_key="undo-loss", **kwargs)
+        reverse_landed_cost(cost_document=freight, idempotency_key="undo-cost", **kwargs)
+        reverse_purchase_return(returned, reason="Correct inputs", user=self.user, idempotency_key="undo-return")
+        lot.refresh_from_db()
+        self.assertEqual(lot.remaining_quantity, 2)
+        self.assertEqual(self._balance("1430"), Decimal("200.00"))

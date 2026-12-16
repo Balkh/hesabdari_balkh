@@ -5,6 +5,7 @@ This is the source-currency allocation boundary (Phase 0 §3.12). The
 loss adjustments remain separate canonical valuation layers. Callers hold
 the existing lot row lock throughout calculation and posting.
 """
+from dataclasses import dataclass
 from decimal import Decimal
 
 from core.money import quantize_half_up
@@ -29,8 +30,16 @@ def cumulative_base_amount(*, source, original_quantity, remaining_quantity,
     return amount
 
 
-def allocate_transit_base_value(lot, quantity):
-    """Use exact invoice line and immutable base journal credits, never global GL balance."""
+@dataclass(frozen=True)
+class TransitBaseEvidence:
+    source: Decimal
+    posted: Decimal
+    posted_afn: Decimal
+    returned_afn: Decimal
+
+
+def transit_base_evidence(lot, *, remaining_quantity):
+    """Read the immutable source and credits before a disposition or loss."""
     from purchases.models import PurchaseReturnStatus
     from accounting.models import JournalStatus
 
@@ -41,17 +50,24 @@ def allocate_transit_base_value(lot, quantity):
     consumed = 0
     posted = Decimal("0.00")
     journal_ids = set()
+    posted_afn = Decimal("0.00")
+    returned_afn = Decimal("0.00")
 
     def include(units, journal):
-        nonlocal consumed, posted
+        nonlocal consumed, posted, posted_afn
         if (units <= 0 or journal is None or journal.pk in journal_ids
                 or journal.currency_id != lot.currency_id
+                or journal.rate != lot.rate or journal.afn_total is None
                 or journal.status != JournalStatus.POSTED):
             raise ValueError("Transit disposition has inconsistent base journal evidence.")
         transit_lines = list(journal.lines.filter(account__code="1430"))
         if len(transit_lines) != 1 or transit_lines[0].debit != 0 or transit_lines[0].credit <= 0:
             raise ValueError("Transit disposition has no unambiguous base credit.")
+        if (transit_lines[0].credit != journal.total_credit
+                or journal.afn_total != quantize_half_up(journal.total_credit * lot.rate, 2)):
+            raise ValueError("Transit credit does not match its posted currency snapshot.")
         journal_ids.add(journal.pk)
+        posted_afn += journal.afn_total
         consumed += units
         posted += transit_lines[0].credit
 
@@ -69,10 +85,19 @@ def allocate_transit_base_value(lot, quantity):
         include(sale.quantity, sale.cogs_journal)
     for returned in lot.purchase_returns.filter(status=PurchaseReturnStatus.POSTED).select_related("journal_entry"):
         include(returned.quantity, returned.journal_entry)
-    if consumed != lot.original_quantity - lot.remaining_quantity:
+        returned_afn += returned.journal_entry.afn_total
+    if consumed != lot.original_quantity - remaining_quantity:
         raise ValueError("Transit owned quantity does not reconcile to posted base dispositions.")
+    if posted > source:
+        raise ValueError("Transit credits exceed the source invoice line.")
+    return TransitBaseEvidence(source, posted, posted_afn, returned_afn)
+
+
+def allocate_transit_base_value(lot, quantity):
+    """Use exact invoice line and immutable base journal credits, never global GL balance."""
+    evidence = transit_base_evidence(lot, remaining_quantity=lot.remaining_quantity)
     return cumulative_base_amount(
-        source=source, original_quantity=lot.original_quantity,
+        source=evidence.source, original_quantity=lot.original_quantity,
         remaining_quantity=lot.remaining_quantity, quantity=quantity,
-        already_allocated=posted,
+        already_allocated=evidence.posted,
     )

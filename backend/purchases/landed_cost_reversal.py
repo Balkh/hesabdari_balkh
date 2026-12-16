@@ -90,6 +90,16 @@ def _assert_no_later_activity(*, document):
     if not product_ids:
         raise LandedCostPostingError("Landed-cost reversal has no traceable source allocations.")
 
+    from goods_in_transit.models import TransitLossEvent, TransitLossValuationStatus
+    from products.models import Product
+
+    # Loss posting holds the same product lock while it reads the cost layers.
+    list(Product.objects.select_for_update().filter(pk__in=product_ids).order_by("pk").values_list("pk", flat=True))
+    if TransitLossEvent.objects.filter(
+        lot__product_id__in=product_ids, valuation_status=TransitLossValuationStatus.POSTED,
+        valuation_posted_at__gt=document.posted_at,
+    ).exists():
+        raise LandedCostPostingError("Reverse the dependent Transit loss valuation before reversing this cost.")
     if StockMovement.objects.filter(
         product_id__in=product_ids, created_at__gt=document.posted_at
     ).exists():

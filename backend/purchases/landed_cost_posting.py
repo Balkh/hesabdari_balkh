@@ -164,18 +164,19 @@ def _good_quantity_for_line(line, *, lot=None):
     return good_quantity
 
 
-def _loss_delta_per_unit_afn(line, lot, loss_event):
-    """Base-cost AFN/unit uplift of a posted loss layer.
+def _posted_loss_line_ids(product_ids):
+    """Loss-only lines are valuation layers even without a freight document."""
+    from goods_in_transit.models import TransitLossEvent, TransitLossValuationStatus
+    return set(TransitLossEvent.objects.filter(
+        lot__product_id__in=product_ids, valuation_status=TransitLossValuationStatus.POSTED,
+    ).values_list("lot__purchase_line_id", flat=True))
 
-    Only the invoice-backed base cost needs a persistent layer: later
-    landed-cost maps re-denominate the landed pool over the good quantity
-    themselves (via ``_good_quantity_for_line``), so including the landed
-    share here would double-count it. Base uplift per good unit is
-    ``old_base_afn * L / G``; the event snapshot keeps it stable.
-    """
-    old_base_afn = _q4(Decimal(lot.unit_cost) * Decimal(lot.rate))
-    good_quantity = Decimal(loss_event.good_quantity or (lot.original_quantity - loss_event.quantity))
-    return _q4(old_base_afn * Decimal(loss_event.quantity) / good_quantity)
+
+def _loss_delta_per_unit_afn(lot, loss_event):
+    """Anchor replay to the frozen unit cost and count the original freight only once."""
+    old_base = _q4(lot.unit_cost * lot.rate)
+    booked_freight = _q4(loss_event.landed_pool_afn_at_valuation / loss_event.good_quantity)
+    return loss_event.final_unit_cost_afn - old_base - booked_freight
 
 
 def _extra_cost_map(lines, allocations, *, lock=True, denominator_by_line_id=None,
@@ -219,7 +220,7 @@ def _extra_cost_map(lines, allocations, *, lock=True, denominator_by_line_id=Non
         if lot_for_loss is not None and line_id not in extra_delta_by_line_id:
             loss_event = _loss_event_for_lot(lot_for_loss)
             if loss_event is not None and loss_event.valuation_status == TransitLossValuationStatus.POSTED:
-                delta_per_unit += _loss_delta_per_unit_afn(line, lot_for_loss, loss_event)
+                delta_per_unit += _loss_delta_per_unit_afn(lot_for_loss, loss_event)
         delta_per_unit += Decimal(extra_delta_by_line_id.get(line_id, Decimal("0")))
         if not delta_per_unit:
             continue
@@ -670,7 +671,7 @@ def post_landed_cost(*, cost_document, user=None):
     ).select_related("purchase_line", "cost_document").order_by(
         "cost_document__cost_date", "id"
     ))
-    valuation_line_ids = {row.purchase_line_id for row in prior} | set(line_ids)
+    valuation_line_ids = {row.purchase_line_id for row in prior} | set(line_ids) | _posted_loss_line_ids(product_ids)
     valuation_lines = list(PurchaseLine.objects.filter(
         pk__in=valuation_line_ids
     ).select_related(
@@ -1020,9 +1021,9 @@ def effective_valuation_for_product_warehouse(product, warehouse):
     ).select_related("purchase_line", "purchase_line__purchase").order_by(
         "cost_document__cost_date", "id"
     ))
-    if not allocations:
+    line_ids = sorted({row.purchase_line_id for row in allocations} | _posted_loss_line_ids([product_id]))
+    if not line_ids:
         return None
-    line_ids = sorted({row.purchase_line_id for row in allocations})
     lines = list(PurchaseLine.objects.filter(pk__in=line_ids).select_related(
         "purchase", "purchase__warehouse", "product"
     ))
@@ -1384,7 +1385,7 @@ def post_transit_loss_valuation(*, loss_event, user=None):
     ).select_related("purchase_line", "cost_document").order_by(
         "cost_document__cost_date", "id"
     ))
-    valuation_line_ids = {row.purchase_line_id for row in prior} | {line.pk}
+    valuation_line_ids = {row.purchase_line_id for row in prior} | {line.pk} | _posted_loss_line_ids([line.product_id])
     valuation_lines = list(PurchaseLine.objects.filter(
         pk__in=valuation_line_ids
     ).select_related(
@@ -1395,13 +1396,35 @@ def post_transit_loss_valuation(*, loss_event, user=None):
         Decimal("0.00"),
     )
 
-    old_base_afn = _q4(Decimal(lot.unit_cost) * Decimal(lot.rate))
-    pool_afn = old_base_afn * Decimal(owned_quantity) + landed_pool_afn
+    # The loss event has already closed the lot. Its quantity was the last
+    # undisposed quantity immediately before closure.
+    from goods_in_transit.valuation import transit_base_evidence
+    try:
+        evidence = transit_base_evidence(lot, remaining_quantity=event.quantity)
+    except ValueError as exc:
+        raise LandedCostPostingError(str(exc)) from exc
+    freight_released = sum(
+        (_TransitCostPool._prior_credits(row, lot) for row in prior if row.purchase_line_id == line.pk),
+        Decimal("0.00"),
+    )
+    if freight_released > landed_pool_afn:
+        raise LandedCostPostingError("Released freight exceeds the posted cost for this lot.")
+    source_afn = _q2(evidence.source * lot.rate)
+    pool_afn = source_afn - evidence.returned_afn + landed_pool_afn
+    released_afn = evidence.posted_afn - evidence.returned_afn + freight_released
+    expected_transit_credit = pool_afn - released_afn
+    if expected_transit_credit < 0:
+        raise LandedCostPostingError("Transit credits exceed the lot's AFN cost pool.")
+
+    # Stock uses the provisional 4dp movement cost. The ledger holds the
+    # actual rounded trip credits. Reconcile the two without rewriting either.
+    old_base_afn = _q4(lot.unit_cost * lot.rate)
     final_unit_afn = _q4(pool_afn / Decimal(good_quantity))
     old_unit_afn = old_base_afn + (
         _q4(landed_pool_afn / Decimal(owned_quantity)) if landed_pool_afn else Decimal("0")
     )
     delta_per_unit = _q4(final_unit_afn - old_unit_afn)
+    ledger_delta_per_unit = final_unit_afn - _q4(released_afn / good_quantity)
 
     denominator = {line.pk: owned_quantity}
     baseline_extra = _extra_cost_map(
@@ -1451,7 +1474,7 @@ def post_transit_loss_valuation(*, loss_event, user=None):
             resolved_by_obligation[link.obligation_id] += link.quantity
     for receipt in receipts:
         remaining_company_qty = receipt.company_quantity - resolved_by_receipt[receipt.pk]
-        value = _q2(delta_per_unit * Decimal(remaining_company_qty))
+        value = _q2(ledger_delta_per_unit * Decimal(remaining_company_qty))
         row = _post_loss_adjustment(
             loss_event=event, adjustment_type="TRANSIT_RECEIPT",
             reference=receipt.stock_movement.reference,
@@ -1468,7 +1491,7 @@ def post_transit_loss_valuation(*, loss_event, user=None):
             link for receipt in receipts for link in links_by_receipt[receipt.pk]
             if link.obligation_id == obligation_id
         )
-        amount = _q2(delta_per_unit * Decimal(resolved_quantity))
+        amount = _q2(ledger_delta_per_unit * Decimal(resolved_quantity))
         if amount:
             reference = f"{link.obligation.movement.reference}:NEGATIVE-RECEIPT:{link.receipt_movement_id}"
             row = _post_loss_adjustment(
@@ -1487,7 +1510,7 @@ def post_transit_loss_valuation(*, loss_event, user=None):
     for sale_allocation in TransitSaleAllocation.objects.filter(
         transit_lot=lot
     ).select_related("sale_line", "cogs_journal"):
-        value = _q2(delta_per_unit * Decimal(sale_allocation.quantity))
+        value = _q2(ledger_delta_per_unit * Decimal(sale_allocation.quantity))
         row = _post_loss_adjustment(
             loss_event=event, adjustment_type="TRANSIT_SALE",
             reference=f"TRANSIT-SALE:{sale_allocation.sale_line_id}",
@@ -1596,7 +1619,6 @@ def post_transit_loss_valuation(*, loss_event, user=None):
     distributed_dr += inventory_delta
 
     # --- Reconcile against the lost units' value still sitting in 1430 ---
-    expected_transit_credit = _q2(old_unit_afn * Decimal(event.quantity))
     residual = _q2(expected_transit_credit - transit_credit)
     # A residual is legitimate ONLY as accumulated precision rounding.
     # Beyond the derived tolerance it proves a missing/duplicated source
