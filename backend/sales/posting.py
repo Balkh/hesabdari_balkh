@@ -28,7 +28,7 @@ class SalePostingBlocked(RuntimeError):
         self.code = code
 
 
-def _lock_allocated_stock(lines, rows):
+def _lock_allocated_stock(lines, rows, sale_date):
     line_qty = {line["id"]: line["quantity"] for line in lines}
     line_product = {line["id"]: line["product_id"] for line in lines}
     by_line = defaultdict(list)
@@ -58,7 +58,7 @@ def _lock_allocated_stock(lines, rows):
     ).order_by("pk")}
     if products.keys() != product_ids or warehouses.keys() != warehouse_ids:
         raise SalePostingBlocked("sale_post_stock", "Choose active products and warehouses for every allocation.")
-    if any(stock_for(products[product_id], warehouses[warehouse_id]) < quantity
+    if any(stock_for(products[product_id], warehouses[warehouse_id], as_of=sale_date) < quantity
            for (product_id, warehouse_id), quantity in needed.items()):
         raise SalePostingBlocked("sale_post_stock", "The selected warehouses do not have enough stock.")
     mappings = dict(WarehouseInventoryAccount.objects.select_for_update().filter(
@@ -100,7 +100,7 @@ def post_approved_sale(sale_id, *, version, approval_id, allocations, actor):
         lock_open_posting_period(sale.sale_date)
     except PeriodValidationError as exc:
         raise SalePostingBlocked("sale_post_period", str(exc)) from exc
-    grouped = _lock_allocated_stock(terms["lines"], allocations)
+    grouped = _lock_allocated_stock(terms["lines"], allocations, sale.sale_date)
     try:
         return _finalize_sale(sale=sale, user=actor, approval=approval, allocations=grouped)
     except InventoryValidationError as exc:
