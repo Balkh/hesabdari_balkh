@@ -8,7 +8,7 @@ from accounting.models import Account
 from accounting.services import _as_date, post_journal, reverse_journal
 from core.dates import gregorian_to_jalali
 from core.idempotency import DuplicateOperationError, IdempotencyRecord, idempotent_operation
-from core.money import quantize_half_up
+from core.money import normalize_rate, quantize_half_up
 from currencies.models import Currency
 from documents.services import next_document_number
 from parties.models import Party
@@ -97,15 +97,31 @@ def _fingerprint(*, party, payment_date, currency, amount, purpose, description,
     ])
 
 
-def _retry(key, fingerprint):
+def _retry(key, fingerprint, *, actor, obligation, rate, rate_date, allow_unvalued_foreign):
     record = IdempotencyRecord.objects.get(key=key)
     stored = record.response_body or {}
-    if stored.get("fingerprint") != fingerprint:
+    if record.operation != OPERATION or stored.get("fingerprint") != fingerprint:
         raise PaymentValidationError("This idempotency key was used for a different payment.")
     payment_id = stored.get("payment_id")
     if not payment_id:
         raise DuplicateOperationError("Original payment is still in progress; retry.")
-    return Payment.objects.select_related("journal_entry", "party", "currency").get(pk=payment_id)
+    payment = Payment.objects.select_related("journal_entry", "party", "currency").get(pk=payment_id)
+    journal = payment.journal_entry
+    # Also match the immutable accounting inputs omitted by the legacy fingerprint.
+    if payment.currency.is_base:
+        rate = 1 if rate is None else rate
+        rate_date = payment.payment_date if rate_date is None else rate_date
+    try:
+        expected_rate = normalize_rate(rate) if rate is not None else None
+        expected_day = _as_date(rate_date, "rate_date") if rate_date is not None else None
+    except (ArithmeticError, TypeError, ValueError) as exc:
+        raise PaymentValidationError("Invalid exchange rate or rate date.") from exc
+    if (journal.created_by_id != getattr(actor, "pk", None)
+            or journal.rate != expected_rate or journal.rate_date != expected_day
+            or (expected_rate is None and not allow_unvalued_foreign)
+            or not journal.lines.filter(account=obligation, credit=payment.amount).exists()):
+        raise PaymentValidationError("This idempotency key was used for a different payment.")
+    return payment
 
 
 @transaction.atomic
@@ -181,7 +197,8 @@ def create_payment(*, party, payment_date, currency, amount, purpose=PaymentPurp
                     return payment
         except DuplicateOperationError:
             if IdempotencyRecord.objects.filter(key=idempotency_key).exists():
-                return _retry(idempotency_key, fingerprint)
+                return _retry(idempotency_key, fingerprint, actor=actor, obligation=obligation,
+                              rate=rate, rate_date=rate_date, allow_unvalued_foreign=allow_unvalued_foreign)
             raise
 
     document_number = document_number or next_document_number("PMT", year)

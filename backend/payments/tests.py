@@ -96,6 +96,20 @@ def test_automatic_payment_number_survives_retry(setup_payment):
         create_payment(**{**kwargs, "amount": 301})
 
 
+def test_automatic_payment_retry_cannot_change_exchange_rate_or_actor(setup_payment):
+    user, _, customer = setup_payment
+    usd = Currency.objects.create(code="USD", name="US Dollar")
+    day = date(2026, 9, 28)
+    args = dict(party=customer, payment_date=day, currency=usd, rate="68.25", rate_date=day,
+                amount=100, user=user, idempotency_key="payment-auto-foreign")
+    original = create_payment(**args)
+    assert create_payment(**{**args, "rate": "68.2500"}).pk == original.pk
+    for change in ({"rate": "70"}, {"rate_date": date(2026, 9, 27)}, {"user": None}):
+        with pytest.raises(PaymentValidationError):
+            create_payment(**{**args, **change})
+    assert Payment.objects.count() == 1
+
+
 def test_idempotent_retry_returns_same_payment(setup_payment):
     user, afn, customer = setup_payment
     kwargs = dict(party=customer, payment_date=date(2026, 9, 28), currency=afn, amount=300,

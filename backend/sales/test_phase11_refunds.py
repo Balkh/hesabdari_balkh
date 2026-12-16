@@ -240,6 +240,8 @@ class Phase11WorkflowTests(TestCase):
         self.assertEqual(invoice_outstanding(sale), 0)
         with self.assertRaises(PaymentValidationError):
             reverse_payment(payment, reason="Still allocated")
+        with self.assertRaises(JournalValidationError):
+            reverse_journal(payment.journal_entry, "Still allocated", None)
         reverse_allocation(allocation, reason="Correction", idempotency_key="p11-undo")
         self.assertEqual(invoice_outstanding(sale), 800)
         reverse_payment(payment, reason="Released")

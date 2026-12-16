@@ -304,6 +304,8 @@ def reverse_journal(entry, reason, user, *, _allow_cross_currency_settlement=Fal
                     "Cross-currency refund journal legs must be reversed through the refund aggregate."
                 )
             payment_document = getattr(original, "payment_document", None)
+            if payment_document is not None and payment_document.allocations.filter(reversal__isnull=True).exists():
+                raise JournalValidationError("Reverse active allocations before reversing a payment journal.")
             if (not _allow_cross_currency_settlement) and payment_document is not None and hasattr(payment_document, "cross_currency_settlement"):
                 raise JournalValidationError(
                     "Cross-currency settlement payment journal must be reversed through the settlement aggregate."
