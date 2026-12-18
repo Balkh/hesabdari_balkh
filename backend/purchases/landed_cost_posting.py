@@ -9,6 +9,7 @@ transfers and Transit receipts/sales. Unknown/ambiguous flows fail closed.
 import hashlib
 from collections import defaultdict
 from decimal import Decimal
+from functools import partial
 
 from django.db import transaction
 from django.db.models import Q, Sum
@@ -510,7 +511,32 @@ def _post_purchase_return_adjustment(*, document, reference, movement,
     )
 
 
-class _TransitCostPool:
+class _CostShares:
+    """Allocate a posted AFN layer cumulatively, including zero-cent shares."""
+
+    def __init__(self, total, units, *, used=0, released=Decimal("0.00")):
+        if units <= 0 or not 0 <= used <= units or not 0 <= released <= total:
+            raise LandedCostPostingError("Invalid Transit cost allocation history.")
+        self.total = total
+        self.units = units
+        self.used = used
+        self.released = released
+
+    def take(self, quantity):
+        if not quantity:
+            return Decimal("0.00")
+        if quantity < 0 or self.used + quantity > self.units:
+            raise LandedCostPostingError("Transit cost exceeds the available good quantity.")
+        self.used += quantity
+        target = _q2(self.total * self.used / self.units)
+        share = target - self.released
+        if share < 0:
+            raise LandedCostPostingError("Prior Transit cost credits exceed the cumulative entitlement.")
+        self.released = target
+        return share
+
+
+class _TransitCostPool(_CostShares):
     """Release one cost allocation from 1430 in cents under the lot lock.
 
     At invoice posting replay existing dispositions from zero. For subsequent
@@ -519,18 +545,10 @@ class _TransitCostPool:
     """
 
     def __init__(self, allocation, lot, *, new_units=None):
-        self.total = allocation.afn_amount
-        self.units = _good_quantity_for_line(allocation.purchase_line, lot=lot)
-        self.used = 0
-        self.released = Decimal("0.00")
-        if self.units <= 0:
-            raise LandedCostPostingError("Transit cost requires positive good quantity.")
-        if new_units is not None:
-            self.used = self.units - lot.remaining_quantity - new_units
-            if self.used < 0:
-                raise LandedCostPostingError("Transit cost quantities do not reconcile.")
-            if self.used:
-                self.released = self._prior_credits(allocation, lot)
+        units = _good_quantity_for_line(allocation.purchase_line, lot=lot)
+        used = 0 if new_units is None else units - lot.remaining_quantity - new_units
+        released = self._prior_credits(allocation, lot) if used > 0 else Decimal("0.00")
+        super().__init__(allocation.afn_amount, units, used=used, released=released)
 
     @staticmethod
     def _prior_credits(allocation, lot):
@@ -550,18 +568,45 @@ class _TransitCostPool:
         ).filter(journal_entry__lines__account__code=TRANSIT_ACCOUNT)
         return rows.aggregate(amount=Sum("journal_entry__lines__credit"))["amount"] or Decimal("0.00")
 
-    def take(self, quantity):
-        if not quantity:
-            return Decimal("0.00")
-        if quantity < 0 or self.used + quantity > self.units:
-            raise LandedCostPostingError("Transit cost exceeds the available good quantity.")
-        self.used += quantity
-        target = _q2(self.total * self.used / self.units)
-        share = target - self.released
-        if share < 0:
-            raise LandedCostPostingError("Prior Transit cost credits exceed the cumulative entitlement.")
-        self.released = target
-        return share
+
+def _issue_adjustment_type(movement, *, allow_allocation=False):
+    """Trace an issue to its posted sale or its linked return reversal."""
+    from sales.models import SalesReturnReversal, SalesReturnStatus
+
+    reversal = SalesReturnReversal.objects.filter(inventory_movement=movement).select_related(
+        "sales_return", "sales_return__return_movement", "cogs_reversal_journal"
+    ).first()
+    if reversal is not None:
+        returned = reversal.sales_return
+        source = returned.return_movement
+        journal = reversal.cogs_reversal_journal
+        if (returned.status != SalesReturnStatus.REVERSED or not source
+                or source.product_id != movement.product_id or source.warehouse_id != movement.warehouse_id
+                or source.quantity != -movement.quantity or returned.quantity != source.quantity
+                or journal.status != "POSTED" or journal.reverses_id != returned.cogs_journal_id
+                or journal.source_type != "SALES_RETURN_COGS" or journal.source_id != returned.document_number):
+            raise LandedCostPostingError("Missing or inconsistent Transit return reversal evidence.")
+        return "SALES_RETURN_REVERSAL"
+
+    # Legacy check references and invoice-time sale allocations.
+    sale_journals = JournalEntry.objects.filter(
+        Q(source_id=movement.reference) | Q(source_id__startswith=f"{movement.reference}:LINE:"),
+        source_type="SALES_COGS",
+    )
+    if sale_journals.exists() or (allow_allocation and getattr(movement, "sale_line_allocation", None)):
+        return "SALES_ISSUE"
+    raise LandedCostPostingError(f"Sales issue {movement.reference} has no matching posted COGS journal.")
+
+
+def _returned_shares(sale, amount):
+    """A late invoice must return the actual share assigned to this sale."""
+    from sales.models import SalesReturnStatus
+
+    pool = _CostShares(amount, sale.quantity)
+    returns = sale.sale_line.sales_returns.filter(
+        status=SalesReturnStatus.POSTED, return_movement__isnull=False,
+    ).order_by("return_movement_id").values_list("return_movement_id", "quantity")
+    return {movement_id: pool.take(units) for movement_id, units in returns}
 
 
 @transaction.atomic
@@ -741,6 +786,7 @@ def post_landed_cost(*, cost_document, user=None):
 
     # Transit allocations: invoice source is Dr 1430. Reclass cost for goods
     # already physically received; sold-in-transit goods go directly to COGS.
+    return_shares = {}
     transit_sale_delta = Decimal("0.00")
     transit_remaining_delta = Decimal("0.00")
     transit_negative_cogs_delta = Decimal("0.00")
@@ -804,6 +850,7 @@ def post_landed_cost(*, cost_document, user=None):
         ).select_related("sale_line", "cogs_journal").order_by("pk"):
             value = pool.take(sale_allocation.quantity)
             transit_sale_delta += value
+            return_shares.update(_returned_shares(sale_allocation, value))
             _post_adjustment(
                 document=document, adjustment_type="TRANSIT_SALE",
                 reference=f"TRANSIT-SALE:{sale_allocation.sale_line_id}",
@@ -875,27 +922,16 @@ def post_landed_cost(*, cost_document, user=None):
             ):
                 delta = _q2(revised[movement.pk]["relief"] - baseline[movement.pk]["relief"])
             elif movement.movement_type == MovementType.SALES_RETURN:
-                delta = _q2(revised[movement.pk]["inbound"] - baseline[movement.pk]["inbound"])
+                delta = return_shares.get(
+                    movement.pk, _q2(revised[movement.pk]["inbound"] - baseline[movement.pk]["inbound"])
+                )
             if delta == 0:
                 continue
             if movement.movement_type == MovementType.SALES_ISSUE:
                 if not Account.objects.filter(code=COGS_ACCOUNT, is_active=True, is_posting=True).exists():
                     raise LandedCostPostingError("COGS account 5100 is unavailable.")
-                if not (
-                    JournalEntry.objects.filter(
-                        source_type="SALES_COGS", source_id=movement.reference
-                    ).exists()
-                    or JournalEntry.objects.filter(
-                        source_type="SALES_COGS",
-                        source_id__startswith=f"{movement.reference}:LINE:",
-                    ).exists()
-                    or getattr(movement, "sale_line_allocation", None) is not None
-                ):
-                    raise LandedCostPostingError(
-                        f"Sales issue {movement.reference} has no matching posted COGS journal."
-                    )
                 _post_adjustment(
-                    document=document, adjustment_type="SALES_ISSUE",
+                    document=document, adjustment_type=_issue_adjustment_type(movement, allow_allocation=True),
                     reference=movement.reference, movement=movement,
                     debit_account=_account(COGS_ACCOUNT),
                     credit_account=resolve_warehouse_account(movement.warehouse),
@@ -1134,36 +1170,82 @@ def post_transit_sale_landed_cost_adjustments(*, lot, sale_allocation, posting_d
     return created
 
 
+def _active_transit_layers(lot):
+    """Yield each live journal owner and its immutable adjustment writer."""
+    from goods_in_transit.models import TransitLossValuationStatus
+
+    for allocation in _posted_prior_allocations([lot.purchase_line_id]):
+        yield allocation.cost_document, partial(_post_adjustment, document=allocation.cost_document)
+    loss = _loss_event_for_lot(lot)
+    if loss and loss.valuation_status == TransitLossValuationStatus.POSTED:
+        yield loss, partial(_post_loss_adjustment, loss_event=loss)
+
+
 @transaction.atomic
 def post_transit_sales_return_landed_cost_adjustments(*, lot, sales_return, user=None):
-    """Reverse the landed-cost COGS portion when Transit-sold goods are returned."""
+    """Restore the sold share of each already-posted freight or loss layer."""
     from goods_in_transit.models import GoodsInTransitLot
+    from sales.models import SalesReturnStatus
+
     lot = GoodsInTransitLot.objects.select_for_update().get(pk=lot.pk)
     movement = sales_return.return_movement
     if movement is None:
         return []
+    prior = sales_return.sale_line.sales_returns.filter(
+        status=SalesReturnStatus.POSTED,
+    ).exclude(pk=sales_return.pk)
+    used = prior.aggregate(units=Sum("quantity"))["units"] or 0
     created = []
-    for allocation in LandedCostAllocation.objects.filter(
-        purchase_line_id=lot.purchase_line_id,
-        cost_document__status=LandedCostStatus.POSTED,
-        cost_document__reversal__isnull=True,
-    ).select_related("cost_document").order_by("cost_document__cost_date", "id"):
-        per_unit = _q4(allocation.afn_amount / Decimal(_good_quantity_for_line(lot.purchase_line, lot=lot)))
-        amount = _q2(per_unit * Decimal(sales_return.quantity))
-        if not amount:
+    for layer, post in _active_transit_layers(lot):
+        sale = layer.valuation_adjustments.filter(
+            adjustment_type="TRANSIT_SALE", source_reference=f"TRANSIT-SALE:{sales_return.sale_line_id}",
+        ).select_related("journal_entry").first()
+        if sale is None:
+            # A rounded zero share deliberately has no journal.
             continue
-        row = _post_adjustment(
-            document=allocation.cost_document,
-            adjustment_type="SALES_RETURN",
-            reference=movement.reference,
-            movement=movement,
-            debit_account=resolve_warehouse_account(sales_return.warehouse),
-            credit_account=_account(COGS_ACCOUNT),
-            amount=amount, posting_day=sales_return.return_date, actor=user,
-        )
-        if row is not None:
-            created.append(row)
+        if (sale.journal_entry.status != "POSTED" or sale.journal_entry.afn_total != sale.amount_afn
+                or not sale.journal_entry.lines.filter(account__code=COGS_ACCOUNT, debit=sale.amount_afn).exists()):
+            raise LandedCostPostingError("Transit sale adjustment has inconsistent journal evidence.")
+        restored = layer.valuation_adjustments.filter(
+            adjustment_type="SALES_RETURN", movement_id__in=prior.values("return_movement_id"),
+        ).aggregate(total=Sum("amount_afn"))["total"] or Decimal("0.00")
+        pool = _CostShares(sale.amount_afn, sales_return.sale_line.quantity, used=used, released=restored)
+        amount = pool.take(sales_return.quantity)
+        if amount:
+            created.append(post(
+                adjustment_type="SALES_RETURN",
+                reference=movement.reference, movement=movement,
+                debit_account=resolve_warehouse_account(sales_return.warehouse),
+                credit_account=_account(COGS_ACCOUNT),
+                amount=amount, posting_day=sales_return.return_date, actor=user,
+            ))
     return created
+
+
+def reverse_transit_return_layers(*, lot, sales_return, movement, user):
+    """Mirror only the still-effective adjustments linked to this stock return.
+
+    Caller holds the lot and product locks inside the return reversal.
+    An account mapping may have changed since the original journal.
+    """
+    for layer, post in _active_transit_layers(lot):
+        original = layer.valuation_adjustments.filter(
+            adjustment_type="SALES_RETURN", movement_id=sales_return.return_movement_id,
+        ).select_related("journal_entry").first()
+        if original is None:
+            continue
+        journal = original.journal_entry
+        lines = list(journal.lines.select_related("account").order_by("-debit"))
+        if (journal.status != "POSTED" or len(lines) != 2
+                or lines[0].debit != original.amount_afn or lines[1].credit != original.amount_afn
+                or lines[1].account.code != COGS_ACCOUNT):
+            raise LandedCostPostingError("Transit return adjustment has inconsistent journal evidence.")
+        post(
+            adjustment_type="SALES_RETURN_REVERSAL",
+            reference=movement.reference, movement=movement,
+            debit_account=lines[1].account, credit_account=lines[0].account,
+            amount=original.amount_afn, posting_day=movement.movement_date, actor=user,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1507,10 +1589,12 @@ def post_transit_loss_valuation(*, loss_event, user=None):
                 distributed_dr += amount
 
     # --- Transit sales: sold-in-transit uplift goes straight to COGS ---
+    return_shares = {}
     for sale_allocation in TransitSaleAllocation.objects.filter(
         transit_lot=lot
     ).select_related("sale_line", "cogs_journal"):
         value = _q2(ledger_delta_per_unit * Decimal(sale_allocation.quantity))
+        return_shares.update(_returned_shares(sale_allocation, value))
         row = _post_loss_adjustment(
             loss_event=event, adjustment_type="TRANSIT_SALE",
             reference=f"TRANSIT-SALE:{sale_allocation.sale_line_id}",
@@ -1535,28 +1619,14 @@ def post_transit_loss_valuation(*, loss_event, user=None):
         ):
             delta = _q2(revised[movement.pk]["relief"] - baseline[movement.pk]["relief"])
         elif movement.movement_type == MovementType.SALES_RETURN:
-            delta = _q2(revised[movement.pk]["inbound"] - baseline[movement.pk]["inbound"])
+            delta = return_shares.get(
+                movement.pk, _q2(revised[movement.pk]["inbound"] - baseline[movement.pk]["inbound"])
+            )
         if delta == 0:
             continue
         if movement.movement_type == MovementType.SALES_ISSUE:
-            # Recognise both legacy Warehouse-Check COGS (source_id ==
-            # movement reference) and invoice-time allocation COGS
-            # (source_id "<reference>:LINE:<line>:WH:<warehouse>", also
-            # linked from the SaleLine warehouse allocation).
-            if not (
-                JournalEntry.objects.filter(
-                    source_type="SALES_COGS", source_id=movement.reference
-                ).exists()
-                or JournalEntry.objects.filter(
-                    source_type="SALES_COGS",
-                    source_id__startswith=f"{movement.reference}:LINE:",
-                ).exists()
-            ):
-                raise LandedCostPostingError(
-                    f"Sales issue {movement.reference} has no matching posted COGS journal."
-                )
             _post_loss_adjustment(
-                loss_event=event, adjustment_type="SALES_ISSUE",
+                loss_event=event, adjustment_type=_issue_adjustment_type(movement),
                 reference=movement.reference, movement=movement,
                 debit_account=cogs_account,
                 credit_account=resolve_warehouse_account(movement.warehouse),

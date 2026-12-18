@@ -743,6 +743,43 @@ class GoodsInTransitTests(TestCase):
         finalize_warehouse_check(check=check, user=self.user)
         return receipt
 
+    def _customer_return(self, line, index, quantity=1):
+        return create_sales_return(
+            sale_line=line, warehouse=self.warehouse, quantity=quantity,
+            return_date=self.day, reason="Returned after handover", user=self.user,
+            idempotency_key=f"customer-return-{line.pk}-{index}",
+        )
+
+    def test_split_transit_sales_returns_restore_only_the_posted_cost(self):
+        from security.audit_chain import verify_audit_chain
+
+        line = self._priced_transit_sale()
+        self._release_transit(line, 3)
+        source = line.transit_allocation.cogs_journal
+        self.assertEqual(source.afn_total, Decimal("299.00"))
+        returns = [self._customer_return(line, i) for i in range(3)]
+        credits = [r.cogs_journal.lines.get(account__code="5100").credit for r in returns]
+        self.assertEqual(sum(credits), source.afn_total)
+        self.assertEqual(credits, [Decimal("99.67"), Decimal("99.66"), Decimal("99.67")])
+        self.assertEqual(self._customer_return(line, 1).pk, returns[1].pk)
+        reverse_sales_return(returns[1], reversal_date=self.day, reason="Incorrect return",
+                             idempotency_key="undo-middle", user=self.user)
+        replacement = self._customer_return(line, 3)
+        self.assertEqual(replacement.cogs_journal.lines.get(account__code="1410").debit, credits[1])
+        self.assertEqual(stock_for(self.product, self.warehouse), 3)
+        self.assertTrue(verify_audit_chain()["valid"])
+
+    def test_transit_sales_return_uses_afn_equivalent_of_actual_sale_share(self):
+        line = self._priced_transit_sale(sold=1, before=1, currency=self.usd, rate="70")
+        self._release_transit(line, 2)
+        source = line.transit_allocation.cogs_journal
+        self.assertEqual(source.total_debit, Decimal("99.66"))
+        self.assertEqual(source.afn_total, Decimal("6976.20"))
+        returned = self._customer_return(line, 0)
+        self.assertEqual(returned.cogs_journal.currency, self.afn)
+        self.assertEqual(returned.cogs_journal.total_credit, source.afn_total)
+        self.assertEqual(returned.return_movement.unit_cost, line.transit_allocation.unit_cost)
+
     def test_supplier_return_keeps_sold_units_receivable_until_custody_arrives(self):
         from purchases.services import post_transit_purchase_return, reverse_purchase_return
 
@@ -784,6 +821,157 @@ class GoodsInTransitTests(TestCase):
         self.assertEqual(lot.purchase_returns.count(), 1)
         lot.refresh_from_db()
         self.assertEqual(lot.remaining_quantity, 1)
+
+    def _transit_freight(self, line, amount="1.00"):
+        from purchases.landed_cost_services import create_landed_cost_draft, post_landed_cost
+        from purchases.models import LandedCostAllocationMethod
+
+        draft = create_landed_cost_draft(
+            document_number=f"LC-RETURN-{line.pk}", payee=self.supplier, cost_date=self.day,
+            currency=self.afn, amount=amount, exchange_rate="1", rate_date=self.day,
+            category="FREIGHT", purchase_line_ids=[line.transit_lot.purchase_line_id],
+            allocation_method=LandedCostAllocationMethod.DIRECT,
+            user=self.user, idempotency_key=f"freight-return-{line.pk}",
+        )
+        return post_landed_cost(cost_document=draft, user=self.user)
+
+    def test_returned_freight_matches_the_sold_share_for_early_and_late_costs(self):
+        from accounting.balances import account_balance
+        from accounting.models import Account
+
+        for timing in range(4):
+            with self.subTest(freight_after_returns=timing):
+                line = self._priced_transit_sale()
+                self._release_transit(line, 3)
+                for i in range(4):
+                    if i == timing:
+                        cost = self._transit_freight(line)
+                    if i < 3:
+                        self._customer_return(line, i)
+                adjustments = cost.valuation_adjustments
+                sale = adjustments.get(adjustment_type="TRANSIT_SALE")
+                credits = list(adjustments.filter(adjustment_type="SALES_RETURN").order_by(
+                    "movement_id").values_list("amount_afn", flat=True))
+                self.assertEqual(sum(credits), sale.amount_afn)
+                self.assertEqual(credits, [Decimal("0.33"), Decimal("0.34"), Decimal("0.33")])
+                self.assertEqual(account_balance(Account.objects.get(code="5100"))["balance"], 0)
+
+    def test_reversing_transit_return_restores_its_exact_freight_share(self):
+        from accounting.balances import account_balance
+        from accounting.models import Account
+
+        line = self._priced_transit_sale()
+        self._release_transit(line, 3)
+        cost = self._transit_freight(line)
+        returned = self._customer_return(line, 0, quantity=3)
+        reversal = reverse_sales_return(returned, reversal_date=self.day, reason="Correction",
+                                        idempotency_key="restore-cost", user=self.user)
+        self.assertEqual(account_balance(Account.objects.get(code="1410"))["balance"], 0)
+        self.assertEqual(account_balance(Account.objects.get(code="5100"))["balance"], Decimal("300.00"))
+        adjustment = cost.valuation_adjustments.get(movement=reversal.inventory_movement)
+        self.assertEqual(adjustment.journal_entry.lines.get(account__code="1410").credit, Decimal("1.00"))
+        self._customer_return(line, 1, quantity=3)
+        self.assertEqual(account_balance(Account.objects.get(code="5100"))["balance"], 0)
+
+    def test_transit_return_tiny_freight_omits_only_the_zero_shares(self):
+        for timing in (0, 3):
+            with self.subTest(timing=timing):
+                line = self._priced_transit_sale()
+                self._release_transit(line, 3)
+                if not timing:
+                    cost = self._transit_freight(line, "0.01")
+                returns = [self._customer_return(line, i) for i in range(3)]
+                if timing:
+                    cost = self._transit_freight(line, "0.01")
+                adjustment = cost.valuation_adjustments.get(adjustment_type="SALES_RETURN")
+                self.assertEqual(adjustment.amount_afn, Decimal("0.01"))
+                self.assertEqual(adjustment.movement_id, returns[1].return_movement_id)
+                self.assertFalse(cost.valuation_adjustments.filter(adjustment_type="ROUNDING_RESIDUAL").exists())
+
+    def test_transit_return_loss_layer_is_restored_and_reversed(self):
+        from accounting.balances import account_balance
+        from accounting.models import Account
+        from purchases.services import post_transit_purchase_return, reverse_purchase_return
+
+        line = self._priced_transit_sale(units=4, sold=3)
+        lot = line.transit_lot
+        claim = post_transit_purchase_return(
+            purchase=lot.purchase, transit_lot=lot, quantity=1, return_date=self.day,
+            reason="One disputed unit", user=self.user, idempotency_key="loss-claim",
+        )
+        self._release_transit(line, 3)
+        reverse_purchase_return(claim, reason="Supplier rejected claim", user=self.user,
+                                idempotency_key="undo-loss-claim")
+        first = self._customer_return(line, 0)
+        loss = self._record_loss_after_completion(
+            lot=lot, quantity=1, loss_date=self.day, reason="Confirmed lost",
+            idempotency_key="loss-after-sale",
+        )
+        second = self._customer_return(line, 1, quantity=2)
+        booked = loss.valuation_adjustments.get(adjustment_type="TRANSIT_SALE")
+        shares = [loss.valuation_adjustments.get(movement=r.return_movement).amount_afn
+                  for r in (first, second)]
+        self.assertEqual(sum(shares), booked.amount_afn)
+        self.assertEqual(account_balance(Account.objects.get(code="5100"))["balance"], 0)
+        undone = reverse_sales_return(second, reversal_date=self.day, reason="Correction",
+                                      idempotency_key="undo-loss-return", user=self.user)
+        self.assertEqual(loss.valuation_adjustments.get(movement=undone.inventory_movement).amount_afn,
+                         shares[1])
+
+    def test_transit_return_adjustment_failure_rolls_back_the_whole_reversal(self):
+        from sales.models import SalesReturnStatus
+        from security.audit_chain import verify_audit_chain
+
+        line = self._priced_transit_sale()
+        self._release_transit(line, 3)
+        cost = self._transit_freight(line)
+        returned = self._customer_return(line, 0)
+        before = (StockMovement.objects.count(), JournalEntry.objects.count(), cost.valuation_adjustments.count())
+        kwargs = dict(reversal_date=self.day, reason="Correction", idempotency_key="undo-retry", user=self.user)
+        with patch("sales.returns_services.reverse_journal", side_effect=RuntimeError("rollback")):
+            with self.assertRaisesRegex(RuntimeError, "rollback"):
+                reverse_sales_return(returned, **kwargs)
+        returned.refresh_from_db()
+        self.assertEqual(returned.status, SalesReturnStatus.POSTED)
+        self.assertEqual((StockMovement.objects.count(), JournalEntry.objects.count(),
+                          cost.valuation_adjustments.count()), before)
+        reversal = reverse_sales_return(returned, **kwargs)
+        self.assertEqual(reverse_sales_return(returned, **kwargs).pk, reversal.pk)
+        self.assertEqual(cost.valuation_adjustments.filter(adjustment_type="SALES_RETURN_REVERSAL").count(), 1)
+        self.assertTrue(verify_audit_chain()["valid"])
+
+    def test_freight_after_a_reversed_return_tracks_the_reversal_journal(self):
+        from accounting.balances import account_balance
+        from accounting.models import Account
+
+        line = self._priced_transit_sale()
+        self._release_transit(line, 3)
+        returned = self._customer_return(line, 0)
+        reversal = reverse_sales_return(returned, reversal_date=self.day, reason="Correction",
+                                        idempotency_key="before-freight", user=self.user)
+        cost = self._transit_freight(line)
+        adjustment = cost.valuation_adjustments.get(movement=reversal.inventory_movement)
+        self.assertEqual(adjustment.adjustment_type, "SALES_RETURN_REVERSAL")
+        self.assertEqual(adjustment.amount_afn,
+                         cost.valuation_adjustments.get(movement=returned.return_movement).amount_afn)
+        self.assertEqual(account_balance(Account.objects.get(code="5100"))["balance"], Decimal("300.00"))
+        self._customer_return(line, 1, quantity=3)
+        self.assertEqual(account_balance(Account.objects.get(code="5100"))["balance"], 0)
+        self.assertEqual(account_balance(Account.objects.get(code="1410"))["balance"], Decimal("300.00"))
+
+    def test_transit_return_refuses_reversed_cost_without_changing_stock(self):
+        from accounting.services import reverse_journal
+        from sales.returns_services import ReturnValidationError
+
+        line = self._priced_transit_sale()
+        self._release_transit(line, 3)
+        reverse_journal(line.transit_allocation.cogs_journal, "Invalid source", self.user)
+        journal_count = JournalEntry.objects.count()
+        with self.assertRaisesRegex(ReturnValidationError, "COGS evidence"):
+            self._customer_return(line, 0)
+        self.assertFalse(line.sales_returns.exists())
+        self.assertEqual(JournalEntry.objects.count(), journal_count)
+        self.assertEqual(stock_for(self.product, self.warehouse), 0)
 
     def test_transit_sale_return_uses_historical_cost_and_reverses_without_fake_issue(self):
         purchase = self._purchase(document_number="PI-TR-RETURN-001")

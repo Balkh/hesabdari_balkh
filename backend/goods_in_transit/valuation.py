@@ -101,3 +101,48 @@ def allocate_transit_base_value(lot, quantity):
         remaining_quantity=lot.remaining_quantity, quantity=quantity,
         already_allocated=evidence.posted,
     )
+
+
+def transit_return_cost_afn(allocation, quantity):
+    """Restore only the booked AFN share of this sale, under the sale-line lock.
+
+    The provisional 4dp stock snapshot may differ from the invoice cents
+    actually assigned to this sale. Freight and loss are separate journals.
+    """
+    from accounting.models import JournalStatus
+    from sales.models import SalesReturnStatus
+
+    source = allocation.cogs_journal
+    line = allocation.sale_line
+    lot = allocation.transit_lot
+    if (line.quantity != allocation.quantity or line.transit_lot_id != lot.pk
+            or source.status != JournalStatus.POSTED or source.reverses_id
+            or source.source_type != "SALES_COGS_TRANSIT"
+            or source.source_id != f"{line.sale.document_number}:LINE:{line.pk}"
+            or source.currency_id != lot.currency_id or source.rate != lot.rate
+            or source.afn_total != quantize_half_up(source.total_debit * lot.rate, 2)
+            or source.total_credit != source.total_debit
+            or not source.lines.filter(account__code="5100", debit=source.total_debit).exists()
+            or not source.lines.filter(account__code="1430", credit=source.total_credit).exists()):
+        raise ValueError("Transit sale has inconsistent posted COGS evidence.")
+
+    used = 0
+    restored = Decimal("0.00")
+    prior = line.sales_returns.filter(status=SalesReturnStatus.POSTED).select_related(
+        "cogs_journal", "cogs_journal__currency"
+    ).select_for_update(of=("cogs_journal",))
+    for returned in prior:
+        entry = returned.cogs_journal
+        if (not returned.return_movement_id or entry.status != JournalStatus.POSTED
+                or entry.reverses_id or entry.source_type != "SALES_RETURN_COGS"
+                or entry.source_id != returned.document_number
+                or not entry.currency_id or not entry.currency.is_base
+                or entry.afn_total != entry.total_credit):
+            raise ValueError("Transit return has inconsistent posted COGS evidence.")
+        used += returned.quantity
+        restored += entry.total_credit
+    return cumulative_base_amount(
+        source=source.afn_total, original_quantity=allocation.quantity,
+        remaining_quantity=allocation.quantity - used, quantity=quantity,
+        already_allocated=restored,
+    )
