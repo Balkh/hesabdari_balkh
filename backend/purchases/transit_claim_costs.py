@@ -63,9 +63,7 @@ def _reprice_dispositions(lot, allocation, units, post):
             continue
         if kind == 0:
             movement = row.stock_movement
-            booked = costs._net_credit(document.valuation_adjustments.filter(
-                adjustment_type__in=("TRANSIT_RECEIPT", "CLAIM_RECEIPT"), movement=movement,
-            ), costs.TRANSIT_ACCOUNT)
+            booked = costs._receipt_layer_amount(document, movement)
             if target != booked:
                 receipt_changes[movement.pk] = target - booked
                 post("RECEIPT", movement, resolve_warehouse_account(row.warehouse), transit, target - booked)
@@ -157,11 +155,7 @@ def reprice_transit_freight(*, lot, claim, actor):
     if units <= 0:
         raise costs.LandedCostPostingError("Resolve the posted freight before returning all Transit units.")
     for layer in layers:
-        source = layer.cost_document.journal_entry
-        if (source is None or source.status != "POSTED" or source.source_type != "LANDED_COST"
-                or source.source_id != layer.cost_document.document_number
-                or source.afn_total != layer.cost_document.afn_amount):
-            raise costs.LandedCostPostingError("Inconsistent Transit freight source journal.")
+        costs._validate_freight_source(layer.cost_document)
     if units == lot.remaining_quantity:
         return  # No release to a warehouse or Transit sale yet.
     undo = claim.status == PurchaseReturnStatus.REVERSED

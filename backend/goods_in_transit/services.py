@@ -18,7 +18,7 @@ from security.services import record_audit_event
 from customer_custody.models import CustomerCustodyEvent, CustomerOwnershipEntitlement, CustodyEventType
 from customer_custody.services import place_customer_custody
 
-from .valuation import allocate_transit_base_value
+from .valuation import allocate_transit_base_value, transit_base_evidence
 from .models import GoodsInTransitLot, TransitCustomerCustody, TransitDestinationTransfer, TransitLotStatus, TransitReceipt, TransitLossEvent, TransitPurchaseCompletion, has_unvalued_transit_loss
 
 
@@ -326,6 +326,13 @@ def _receive_transit_core(*, lot, quantity, receipt_date, user=None, idempotency
                     currency=lot.currency, rate=lot.rate, rate_date=lot.rate_date, created_by=actor,
                     idempotency_key=f"{idempotency_key}:journal",
                 )
+            else:
+                # A custody-only trip posts no inventory journal, but the
+                # ownership entitlement still depends on a live sale.
+                try:
+                    transit_base_evidence(lot, remaining_quantity=lot.remaining_quantity)
+                except ValueError as exc:
+                    raise TransitValidationError(str(exc)) from exc
             before = lot.remaining_quantity
             lot.remaining_quantity = before - company_qty
             outstanding_after_receipt = outstanding - custody_qty
@@ -412,7 +419,8 @@ def complete_transit_purchase(*, purchase, completion_date, reason, idempotency_
         locked_purchase = Purchase.objects.select_for_update().get(pk=purchase_id)
         existing = TransitPurchaseCompletion.objects.filter(purchase=locked_purchase).first()
         if existing:
-            if existing.idempotency_key == key and existing.completion_date == completion_date and existing.reason == reason.strip():
+            if (existing.idempotency_key == key and existing.completion_date == completion_date
+                    and existing.reason == reason.strip() and existing.completed_by_id == getattr(actor, "pk", None)):
                 return existing
             raise TransitValidationError("This transit purchase has already been marked complete.")
         if locked_purchase.status != PurchaseStatus.POSTED:
@@ -437,6 +445,10 @@ def complete_transit_purchase(*, purchase, completion_date, reason, idempotency_
                 raise TransitValidationError(
                     "Purchase cannot be completed: received, supplier-returned, and remaining company-owned transit quantities do not reconcile; sold goods still in transit must be physically received first."
                 )
+            try:
+                transit_base_evidence(lot, remaining_quantity=lot.remaining_quantity)
+            except ValueError as exc:
+                raise TransitValidationError(str(exc)) from exc
             if TransitLossEvent.objects.filter(lot=lot).exists():
                 raise TransitValidationError("Purchase completion must be confirmed before recording final transit loss.")
         completion = TransitPurchaseCompletion(
@@ -469,7 +481,13 @@ def record_transit_loss(*, lot, quantity, loss_date, reason, idempotency_key, us
 
     actor = _actor(user)
     lot_id = getattr(lot, "pk", lot)
-    locked_lot = GoodsInTransitLot.objects.select_for_update().get(pk=lot_id)
+    # Match completion and supplier claims: purchase first, then lots in
+    # stable order. A later sale can invalidate the original attestation.
+    from purchases.models import Purchase
+    purchase_id, lot_id = GoodsInTransitLot.objects.values_list("purchase_id", "pk").get(pk=lot_id)
+    Purchase.objects.select_for_update().get(pk=purchase_id)
+    lots = list(GoodsInTransitLot.objects.select_for_update().filter(purchase_id=purchase_id).order_by("pk"))
+    locked_lot = next(row for row in lots if row.pk == lot_id)
     if not isinstance(idempotency_key, str) or not idempotency_key.strip():
         raise TransitValidationError("A non-empty idempotency key is required.")
     idempotency_key = idempotency_key.strip()
@@ -491,12 +509,20 @@ def record_transit_loss(*, lot, quantity, loss_date, reason, idempotency_key, us
     existing = TransitLossEvent.objects.filter(idempotency_key=idempotency_key).first()
     if existing is not None:
         if (existing.lot_id != locked_lot.pk or existing.quantity != quantity
-                or existing.loss_date != loss_date or existing.reason != reason):
+                or existing.loss_date != loss_date or existing.reason != reason
+                or existing.created_by_id != getattr(actor, "pk", None)):
             raise TransitValidationError("Idempotency key was already used for different loss evidence.")
         return existing
 
-    if not TransitPurchaseCompletion.objects.filter(purchase_id=locked_lot.purchase_id).exists():
+    completion = TransitPurchaseCompletion.objects.filter(purchase_id=purchase_id).first()
+    if completion is None:
         raise TransitValidationError("Transit loss is blocked until the whole purchase is marked complete after all goods arrive.")
+    if completion.completion_date > loss_date or TransitReceipt.objects.filter(
+        lot__purchase_id=purchase_id, receipt_date__gt=loss_date
+    ).exists():
+        raise TransitValidationError("Transit loss cannot precede purchase completion or a physical receipt.")
+    if any(pending_transit_custody(row) for row in lots):
+        raise TransitValidationError("Sold Transit goods must be physically received before final loss.")
     # A genuine retry of an already-recorded event is safe even if the fiscal
     # period has since closed; only a new posting must pass the open-period gate.
     assert_posting_date_open(loss_date)

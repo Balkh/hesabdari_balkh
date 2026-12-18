@@ -8,7 +8,7 @@ the existing lot row lock throughout calculation and posting.
 from dataclasses import dataclass
 from decimal import Decimal
 
-from core.money import quantize_half_up
+from core.money import fx_equivalent, quantize_half_up
 
 
 def cumulative_base_amount(*, source, original_quantity, remaining_quantity,
@@ -33,9 +33,48 @@ def cumulative_base_amount(*, source, original_quantity, remaining_quantity,
 @dataclass(frozen=True)
 class TransitBaseEvidence:
     source: Decimal
+    source_afn: Decimal
     posted: Decimal
     posted_afn: Decimal
     returned_afn: Decimal
+
+
+def invoice_line_value(lot):
+    """Validate the purchase once per operation and allocate its posted AFN in line order."""
+    from accounting.models import JournalEntry, JournalStatus
+
+    line = lot.purchase_line
+    purchase = lot.purchase
+    if (purchase.status != "POSTED" or purchase.delivery_mode != "IN_TRANSIT"
+            or purchase.supplier_id != lot.supplier_id or purchase.purchase_date != lot.ownership_date
+            or purchase.currency_id != lot.currency_id or purchase.exchange_rate != lot.rate
+            or purchase.rate_date != lot.rate_date or line.quantity != lot.original_quantity
+            or line.purchase_id != purchase.pk or line.product_id != lot.product_id):
+        raise ValueError("Transit lot does not match its invoice source line.")
+    # Read the current status even if the caller cached the purchase journal.
+    journal = JournalEntry.objects.select_for_update(no_key=True).get(pk=lot.journal_entry_id)
+    if (journal.status != JournalStatus.POSTED or journal.reverses_id
+            or journal.source_type != "PURCHASE" or journal.source_id != purchase.document_number
+            or journal.posting_date != lot.ownership_date or journal.currency_id != lot.currency_id
+            or journal.rate != lot.rate or journal.rate_date != lot.rate_date
+            or journal.total_debit != purchase.total or journal.total_credit != purchase.total
+            or journal.afn_total != fx_equivalent(purchase.total, lot.rate)
+            or not journal.lines.filter(account__code="1430", debit=purchase.total).exists()
+            or not journal.lines.filter(account__code="2110", credit=purchase.total).exists()):
+        raise ValueError("Transit purchase has inconsistent source journal evidence.")
+
+    # The invoice is converted only once. Cumulative FX differences keep
+    # every cent on its invoice regardless of which lot closes first.
+    cumulative = Decimal("0.00")
+    share = None
+    for pk, net, freight in purchase.lines.order_by("pk").values_list("pk", "net_total", "freight_allocated"):
+        amount = net + freight
+        if pk == line.pk:
+            share = fx_equivalent(cumulative + amount, lot.rate) - fx_equivalent(cumulative, lot.rate)
+        cumulative += amount
+    if cumulative != purchase.total or share is None:
+        raise ValueError("Transit invoice line amounts do not match the source journal.")
+    return line.net_total + line.freight_allocated, share
 
 
 def transit_base_evidence(lot, *, remaining_quantity):
@@ -43,21 +82,20 @@ def transit_base_evidence(lot, *, remaining_quantity):
     from purchases.models import PurchaseReturnStatus
     from accounting.models import JournalStatus
 
-    line = lot.purchase_line
-    if line.quantity != lot.original_quantity or line.purchase_id != lot.purchase_id:
-        raise ValueError("Transit lot does not match its invoice source line.")
-    source = line.net_total + line.freight_allocated
+    source, source_afn = invoice_line_value(lot)
     consumed = 0
     posted = Decimal("0.00")
     journal_ids = set()
     posted_afn = Decimal("0.00")
     returned_afn = Decimal("0.00")
 
-    def include(units, journal):
+    def include(units, journal, kind, day):
         nonlocal consumed, posted, posted_afn
         if (units <= 0 or journal is None or journal.pk in journal_ids
                 or journal.currency_id != lot.currency_id
-                or journal.rate != lot.rate or journal.afn_total is None
+                or journal.rate != lot.rate or journal.rate_date != lot.rate_date
+                or journal.source_type != kind or journal.posting_date != day or journal.reverses_id
+                or journal.total_credit != journal.total_debit or journal.afn_total is None
                 or journal.status != JournalStatus.POSTED):
             raise ValueError("Transit disposition has inconsistent base journal evidence.")
         transit_lines = list(journal.lines.filter(account__code="1430"))
@@ -78,19 +116,24 @@ def transit_base_evidence(lot, *, remaining_quantity):
                 raise ValueError("Transit receipt has inconsistent ownership evidence.")
             continue
         units = receipt.company_quantity or receipt.stock_movement.quantity
-        if units != receipt.stock_movement.quantity:
+        if (units != receipt.stock_movement.quantity
+                or receipt.stock_movement.product_id != lot.product_id
+                or receipt.stock_movement.warehouse_id != receipt.warehouse_id
+                or receipt.quantity != units + receipt.customer_custody_quantity):
             raise ValueError("Transit receipt quantity disagrees with stock movement.")
-        include(units, receipt.journal_entry)
-    for sale in lot.sale_allocations.select_related("cogs_journal"):
-        include(sale.quantity, sale.cogs_journal)
+        include(units, receipt.journal_entry, "GOODS_IN_TRANSIT_RECEIPT", receipt.receipt_date)
+    for sale in lot.sale_allocations.select_related("cogs_journal", "sale_line__sale"):
+        include(sale.quantity, sale.cogs_journal, "SALES_COGS_TRANSIT", sale.sale_line.sale.sale_date)
     for returned in lot.purchase_returns.filter(status=PurchaseReturnStatus.POSTED).select_related("journal_entry"):
-        include(returned.quantity, returned.journal_entry)
+        include(returned.quantity, returned.journal_entry, "PURCHASE_RETURN", returned.return_date)
+        if returned.journal_entry.total_credit != returned.amount:
+            raise ValueError("Transit supplier claim does not match its journal.")
         returned_afn += returned.journal_entry.afn_total
     if consumed != lot.original_quantity - remaining_quantity:
         raise ValueError("Transit owned quantity does not reconcile to posted base dispositions.")
     if posted > source:
         raise ValueError("Transit credits exceed the source invoice line.")
-    return TransitBaseEvidence(source, posted, posted_afn, returned_afn)
+    return TransitBaseEvidence(source, source_afn, posted, posted_afn, returned_afn)
 
 
 def allocate_transit_base_value(lot, quantity):
