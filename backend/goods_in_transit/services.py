@@ -18,7 +18,7 @@ from security.services import record_audit_event
 from customer_custody.models import CustomerCustodyEvent, CustomerOwnershipEntitlement, CustodyEventType
 from customer_custody.services import place_customer_custody
 
-from .valuation import allocate_transit_base_value, transit_base_evidence
+from .valuation import allocate_transit_base_value, transit_base_evidence, validate_custody_arrival
 from .models import GoodsInTransitLot, TransitCustomerCustody, TransitDestinationTransfer, TransitLotStatus, TransitReceipt, TransitLossEvent, TransitPurchaseCompletion, has_unvalued_transit_loss
 
 
@@ -330,7 +330,7 @@ def _receive_transit_core(*, lot, quantity, receipt_date, user=None, idempotency
                 # A custody-only trip posts no inventory journal, but the
                 # ownership entitlement still depends on a live sale.
                 try:
-                    transit_base_evidence(lot, remaining_quantity=lot.remaining_quantity)
+                    validate_custody_arrival(lot)
                 except ValueError as exc:
                     raise TransitValidationError(str(exc)) from exc
             before = lot.remaining_quantity

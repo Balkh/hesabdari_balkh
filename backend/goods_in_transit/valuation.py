@@ -77,8 +77,36 @@ def invoice_line_value(lot):
     return line.net_total + line.freight_allocated, share
 
 
+def _legacy_custody_split(receipt):
+    """Prove the historical mixed receipt from its original custody rows."""
+    if (not receipt.customer_custody_quantity
+            or receipt.quantity != receipt.company_quantity + receipt.customer_custody_quantity):
+        return False
+    total = 0
+    for row in receipt.customer_custody_rows.select_related("sale_line__sale", "sale_line__transit_allocation"):
+        allocation = getattr(row.sale_line, "transit_allocation", None)
+        if (allocation is None or allocation.transit_lot_id != receipt.lot_id
+                or row.sale_line.transit_lot_id != receipt.lot_id or row.quantity > allocation.quantity
+                or row.customer_id != row.sale_line.sale.customer_id
+                or row.warehouse_id != receipt.warehouse_id or row.receipt_date != receipt.receipt_date):
+            return False
+        total += row.quantity
+    return total == receipt.customer_custody_quantity
+
+
+def validate_custody_arrival(lot):
+    """Check ownership without assigning a value to a customer-only arrival."""
+    if lot.remaining_quantity:
+        raise ValueError("Company-owned units must be accounted for first.")
+    _reconcile_transit(lot, remaining_quantity=0, custody_only=True)
+
+
 def transit_base_evidence(lot, *, remaining_quantity):
-    """Read the immutable source and credits before a disposition or loss."""
+    """Financial callers always require a movement and journal for every company receipt."""
+    return _reconcile_transit(lot, remaining_quantity=remaining_quantity, custody_only=False)
+
+
+def _reconcile_transit(lot, *, remaining_quantity, custody_only):
     from purchases.models import PurchaseReturnStatus
     from accounting.models import JournalStatus
 
@@ -112,8 +140,14 @@ def transit_base_evidence(lot, *, remaining_quantity):
     for receipt in lot.receipts.select_related("journal_entry", "stock_movement"):
         # Old receipt rows predate the explicit company/custody split.
         if receipt.stock_movement_id is None:
-            if receipt.company_quantity or receipt.journal_entry_id:
+            if receipt.journal_entry_id:
                 raise ValueError("Transit receipt has inconsistent ownership evidence.")
+            if receipt.company_quantity:
+                # Legacy mixed receipts can prove physical quantities without
+                # financial links. Never infer a credit or create stock here.
+                if not custody_only or not _legacy_custody_split(receipt):
+                    raise ValueError("Transit receipt has inconsistent ownership evidence.")
+                consumed += receipt.company_quantity
             continue
         units = receipt.company_quantity or receipt.stock_movement.quantity
         if (units != receipt.stock_movement.quantity
@@ -133,6 +167,8 @@ def transit_base_evidence(lot, *, remaining_quantity):
         raise ValueError("Transit owned quantity does not reconcile to posted base dispositions.")
     if posted > source:
         raise ValueError("Transit credits exceed the source invoice line.")
+    if custody_only:
+        return None
     return TransitBaseEvidence(source, source_afn, posted, posted_afn, returned_afn)
 
 

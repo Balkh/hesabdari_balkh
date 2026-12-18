@@ -685,6 +685,60 @@ class GoodsInTransitTests(TestCase):
         self.assertEqual(lot.status, TransitLotStatus.CLOSED)
         self.assertEqual(custody_balance(entitlement=entitlement, warehouse=self.warehouse), 15)
 
+    def _legacy_mixed_trip(self, *, linked_units=2):
+        line = self._priced_transit_sale(units=10, sold=4)
+        lot = line.transit_lot
+        receipt = TransitReceipt.objects.create(
+            lot=lot, warehouse=self.warehouse, quantity=8, company_quantity=6,
+            customer_custody_quantity=2, receipt_date=self.day,
+            idempotency_key=f"old-mixed-{lot.pk}", created_by=self.user,
+        )
+        if linked_units:
+            TransitCustomerCustody.objects.create(
+                receipt=receipt, sale_line=line, customer=self.customer, warehouse=self.warehouse,
+                quantity=linked_units, receipt_date=self.day,
+            )
+        lot.remaining_quantity = 0
+        lot.save(allow_state_transition=True, update_fields={"remaining_quantity", "status"})
+        return lot, line
+
+    def test_legacy_arrival_does_not_create_or_certify_company_stock(self):
+        lot, _ = self._legacy_mixed_trip()
+        before = JournalEntry.objects.count()
+        request = dict(lot=lot, quantity=2, receipt_date=self.day, user=self.user, idempotency_key="custody-last")
+        arrival = receive_transit(**request)
+        self.assertEqual(receive_transit(**request).pk, arrival.pk)
+        self.assertEqual(arrival.customer_custody_quantity, 2)
+        self.assertIsNone(arrival.stock_movement_id)
+        self.assertIsNone(arrival.journal_entry_id)
+        self.assertFalse(StockMovement.objects.exists())
+        self.assertEqual(JournalEntry.objects.count(), before)
+        self.assertEqual(lot.receipts.count(), 2)
+        # A physical custody receipt must not stand in for missing financial evidence.
+        with self.assertRaisesRegex(TransitValidationError, "ownership evidence"):
+            complete_transit_purchase(purchase=lot.purchase, completion_date=self.day, reason="Trips received",
+                                      idempotency_key="complete-old", user=self.user)
+
+    def test_legacy_arrival_requires_the_full_custody_quantity(self):
+        for linked_units in (0, 1):
+            with self.subTest(linked_units=linked_units):
+                lot, _ = self._legacy_mixed_trip(linked_units=linked_units)
+                with self.assertRaisesRegex(TransitValidationError, "ownership evidence"):
+                    receive_transit(lot=lot, quantity=2, receipt_date=self.day, user=self.user,
+                                    idempotency_key=f"bad-custody-{lot.pk}")
+                self.assertEqual(lot.receipts.count(), 1)
+
+    def test_legacy_arrival_still_rejects_reversed_sale_costs(self):
+        from accounting.services import reverse_journal
+
+        lot, line = self._legacy_mixed_trip()
+        reverse_journal(line.transit_allocation.cogs_journal, "Incorrect sale", self.user)
+        with self.assertRaisesRegex(TransitValidationError, "journal evidence"):
+            receive_transit(lot=lot, quantity=2, receipt_date=self.day, user=self.user,
+                            idempotency_key="reversed-custody")
+        self.assertEqual(lot.receipts.count(), 1)
+        self.assertFalse(CustomerCustodyEvent.objects.exists())
+
     def test_transit_destination_transfer_rejects_partial_quantity_for_single_destination_lot(self):
         purchase = self._purchase(document_number="PI-TRANSIT-MOVE-001")
         post_purchase(purchase=purchase, user=self.user)
