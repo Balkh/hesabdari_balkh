@@ -232,6 +232,40 @@ def transfer_transit_destination(*, lot, warehouse, quantity, transfer_date, use
             return row
 
 
+def pending_transit_custody(lot):
+    """Sold units still to arrive, by sale line. Caller holds the lot lock."""
+    from django.db.models import Sum
+
+    allocations = list(lot.sale_allocations.order_by("id"))
+    if not allocations:
+        return []
+    sale_line_ids = [a.sale_line_id for a in allocations]
+    # Legacy rows remain readable for historical receipts, while all new
+    # receipts write to the unified customer-custody event ledger only.
+    # Track cumulative physical receipts, not current custody balance.
+    # Releasing customer goods does not return them to Transit. Include legacy
+    # receipt rows, but exclude their bridge events to avoid double counting.
+    custody_by_line = {
+        row["sale_line_id"]: int(row["total"] or 0)
+        for row in TransitCustomerCustody.objects.filter(
+            sale_line_id__in=sale_line_ids
+        ).values("sale_line_id").annotate(total=Sum("quantity"))
+    }
+    for row in CustomerCustodyEvent.objects.filter(
+        entitlement__sale_line_id__in=sale_line_ids,
+        event_type=CustodyEventType.PLACED,
+        reference__startswith="TRANSIT:",
+    ).exclude(
+        idempotency_key__startswith="legacy-transit-custody:"
+    ).values("entitlement__sale_line_id").annotate(total=Sum("quantity")):
+        line_id = row["entitlement__sale_line_id"]
+        custody_by_line[line_id] = custody_by_line.get(line_id, 0) + int(row["total"] or 0)
+    return [
+        (row.sale_line_id, row.quantity - custody_by_line.get(row.sale_line_id, 0))
+        for row in allocations if row.quantity > custody_by_line.get(row.sale_line_id, 0)
+    ]
+
+
 @transaction.atomic
 def _receive_transit_core(*, lot, quantity, receipt_date, user=None, idempotency_key=None, expected_warehouse_id=None):
     actor = _actor(user)
@@ -239,8 +273,6 @@ def _receive_transit_core(*, lot, quantity, receipt_date, user=None, idempotency
         raise TransitValidationError("Receipt quantity must be a positive integer.")
     if not isinstance(idempotency_key, str) or not idempotency_key:
         raise TransitValidationError("A valid idempotency key is required.")
-    from django.db.models import Sum
-    from sales.models import TransitSaleAllocation
     lot_id = getattr(lot, "pk", lot)
     with idempotent_operation(key=idempotency_key, operation=TRANSIT_RECEIPT_OPERATION) as record:
         with transaction.atomic():
@@ -257,35 +289,8 @@ def _receive_transit_core(*, lot, quantity, receipt_date, user=None, idempotency
                     "a posted purchase-wide loss valuation replay."
                 )
             assert_posting_date_open(receipt_date)
-            allocations = list(TransitSaleAllocation.objects.select_related("sale_line__sale__customer").filter(transit_lot=lot).order_by("id"))
-            sale_line_ids = [a.sale_line_id for a in allocations]
-            # Legacy rows remain readable for historical receipts, while all new
-            # receipts write to the unified customer-custody event ledger only.
-            # Track cumulative physical receipts, not current custody balance.
-            # Releasing customer goods does not return them to Transit. Include legacy
-            # receipt rows, but exclude their bridge events to avoid double counting.
-            custody_by_line = {
-                row["sale_line_id"]: int(row["total"] or 0)
-                for row in TransitCustomerCustody.objects.filter(
-                    sale_line_id__in=sale_line_ids
-                ).values("sale_line_id").annotate(total=Sum("quantity"))
-            }
-            receipt_totals = {}
-            for row in CustomerCustodyEvent.objects.filter(
-                entitlement__sale_line_id__in=sale_line_ids,
-                event_type=CustodyEventType.PLACED,
-                reference__startswith="TRANSIT:",
-            ).exclude(
-                idempotency_key__startswith="legacy-transit-custody:"
-            ).values("entitlement__sale_line_id").annotate(total=Sum("quantity")):
-                line_id = row["entitlement__sale_line_id"]
-                receipt_totals[line_id] = int(row["total"] or 0)
-            for line_id, total in receipt_totals.items():
-                custody_by_line[line_id] = custody_by_line.get(line_id, 0) + total
-            outstanding = sum(
-                max(0, allocation.quantity - custody_by_line.get(allocation.sale_line_id, 0))
-                for allocation in allocations
-            )
+            pending = pending_transit_custody(lot)
+            outstanding = sum(units for _, units in pending)
             company_qty = min(quantity, lot.remaining_quantity)
             custody_qty = quantity - company_qty
             if custody_qty > outstanding:
@@ -328,12 +333,11 @@ def _receive_transit_core(*, lot, quantity, receipt_date, user=None, idempotency
             lot.save(allow_state_transition=True, update_fields={"remaining_quantity", "status"})
             receipt = TransitReceipt.objects.create(lot=lot, warehouse=warehouse, quantity=quantity, company_quantity=company_qty, customer_custody_quantity=custody_qty, receipt_date=receipt_date, stock_movement=movement, journal_entry=entry, idempotency_key=idempotency_key, created_by=actor)
             left = custody_qty
-            for allocation in allocations:
-                available = allocation.quantity - custody_by_line.get(allocation.sale_line_id, 0)
+            for sale_line_id, available in pending:
                 take = min(available, left)
                 if take:
                     entitlement = CustomerOwnershipEntitlement.objects.get(
-                        sale_line_id=allocation.sale_line_id
+                        sale_line_id=sale_line_id
                     )
                     place_customer_custody(
                         entitlement=entitlement,
@@ -344,7 +348,7 @@ def _receive_transit_core(*, lot, quantity, receipt_date, user=None, idempotency
                         user=actor,
                         idempotency_key=(
                             f"transit-receipt:{receipt.pk}:line:"
-                            f"{allocation.sale_line_id}:custody"
+                            f"{sale_line_id}:custody"
                         ),
                     )
                     left -= take

@@ -715,6 +715,76 @@ class GoodsInTransitTests(TestCase):
         self.assertEqual(lot.destination_warehouse_id, second.pk)
         self.assertEqual(lot.remaining_quantity, 100)
 
+    def _priced_transit_sale(self, *, units=3, sold=3, before=0, currency=None, rate="1"):
+        purchase = self._purchase(
+            currency=currency or self.afn, rate=rate, discount="1.00",
+            lines=[{"product": self.product, "quantity": units, "unit_price": "100.00"}],
+        )
+        post_purchase(purchase=purchase, user=self.user)
+        lot = GoodsInTransitLot.objects.get(purchase=purchase)
+        if before:
+            receive_transit(lot=lot, quantity=before, receipt_date=self.day, user=self.user,
+                            idempotency_key=f"initial-{lot.pk}")
+        sale = create_sale(
+            customer=self.customer, sale_date=self.day, currency=self.afn,
+            channel=SalesChannel.WHOLESALE, payment_mode=PaymentMode.CREDIT,
+            lines=[{"product": self.product, "unit": self.product.primary_uom,
+                    "quantity": sold, "unit_price": "8000", "transit_lot": lot}],
+            user=self.user,
+        )
+        finalize_sale(sale=sale, user=self.user)
+        return sale.lines.get()
+
+    def _release_transit(self, line, units):
+        receipt = receive_transit(lot=line.transit_lot, quantity=units, receipt_date=self.day,
+                                  user=self.user, idempotency_key=f"receive-{line.pk}")
+        check = prepare_warehouse_check(sale_line=line, warehouse=self.warehouse,
+                                        quantity=line.quantity, number=f"WC-RELEASE-{line.pk}")
+        finalize_warehouse_check(check=check, user=self.user)
+        return receipt
+
+    def test_supplier_return_keeps_sold_units_receivable_until_custody_arrives(self):
+        from purchases.services import post_transit_purchase_return, reverse_purchase_return
+
+        line = self._priced_transit_sale(sold=1)
+        lot = line.transit_lot
+        args = dict(purchase=lot.purchase, transit_lot=lot, quantity=2, return_date=self.day,
+                    reason="Defective shipment", user=self.user, idempotency_key="send-back")
+        result = post_transit_purchase_return(**args)
+        lot.refresh_from_db()
+        self.assertEqual(lot.remaining_quantity, 0)
+        self.assertEqual(lot.status, TransitLotStatus.OPEN)
+        self.assertEqual(post_transit_purchase_return(**args).pk, result.pk)
+        receipt = self._release_transit(line, 1)
+        self.assertEqual(receipt.customer_custody_quantity, 1)
+        self.assertIsNone(receipt.stock_movement_id)
+        self.assertIsNone(receipt.journal_entry_id)
+        lot.refresh_from_db()
+        self.assertEqual(lot.status, TransitLotStatus.CLOSED)
+        reverse_purchase_return(result, reason="Correction", user=self.user,
+                                idempotency_key="restore-returned")
+        post_transit_purchase_return(**dict(args, idempotency_key="corrected-return"))
+        lot.refresh_from_db()
+        self.assertEqual(lot.status, TransitLotStatus.CLOSED)
+        self.assertEqual(stock_for(self.product, self.warehouse), 0)
+
+    def test_transit_supplier_return_exact_retry_does_not_post_twice(self):
+        from purchases.services import PurchaseValidationError, post_transit_purchase_return
+
+        line = self._priced_transit_sale(sold=1)
+        lot = line.transit_lot
+        args = dict(purchase=lot.purchase, transit_lot=lot, quantity=1, return_date=self.day,
+                    reason="Rejected unit", user=self.user, idempotency_key="retry-supplier")
+        first = post_transit_purchase_return(**args)
+        self.assertEqual(post_transit_purchase_return(**args).pk, first.pk)
+        other = get_user_model().objects.create_user("other-returner")
+        for change in ({"quantity": 2}, {"user": other}, {"reason": "Different"}):
+            with self.subTest(change=change), self.assertRaises(PurchaseValidationError):
+                post_transit_purchase_return(**dict(args, **change))
+        self.assertEqual(lot.purchase_returns.count(), 1)
+        lot.refresh_from_db()
+        self.assertEqual(lot.remaining_quantity, 1)
+
     def test_transit_sale_return_uses_historical_cost_and_reverses_without_fake_issue(self):
         purchase = self._purchase(document_number="PI-TR-RETURN-001")
         post_purchase(purchase=purchase, user=self.user)

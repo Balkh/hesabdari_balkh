@@ -732,11 +732,16 @@ def post_purchase_return(*, purchase, product, quantity, source_movement,
 @transaction.atomic
 def post_transit_purchase_return(*, purchase, transit_lot, quantity, return_date, reason, user=None, document_number=None, idempotency_key=None):
     """Return owned goods that are still in Transit; creates the same supplier claim as a warehouse return."""
+    from goods_in_transit.models import GoodsInTransitLot, TransitLotStatus
+    from goods_in_transit.services import pending_transit_custody
+
     actor = _actor(user)
     if not isinstance(idempotency_key, str) or not idempotency_key or len(idempotency_key) > 128:
         raise PurchaseValidationError("A valid idempotency key is required.")
     if not isinstance(reason, str) or not reason.strip():
         raise PurchaseValidationError("A purchase return reason is required.")
+    if not isinstance(quantity, int) or isinstance(quantity, bool) or quantity <= 0:
+        raise PurchaseValidationError("Return quantity must be a positive integer.")
     purchase_id = getattr(purchase, "pk", purchase)
     lot_id = getattr(transit_lot, "pk", transit_lot)
     day = _date(return_date, "return_date")
@@ -747,12 +752,9 @@ def post_transit_purchase_return(*, purchase, transit_lot, quantity, return_date
                 purchase = Purchase.objects.select_for_update().select_related("supplier", "warehouse", "currency").get(pk=purchase_id)
                 if purchase.status != PurchaseStatus.POSTED:
                     raise PurchaseValidationError("Only a posted purchase can be returned.")
-                from goods_in_transit.models import GoodsInTransitLot, TransitLotStatus
                 lot = GoodsInTransitLot.objects.select_for_update().select_related("product", "currency", "destination_warehouse").get(pk=lot_id)
                 if lot.purchase_id != purchase.pk or lot.status != TransitLotStatus.OPEN:
                     raise PurchaseValidationError("Transit lot does not belong to the posted purchase or is not open.")
-                if quantity <= 0 or not isinstance(quantity, int) or isinstance(quantity, bool):
-                    raise PurchaseValidationError("Return quantity must be a positive integer.")
                 if quantity > lot.remaining_quantity:
                     raise PurchaseValidationError("Return exceeds remaining Transit quantity.")
                 if day < purchase.purchase_date:
@@ -784,7 +786,12 @@ def post_transit_purchase_return(*, purchase, transit_lot, quantity, return_date
                 attribute_journal_line(journal.lines.get(account=payable), party=purchase.supplier, user=actor)
                 remaining = lot.remaining_quantity - quantity
                 lot.remaining_quantity = remaining
-                lot.status = TransitLotStatus.CLOSED if remaining == 0 else TransitLotStatus.OPEN
+                # A supplier claim removes only company property. Customer units
+                # still on the road must remain receivable at the destination.
+                lot.status = (
+                    TransitLotStatus.OPEN if remaining or pending_transit_custody(lot)
+                    else TransitLotStatus.CLOSED
+                )
                 lot.save(allow_state_transition=True, update_fields={"remaining_quantity", "status"})
                 result = PurchaseReturn.objects.create(
                     document_number=document_number, purchase=purchase, inventory_return=None, transit_lot=lot,
@@ -801,9 +808,17 @@ def post_transit_purchase_return(*, purchase, transit_lot, quantity, return_date
         raise PurchaseValidationError("Goods in Transit lot does not exist.") from exc
     except DuplicateOperationError:
         record = IdempotencyRecord.objects.filter(key=idempotency_key).first()
-        if record is not None and (record.response_body or {}).get("fingerprint") == fingerprint:
-            return PurchaseReturn.objects.get(pk=record.response_body["purchase_return_id"])
-        raise
+        if record is None or record.operation != "purchase-return.transit.post":
+            raise
+        body = record.response_body or {}
+        if body.get("fingerprint") != fingerprint or not body.get("purchase_return_id"):
+            raise PurchaseValidationError("This key was used for a different Transit supplier return.")
+        result = PurchaseReturn.objects.get(pk=body["purchase_return_id"])
+        if result.created_by_id != getattr(actor, "pk", None):
+            raise PurchaseValidationError("This key was used for a different Transit supplier return.")
+        return result
+
+
 @transaction.atomic
 def reverse_purchase_return(purchase_return, *, reason, user=None, idempotency_key=None, require_open_period=False):
     actor = _actor(user)
