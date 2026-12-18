@@ -37,6 +37,7 @@ from fiscal_periods.services import (
 from currencies.models import Currency
 from products.services import create_product
 from security.models import AuditAction, AuditEvent
+from security.recovery_readiness import inspect_disposable_recovery
 from uom.services import create_uom
 from warehouses.services import create_warehouse
 
@@ -126,6 +127,55 @@ class InventoryFixture:
 
 
 class FoundationTests(InventoryFixture, TestCase):
+    def test_transfer_cannot_consume_receipt_from_future_date(self):
+        """Unacknowledged ordinary transfer cannot use future physical stock."""
+        self._map()
+        destination = create_warehouse(name="Historical destination", user=self.user)
+        self._map(destination)
+        self._receive(quantity=5, unit_cost="100")
+        before = (StockMovement.objects.count(), JournalEntry.objects.count())
+        with self.assertRaises(InventoryValidationError):
+            transfer_stock(
+                product=self.product, source_warehouse=self.warehouse,
+                destination_warehouse=destination, quantity=1,
+                movement_date=date(2026, 1, 14), reference="HISTORICAL-TRANSFER",
+                description="No future stock consumption", user=self.user,
+                idempotency_key="historical-transfer",
+            )
+        self.assertEqual((StockMovement.objects.count(), JournalEntry.objects.count()), before)
+        self.assertEqual(stock_for(self.product, self.warehouse), 5)
+        self.assertEqual(stock_for(self.product, destination), 0)
+
+    def test_ordinary_issue_cannot_consume_receipt_from_future_date(self):
+        """Manual negative-stock policy is not authorized by an ordinary issue."""
+        self._receive(quantity=5, unit_cost="100")
+        before = StockMovement.objects.count()
+        with self.assertRaises(InventoryValidationError):
+            issue_stock(
+                product=self.product, warehouse=self.warehouse, quantity=1,
+                movement_date=date(2026, 1, 14), reference="HISTORICAL-ISSUE",
+                user=self.user, idempotency_key="historical-issue",
+            )
+        self.assertEqual(StockMovement.objects.count(), before)
+        self.assertEqual(stock_for(self.product, self.warehouse), 5)
+
+    def test_historical_issue_uses_only_cost_available_on_its_date(self):
+        self._receive(quantity=5, unit_cost="100")
+        receive_stock(product=self.product, warehouse=self.warehouse,
+                      quantity=5, unit_cost="200", currency=self.afn,
+                      movement_date=date(2026, 1, 17), reference="LATER-RECEIPT", user=self.user)
+        day = date(2026, 1, 16)
+        self.assertEqual(stock_for(self.product, self.warehouse, as_of=day), 5)
+        issued = issue_stock(product=self.product, warehouse=self.warehouse,
+                             quantity=1, movement_date=day,
+                             reference="EARLIER-ISSUE", user=self.user)
+        self.assertEqual(issued.unit_cost_afn, Decimal("100.0000"))
+        self.assertEqual(stock_for(self.product, self.warehouse, as_of=day), 4)
+        with connection.cursor() as cursor:
+            self.assertEqual(inspect_disposable_recovery(cursor)["checked_stock_movements"], 3)
+        self.assertEqual((issued.qty_before, issued.qty_after), (10, 9))
+        self.assertEqual(stock_for(self.product, self.warehouse), 9)
+
     def test_valid_movement_creation(self):
         movement = self._receive()
         self.assertEqual(movement.movement_type, MovementType.PURCHASE_RECEIPT)
@@ -982,29 +1032,54 @@ class TransferCostTests(TransferFixture, TestCase):
             stock_for(self.product, self.source)
             + stock_for(self.product, self.dest), 300)
 
-    def test_backdated_transfer_deterministic(self):
+    def test_backdated_transfer_before_first_receipt_is_atomic(self):
         self._map_pair()
         receive_stock(
             product=self.product, warehouse=self.source, quantity=100,
             unit_cost="10", currency=self.afn,
             movement_date=date(2026, 1, 10), reference="RCV-B1",
             user=self.user)
-        transfer_stock(
+        models = (StockMovement, JournalEntry, AuditEvent, IdempotencyRecord)
+        before = [model.objects.count() for model in models]
+        with self.assertRaisesRegex(InventoryValidationError, "0 -> -40"):
+            transfer_stock(
+                product=self.product, source_warehouse=self.source,
+                destination_warehouse=self.dest, quantity=40,
+                movement_date=date(2026, 1, 5), reference="TRF-BACK",
+                description="Backdated correction", user=self.user)
+        self.assertEqual([model.objects.count() for model in models], before)
+        self.assertEqual(stock_for(self.product, self.source), 100)
+        self.assertEqual(stock_for(self.product, self.dest), 0)
+
+    def test_backdated_transfer_deterministic(self):
+        self._map_pair()
+        for day, quantity, cost in [(1, 60, "10"), (10, 40, "20")]:
+            receive_stock(
+                product=self.product, warehouse=self.source, quantity=quantity,
+                unit_cost=cost, currency=self.afn,
+                movement_date=date(2026, 1, day), reference=f"RCV-B{day}",
+                user=self.user)
+        day = date(2026, 1, 5)
+        out, inn = transfer_stock(
             product=self.product, source_warehouse=self.source,
             destination_warehouse=self.dest, quantity=40,
-            movement_date=date(2026, 1, 5), reference="TRF-BACK",
+            movement_date=day, reference="TRF-BACK",
             description="Backdated correction", user=self.user)
         rows = list(movements_for(self.product, self.source))
         self.assertEqual(
-            [m.reference for m in rows], ["TRF-BACK", "RCV-B1"])
-        out = StockMovement.objects.get(
-            reference="TRF-BACK",
-            movement_type=MovementType.TRANSFER_OUT)
-        # Basis is post-time AVCO (100@10 existed at posting); replay is by
-        # date. Semantics match issue_stock; documented, deterministic.
+            [m.reference for m in rows], ["RCV-B1", "TRF-BACK", "RCV-B10"])
         self.assertEqual(out.unit_cost, Decimal("10.0000"))
+        self.assertEqual(inn.unit_cost, out.unit_cost)
+        self.assertEqual(out.journal_entry_id, inn.journal_entry_id)
+        entry = out.journal_entry
+        self.assertEqual((entry.total_debit, entry.total_credit), (400, 400))
+        self.assertEqual(stock_for(self.product, self.source, as_of=day), 20)
+        self.assertEqual(stock_for(self.product, self.dest, as_of=day), 40)
         self.assertEqual(stock_for(self.product, self.source), 60)
         self.assertEqual(stock_for(self.product, self.dest), 40)
+        self.assertEqual(avco_for(self.product, self.source), Decimal("16.6667"))
+        with connection.cursor() as cursor:
+            self.assertEqual(inspect_disposable_recovery(cursor)["checked_stock_movements"], 4)
 
     def test_transfer_after_zero_reset(self):
         self._map_pair()
@@ -1282,6 +1357,15 @@ class Stage64Tests(InventoryFixture, TestCase):
             movement_date=self.day, reference=self._number("ADJ"),
             description="Physical count correction", user=self.user,
             **kwargs)
+
+    def test_adjustment_and_shortage_cannot_use_future_receipts(self):
+        self._receive(quantity=5, unit_cost="100")
+        for operation in (record_shortage, adjust_stock_out):
+            with self.subTest(operation=operation), self.assertRaises(InventoryValidationError):
+                operation(product=self.product, warehouse=self.warehouse, quantity=1,
+                          movement_date=date(2026, 1, 14), reference="EARLY",
+                          description="Count correction", user=self.user)
+        self.assertEqual(StockMovement.objects.count(), 1)
 
     def test_positive_adjustment_stock_cost_and_audit(self):
         m = self._adjust_in()

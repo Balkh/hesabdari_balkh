@@ -16,7 +16,7 @@ from parties.services import PartyValidationError, resolve_party
 from party_ledger.services import attribute_journal_line
 from security.models import AuditAction
 from security.services import record_audit_event
-from purchases.models import Purchase, PurchaseStatus
+from purchases.models import Purchase, PurchaseStatus, PurchaseReturnStatus, SupplierRefund, SupplierRefundStatus
 
 from .models import (
     SupplierAdvance, SupplierAdvanceStatus,
@@ -109,6 +109,25 @@ def advance_available(advance):
 def purchase_advance_allocated(purchase):
     used = SupplierAdvanceAllocation.objects.filter(purchase=purchase).exclude(reversal__isnull=False).aggregate(total=models.Sum("amount"))["total"] or Decimal("0.00")
     return quantize_half_up(used, 2)
+
+
+def purchase_advance_payable_remaining(purchase):
+    """Document-linked payable cap in the purchase currency.
+
+    A posted return debits 2110; a posted refund credits that same claim
+    back. Reversed documents no longer affect the cap. General party-level
+    payments have no invoice allocation link and are not guessed here.
+    Caller serializes on the Purchase row.
+    """
+    returns = purchase.purchase_returns.filter(status=PurchaseReturnStatus.POSTED, currency_id=purchase.currency_id)
+    returned = returns.aggregate(total=models.Sum("amount"))["total"] or Decimal("0.00")
+    refunded = SupplierRefund.objects.filter(
+        purchase_return__in=returns, status=SupplierRefundStatus.POSTED,
+        claim_currency_id=purchase.currency_id,
+    ).aggregate(total=models.Sum("claim_amount"))["total"] or Decimal("0.00")
+    if refunded > returned:
+        raise SupplierAdvanceValidationError("Supplier refund history exceeds posted purchase returns.")
+    return quantize_half_up(purchase.total - returned + refunded - purchase_advance_allocated(purchase), 2)
 
 
 def _advance_snapshot(advance):
@@ -222,7 +241,7 @@ def allocate_supplier_advance(*, advance, purchase, amount, user=None, idempoten
                     raise SupplierAdvanceValidationError("Advance and purchase currencies must match.")
                 assert_posting_date_open(purchase.purchase_date)
                 available = advance_available(advance)
-                purchase_remaining = quantize_half_up(purchase.total - purchase_advance_allocated(purchase), 2)
+                purchase_remaining = purchase_advance_payable_remaining(purchase)
                 if available <= 0:
                     raise SupplierAdvanceValidationError("Supplier advance has no remaining balance.")
                 if purchase_remaining <= 0:

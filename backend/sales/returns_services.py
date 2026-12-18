@@ -143,17 +143,7 @@ def _remaining_invoice_receivable(sale):
     """
     from allocations.services import invoice_outstanding
 
-    outstanding = invoice_outstanding(sale)
-    prior = SalesReturn.objects.filter(
-        sale=sale, status=SalesReturnStatus.POSTED
-    ).aggregate(
-        entitlement=Sum("entitlement_amount"),
-        refundable=Sum("refundable_amount"),
-    )
-    prior_entitlement = prior["entitlement"] or Decimal("0.00")
-    prior_refundable = prior["refundable"] or Decimal("0.00")
-    prior_receivable_reduction = prior_entitlement - prior_refundable
-    return max(quantize_half_up(outstanding - prior_receivable_reduction, 2), Decimal("0.00"))
+    return invoice_outstanding(sale)
 
 
 def _remaining_line_entitlement(sale_line):
@@ -256,6 +246,8 @@ def create_sales_return(*, sale_line, warehouse, quantity, return_date,
         sale = line.sale
         if sale.status != SaleStatus.FINALIZED:
             raise ReturnValidationError("Only finalized Sales can be returned")
+        if day < sale.sale_date:
+            raise ReturnValidationError("A return cannot predate the sale")
         assert_posting_date_open(day)
 
         if idempotency_key:
@@ -511,6 +503,8 @@ def create_refund(*, sales_return, refund_date, refund_currency, entitlement_amo
         ).get(pk=getattr(sales_return, "pk", sales_return))
         if ret.status != SalesReturnStatus.POSTED:
             raise ReturnValidationError("Only a posted Sales Return can be refunded")
+        if day < ret.return_date:
+            raise ReturnValidationError("A refund cannot predate the return")
         assert_posting_date_open(day)
         entitlement_currency = ret.entitlement_currency
         refund_currency = _currency(refund_currency)
@@ -648,12 +642,14 @@ def reverse_refund(refund, *, reason, user=None):
         if cross is not None:
             if cross.status != CrossCurrencyRefundStatus.POSTED:
                 raise ReturnValidationError("Cross-currency Refund is already reversed")
-            reverse_journal(cross.entitlement_journal, reason, actor, _allow_cross_currency_refund=True)
+            credit_reversal = reverse_journal(cross.entitlement_journal, reason, actor, _allow_cross_currency_refund=True)
             reverse_journal(cross.cash_journal, reason, actor, _allow_cross_currency_refund=True)
             CrossCurrencyRefund.objects.filter(pk=cross.pk).update(status=CrossCurrencyRefundStatus.REVERSED)
             cross.status = CrossCurrencyRefundStatus.REVERSED
         else:
-            reverse_journal(obj.journal_entry, reason, actor)
+            credit_reversal = reverse_journal(obj.journal_entry, reason, actor)
+        attribute_journal_line(credit_reversal.lines.get(account__code=CUSTOMER_CREDIT_ACCOUNT),
+                               party=obj.sales_return.sale.customer, user=actor)
         Refund.objects.filter(pk=obj.pk).update(status=RefundStatus.REVERSED)
         obj.status = RefundStatus.REVERSED
         record_audit_event(
@@ -723,6 +719,8 @@ def reverse_sales_return(sales_return, *, reversal_date, reason, user=None,
                         "Transit return reversal is blocked because this lot has confirmed loss without "
                         "a posted purchase-wide loss valuation replay."
                     )
+        if day < ret.return_date:
+            raise ReturnValidationError("A reversal cannot predate the return")
         if ret.refunds.filter(status=RefundStatus.POSTED).exists():
             raise ReturnValidationError(
                 "Reverse all posted Refunds before reversing the Sales Return"
@@ -759,6 +757,8 @@ def reverse_sales_return(sales_return, *, reversal_date, reason, user=None,
         entitlement_reversal = reverse_journal(
             ret.entitlement_journal, reason, actor
         )
+        for line in entitlement_reversal.lines.filter(account__code__in=(RECEIVABLE_ACCOUNT, CUSTOMER_CREDIT_ACCOUNT)):
+            attribute_journal_line(line, party=ret.sale.customer, user=actor)
         cogs_reversal = reverse_journal(ret.cogs_journal, reason, actor)
 
         reversal = SalesReturnReversal.objects.create(

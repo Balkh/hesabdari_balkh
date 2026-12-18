@@ -135,3 +135,102 @@ class LandedCostConcurrentPostingTests(AuditTriggerAwareTransactionTestCase):
         self.assertEqual(self.cost.valuation_adjustments.count(), 1)
         self.assertEqual(self.issue.unit_cost_afn, Decimal("12.0000"))
         self.assertEqual(avco_for(self.product, self.warehouse), Decimal("13.0000"))
+
+
+
+    def test_landed_cost_and_period_close_are_serialized(self):
+        """Closing must not overtake an already validated financial journal."""
+        import queue
+        import time
+        from unittest.mock import patch
+        from django.db import connections
+        from accounting import services as accounting_services
+        from fiscal_periods.services import create_period, close_period, PeriodValidationError
+        from security.audit_chain import verify_audit_chain
+
+        period = create_period(name="Landed cost close race", start_date=self.day, end_date=self.day)
+        before = JournalEntry.objects.count()
+        reached_write = threading.Event()
+        release = threading.Event()
+        close_finished = threading.Event()
+        pids = queue.Queue()
+        outcomes = queue.Queue()
+        original_persist = accounting_services._persist_entry
+
+        def pause_at_write(**kwargs):
+            if kwargs.get("source_type") == "LANDED_COST":
+                reached_write.set()
+                if not release.wait(30):
+                    raise AssertionError("Posting worker was not released")
+            return original_persist(**kwargs)
+
+        def poster():
+            close_old_connections()
+            try:
+                actor = get_user_model().objects.get(pk=self.user.pk)
+                post_landed_cost(cost_document=self.cost.pk, user=actor)
+                outcomes.put(("post", "committed"))
+            except Exception as exc:
+                outcomes.put(("post", type(exc).__name__))
+            finally:
+                connections.close_all()
+
+        def closer():
+            close_old_connections()
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_backend_pid()")
+                    pids.put(cursor.fetchone()[0])
+                actor = get_user_model().objects.get(pk=self.user.pk)
+                close_period(period, user=actor)
+                outcomes.put(("close", "committed"))
+            except Exception as exc:
+                outcomes.put(("close", type(exc).__name__))
+            finally:
+                close_finished.set()
+                connections.close_all()
+
+        posting = threading.Thread(target=poster)
+        closing = threading.Thread(target=closer)
+        started_close = False
+        ordering = None
+        with patch.object(accounting_services, "_persist_entry", side_effect=pause_at_write):
+            posting.start()
+            try:
+                self.assertTrue(reached_write.wait(20), "Landed cost did not reach journal persistence")
+                closing.start()
+                started_close = True
+                pid = pids.get(timeout=15)
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    if close_finished.is_set():
+                        ordering = "close-first"
+                        break
+                    with connection.cursor() as cursor:
+                        cursor.execute("SELECT wait_event_type FROM pg_stat_activity WHERE pid = %s", [pid])
+                        row = cursor.fetchone()
+                    if row and row[0] == "Lock":
+                        ordering = "post-first"
+                        break
+                    time.sleep(0.02)
+                self.assertIsNotNone(ordering, "Could not establish the competing transaction ordering")
+            finally:
+                release.set()
+                posting.join(45)
+                if started_close:
+                    closing.join(45)
+        self.assertFalse(posting.is_alive() or closing.is_alive())
+        result = dict([outcomes.get_nowait(), outcomes.get_nowait()])
+        self.assertEqual(result["close"], "committed", result)
+        period.refresh_from_db()
+        self.cost.refresh_from_db()
+        self.assertEqual(period.status, "CLOSED")
+        self.assertTrue(verify_audit_chain()["valid"])
+        if ordering == "close-first":
+            self.assertNotEqual(result["post"], "committed",
+                                f"Journal committed after close: {result}; count={JournalEntry.objects.count()}")
+            self.assertEqual(JournalEntry.objects.count(), before)
+            self.assertEqual(self.cost.status, LandedCostStatus.DRAFT)
+        else:
+            self.assertEqual(result["post"], "committed", result)
+            self.assertEqual(self.cost.status, LandedCostStatus.POSTED)

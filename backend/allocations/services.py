@@ -8,7 +8,7 @@ from django.utils import timezone
 from accounting.models import Account
 from accounting.services import _as_date, post_journal, reverse_journal
 from core.dates import gregorian_to_jalali
-from core.idempotency import DuplicateOperationError, IdempotencyRecord, idempotent_operation
+from core.idempotency import DuplicateOperationError, IdempotencyRecord, bounded_reference, idempotent_operation
 from core.money import quantize_half_up
 from fiscal_periods.services import assert_posting_date_open
 from parties.models import Party
@@ -17,7 +17,7 @@ from security.models import AuditAction
 from security.services import record_audit_event
 
 from payments.models import Payment, PaymentPurpose, CrossCurrencySettlement, CrossCurrencySettlementStatus
-from sales.models import PaymentMode, Sale, SaleStatus
+from sales.models import PaymentMode, Sale, SaleStatus, SalesReturn, SalesReturnStatus
 
 from .models import CustomerAllocation, CustomerAllocationReversal
 
@@ -43,7 +43,7 @@ def _amount(value, field="amount"):
         amount = quantize_half_up(Decimal(str(value)), 2)
     except (InvalidOperation, TypeError, ValueError, ArithmeticError) as exc:
         raise AllocationValidationError(f"{field} must be a valid positive number") from exc
-    if amount <= 0:
+    if not amount.is_finite() or amount <= 0:
         raise AllocationValidationError(f"{field} must be greater than zero")
     return amount
 
@@ -68,6 +68,8 @@ def _active_allocations(payment):
 
 def payment_available(payment):
     """Remaining amount of a Payment that is still legally allocatable."""
+    if not Payment.objects.filter(pk=payment.pk, journal_entry__status="POSTED").exists():
+        return Decimal("0.00")
     active = _active_allocations(payment)
     settlement = getattr(payment, "cross_currency_settlement", None)
     if settlement is not None:
@@ -89,7 +91,13 @@ def invoice_outstanding(sale):
     """Invoice outstanding in the invoice currency; cash Sales are always settled."""
     if sale.payment_mode == PaymentMode.CASH:
         return Decimal("0.00")
-    return quantize_half_up(sale.total - invoice_allocated(sale), 2)
+    # The refundable portion went to customer credit, not receivables.
+    returns = SalesReturn.objects.filter(sale=sale, status=SalesReturnStatus.POSTED).aggregate(
+        entitlement=models.Sum("entitlement_amount"), refundable=models.Sum("refundable_amount"),
+    )
+    reduction = (returns["entitlement"] or 0) - (returns["refundable"] or 0)
+    outstanding = quantize_half_up(sale.total - invoice_allocated(sale) - reduction, 2)
+    return max(Decimal("0.00"), outstanding)
 
 
 def _assert_same_currency(payment, sale):
@@ -115,15 +123,20 @@ def _allocation_snapshot(allocation):
     }
 
 
-def _retry(key, fingerprint):
+def _retry(key, fingerprint, settlement_id, actor):
     record = IdempotencyRecord.objects.get(key=key)
     stored = record.response_body or {}
-    if stored.get("fingerprint") != fingerprint:
+    if record.operation != OPERATION or stored.get("fingerprint") != fingerprint:
         raise AllocationValidationError("This idempotency key was used for a different allocation.")
     allocation_id = stored.get("allocation_id")
     if not allocation_id:
         raise DuplicateOperationError("Original allocation is still in progress; retry.")
-    return CustomerAllocation.objects.select_related("payment", "sale", "currency").get(pk=allocation_id)
+    allocation = CustomerAllocation.objects.select_related("payment", "sale", "currency").get(pk=allocation_id)
+    if allocation.created_by_id != getattr(actor, "pk", None):
+        raise AllocationValidationError("This allocation belongs to a different user.")
+    if allocation.settlement_id != settlement_id:
+        raise AllocationValidationError("This key was used with a different settlement.")
+    return allocation
 
 
 def _fingerprint(*, payment, sale, requested_amount):
@@ -141,7 +154,7 @@ def _post_customer_reclass(*, payment, amount, posting_date, user, source_id, id
         lines=[
             {"account": debit, "debit": amount, "reference": source_id},
             {"account": credit, "credit": amount, "reference": source_id},
-        ], source_type="CUSTOMER_ALLOCATION", source_id=source_id,
+        ], source_type="CUSTOMER_ALLOCATION", source_id=bounded_reference(source_id, limit=80),
         currency=payment.currency, rate=payment.journal_entry.rate,
         rate_date=payment.journal_entry.rate_date, created_by=user,
         idempotency_key=idempotency_key,
@@ -166,6 +179,7 @@ def allocate_payment(*, payment, sale, amount, user=None, idempotency_key=None, 
     if not isinstance(idempotency_key, str) or not idempotency_key or len(idempotency_key) > 128:
         raise AllocationValidationError("A valid idempotency key is required")
 
+    settlement_id = getattr(settlement, "pk", settlement)
     fingerprint = _fingerprint(payment=_resolve_payment(payment), sale=_resolve_sale(sale), requested_amount=requested)
     try:
         with idempotent_operation(key=idempotency_key, operation=OPERATION) as record:
@@ -180,9 +194,10 @@ def allocate_payment(*, payment, sale, amount, user=None, idempotency_key=None, 
             if payment.party_id != sale.customer_id:
                 raise AllocationValidationError("Payment customer must match the Sale customer")
             if settlement is not None:
-                settlement = CrossCurrencySettlement.objects.select_for_update().select_related(
-                    "debt_currency", "payment_currency", "party"
-                ).get(pk=getattr(settlement, "pk", settlement))
+                try:
+                    settlement = CrossCurrencySettlement.objects.select_for_update().get(pk=settlement_id)
+                except CrossCurrencySettlement.DoesNotExist as exc:
+                    raise AllocationValidationError("Settlement does not exist.") from exc
                 if settlement.payment_id != payment.pk:
                     raise AllocationValidationError("Settlement must belong to the Payment.")
                 if settlement.party_id != payment.party_id or settlement.party_id != sale.customer_id:
@@ -192,6 +207,8 @@ def allocate_payment(*, payment, sale, amount, user=None, idempotency_key=None, 
                 if settlement.debt_currency_id != sale.currency_id or settlement.payment_currency_id != payment.currency_id:
                     raise AllocationValidationError("Settlement currencies must match the Sale debt currency and Payment currency.")
             else:
+                if hasattr(payment, "cross_currency_settlement"):
+                    raise AllocationValidationError("Allocate this payment through its cross-currency settlement.")
                 _assert_same_currency(payment, sale)
             assert_posting_date_open(sale.sale_date)
             assert_posting_date_open(payment.payment_date)
@@ -214,9 +231,17 @@ def allocate_payment(*, payment, sale, amount, user=None, idempotency_key=None, 
                 if requested > outstanding:
                     raise AllocationValidationError("Cross-currency allocation cannot exceed the invoice outstanding amount.")
                 applied = requested
-                payment_amount_applied = quantize_half_up(applied * settlement.agreed_rate, 2)
-                if payment_amount_applied > available:
-                    raise AllocationValidationError("Settlement allocation exceeds the Payment's remaining capacity.")
+                # Round the cumulative debt once. Active cash shares can differ
+                # by a cent after a partial reversal. Use the posted total on closure.
+                if requested == settlement_debt_available:
+                    payment_amount_applied = available
+                else:
+                    target = quantize_half_up((used_debt + applied) * settlement.agreed_rate, 2)
+                    payment_amount_applied = target - (settlement.payment_amount - available)
+                    if not 0 < payment_amount_applied < available:
+                        raise AllocationValidationError(
+                            "Combine allocations to leave positive amounts in both currencies."
+                        )
                 excess = Decimal("0.00")
             else:
                 if requested > available:
@@ -230,7 +255,7 @@ def allocate_payment(*, payment, sale, amount, user=None, idempotency_key=None, 
                 journal = _post_customer_reclass(
                     payment=payment, amount=applied, posting_date=payment.payment_date, user=actor,
                     source_id=f"{payment.document_number}:{sale.document_number}:{idempotency_key}",
-                    idempotency_key=f"{idempotency_key}:journal", debit_code=CUSTOMER_CREDIT_ACCOUNT,
+                    idempotency_key=bounded_reference(f"{idempotency_key}:journal"), debit_code=CUSTOMER_CREDIT_ACCOUNT,
                     credit_code=RECEIVABLE_ACCOUNT,
                     description=f"Apply customer credit {payment.document_number} to {sale.document_number}",
                 )
@@ -239,7 +264,7 @@ def allocate_payment(*, payment, sale, amount, user=None, idempotency_key=None, 
                 journal = _post_customer_reclass(
                     payment=payment, amount=excess, posting_date=payment.payment_date, user=actor,
                     source_id=f"{payment.document_number}:{sale.document_number}:{idempotency_key}",
-                    idempotency_key=f"{idempotency_key}:journal", debit_code=RECEIVABLE_ACCOUNT,
+                    idempotency_key=bounded_reference(f"{idempotency_key}:journal"), debit_code=RECEIVABLE_ACCOUNT,
                     credit_code=CUSTOMER_CREDIT_ACCOUNT,
                     description=f"Customer payment overage {payment.document_number} after {sale.document_number}",
                 )
@@ -258,7 +283,7 @@ def allocate_payment(*, payment, sale, amount, user=None, idempotency_key=None, 
             return allocation
     except DuplicateOperationError:
         if IdempotencyRecord.objects.filter(key=idempotency_key).exists():
-            return _retry(idempotency_key, fingerprint)
+            return _retry(idempotency_key, fingerprint, settlement_id, actor)
         raise
 
 
@@ -289,6 +314,9 @@ def reverse_allocation(allocation, *, reason, user=None, idempotency_key=None):
             journal_reversal = None
             if allocation.journal_entry_id:
                 journal_reversal = reverse_journal(allocation.journal_entry, reason.strip(), actor)
+                for code in (RECEIVABLE_ACCOUNT, CUSTOMER_CREDIT_ACCOUNT):
+                    attribute_journal_line(journal_reversal.lines.get(account__code=code),
+                                           party=allocation.payment.party, user=actor)
             reversal = CustomerAllocationReversal.objects.create(
                 allocation=allocation, journal_entry=journal_reversal, reason=reason.strip(),
                 created_by=actor, idempotency_key=idempotency_key,

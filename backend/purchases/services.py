@@ -7,6 +7,7 @@ from decimal import Decimal, InvalidOperation
 
 from django.contrib.auth import get_user_model
 from django.db import transaction
+from django.db.models import Sum
 from django.utils import timezone
 
 from accounting.coa import CANONICAL_COA
@@ -158,15 +159,15 @@ def _allocate(lines, discount):
     gross = sum((row["gross"] for row in lines), Decimal("0.00"))
     if discount > gross:
         raise PurchaseValidationError("Discount cannot exceed gross purchase value.")
-    allocated = Decimal("0.00")
-    for index, row in enumerate(lines):
-        if index == len(lines) - 1:
-            share = discount - allocated
-        elif gross == 0:
-            share = Decimal("0.00")
-        else:
-            share = quantize_half_up(discount * row["gross"] / gross, 2)
-        allocated += share
+    remaining = discount
+    gross_left = gross
+    for row in lines:
+        gross_left -= row["gross"]
+        share = quantize_half_up(discount * row["gross"] / gross, 2) if gross else Decimal("0.00")
+        # Keep rounding within both this line and the capacity of all later lines.
+        lower = max(Decimal("0.00"), remaining - gross_left)
+        share = min(row["gross"], remaining, max(lower, share))
+        remaining -= share
         row["discount"] = share
         row["net"] = row["gross"] - share
     return gross
@@ -617,6 +618,23 @@ def _purchase_return_year(day):
     return int(gregorian_to_jalali(day).split("/")[0])
 
 
+def _purchase_return_amount(purchase, source, quantity):
+    """Allocate an exact share of the source line under the purchase and receipt locks."""
+    line = next((line for line in purchase.lines.filter(
+        product_id=source.product_id, quantity=source.quantity,
+    ) if source.reference == f"{purchase.document_number}:LINE:{line.pk}"), None)
+    if line is None:
+        raise PurchaseValidationError("Purchase receipt does not match an invoice line.")
+    prior = PurchaseReturn.objects.filter(
+        purchase=purchase, inventory_return__source_movement=source, status=PurchaseReturnStatus.POSTED,
+    ).aggregate(units=Sum("quantity"), amount=Sum("amount"))
+    returned = (prior["units"] or 0) + quantity
+    if returned > line.quantity:
+        raise PurchaseValidationError("Purchase return exceeds invoiced quantity.")
+    target = quantize_half_up((line.net_total + line.freight_allocated) * returned / line.quantity, 2)
+    return target - (prior["amount"] or Decimal("0.00"))
+
+
 @transaction.atomic
 def post_purchase_return(*, purchase, product, quantity, source_movement,
                          return_date, reason, user=None,
@@ -675,9 +693,7 @@ def post_purchase_return(*, purchase, product, quantity, source_movement,
                     idempotency_key=f"{idempotency_key}:inventory",
                     acknowledge_negative=acknowledge_negative,
                 )
-                amount = quantize_half_up(
-                    source.unit_cost * Decimal(str(inv_return.quantity)), 2
-                )
+                amount = _purchase_return_amount(purchase, source, inv_return.quantity)
                 if amount <= 0:
                     raise PurchaseValidationError("Purchase return value must be greater than zero.")
                 inventory_account = resolve_warehouse_account(purchase.warehouse)
@@ -809,7 +825,9 @@ def reverse_purchase_return(purchase_return, *, reason, user=None, idempotency_k
     try:
         with idempotent_operation(key=idempotency_key, operation=PURCHASE_RETURN_REVERSE_OPERATION) as idem:
             with transaction.atomic():
-                result = PurchaseReturn.objects.select_for_update().select_related(
+                purchase_id = PurchaseReturn.objects.values_list("purchase_id", flat=True).get(pk=return_id)
+                Purchase.objects.select_for_update().get(pk=purchase_id)
+                result = PurchaseReturn.objects.select_for_update(of=("self",)).select_related(
                     "purchase", "supplier", "currency", "journal_entry"
                 ).get(pk=return_id)
                 if result.status == PurchaseReturnStatus.REVERSED:

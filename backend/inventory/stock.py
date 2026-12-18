@@ -23,40 +23,63 @@ from .models import StockMovement
 AVCO_DECIMALS = 4
 
 
-def movements_for(product, warehouse):
-    """Kardex-ordered posted movements for one (Product, Warehouse)."""
-    return StockMovement.objects.filter(
-        product=product, warehouse=warehouse
-    ).order_by("movement_date", "id")
+def movements_for(product, warehouse, *, as_of=None):
+    """Kardex-ordered posted movements through the optional inclusive date."""
+    rows = StockMovement.objects.filter(product=product, warehouse=warehouse)
+    if as_of is not None:
+        rows = rows.filter(movement_date__lte=as_of)
+    return rows.order_by("movement_date", "id")
 
 
-def stock_for(product, warehouse):
-    """Current integer stock derived from immutable movements (§11)."""
-    total = movements_for(product, warehouse).aggregate(
+def stock_for(product, warehouse, *, as_of=None):
+    """Integer stock derived from immutable movements (§11), optionally as of date."""
+    total = movements_for(product, warehouse, as_of=as_of).aggregate(
         total=Sum("quantity")
     )["total"]
     return int(total or 0)
 
 
-def avco_for(product, warehouse):
+def avco_for(product, warehouse, *, as_of=None):
     """4dp AVCO in AFN, including posted late landed-cost valuation layers."""
-    quantity, cost = valuation_for(product, warehouse)
+    quantity, cost = valuation_for(product, warehouse, as_of=as_of)
     if quantity <= 0:
         return None
     return quantize_half_up(cost / quantity, AVCO_DECIMALS)
 
 
-def valuation_for(product, warehouse):
+class HistoricalValuationError(ValueError):
+    pass
+
+
+def valuation_for(product, warehouse, *, as_of=None):
     """Return quantity and unrounded AFN cost basis from the canonical replay."""
     from purchases.landed_cost_posting import effective_valuation_for_product_warehouse
 
+    if as_of is not None:
+        from purchases.models import LandedCostAllocation, LandedCostStatus
+        from goods_in_transit.models import TransitLossEvent, TransitLossValuationStatus
+        # The current landed-cost replay does not expose effective historical
+        # layers. Fail closed for a date whose valuation would require them.
+        active_layers = LandedCostAllocation.objects.filter(
+            purchase_line__product=product, cost_document__status=LandedCostStatus.POSTED,
+            cost_document__reversal__isnull=True,
+        )
+        losses = TransitLossEvent.objects.filter(lot__product=product)
+        later_movements = StockMovement.objects.filter(product=product, movement_date__gt=as_of).exists()
+        if (active_layers.filter(cost_document__cost_date__gt=as_of).exists()
+                or (later_movements and (
+                    active_layers.exists() or losses.filter(valuation_status=TransitLossValuationStatus.POSTED).exists()
+                ))
+                or losses.filter(loss_date__gt=as_of).exists()
+                or losses.filter(valuation_reversal__reversal_date__gt=as_of).exists()):
+            raise HistoricalValuationError("Historical landed-cost/loss replay is required before posting.")
     layered = effective_valuation_for_product_warehouse(product, warehouse)
     if layered is not None:
         return layered
 
     quantity = 0
     cost = Decimal("0")
-    legs = movements_for(product, warehouse).values(
+    legs = movements_for(product, warehouse, as_of=as_of).values(
         "quantity", "unit_cost_afn"
     )
     for leg in legs.iterator():

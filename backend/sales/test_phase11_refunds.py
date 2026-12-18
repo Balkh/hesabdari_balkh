@@ -1,5 +1,5 @@
 import threading
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -10,11 +10,14 @@ from security.test_support import AuditTriggerAwareTransactionTestCase
 from accounting.coa import seed_chart_of_accounts
 from accounting.models import Account
 from accounting.services import JournalValidationError
+from allocations.services import allocate_payment, invoice_outstanding, reverse_allocation
+from payments.services import PaymentValidationError, create_payment, reverse_payment
 from categories.services import create_category
 from currencies.models import Currency
 from inventory.services import InventoryValidationError, assign_warehouse_account, issue_stock, receive_stock
 from inventory.stock import stock_for
 from parties.services import create_party
+from party_ledger.ledger import party_balance
 from products.services import create_product
 from uom.services import create_uom
 from warehouses.services import create_warehouse
@@ -30,7 +33,7 @@ from .returns_services import (
     reverse_sales_return,
 )
 from .services import (
-    create_sale, finalize_sale, finalize_warehouse_check, prepare_warehouse_check,
+    SalesValidationError, create_sale, finalize_sale, finalize_warehouse_check, prepare_warehouse_check,
 )
 from accounting.services import reverse_journal
 
@@ -133,6 +136,25 @@ class Phase11WorkflowTests(TestCase):
         finalize_warehouse_check(check=check)
         return sale, line
 
+    def test_sale_unit_must_belong_to_product_and_stay_active_until_posting(self):
+        def draft(unit):
+            return create_sale(
+                customer=self.customer, sale_date=self.day, currency=self.afn,
+                channel=SalesChannel.WHOLESALE, payment_mode=PaymentMode.CASH,
+                document_number="P11-UOM", lines=[{
+                    "product": self.product, "unit": unit, "quantity": 1, "unit_price": "100",
+                    "warehouse": self.warehouse,
+                }],
+            )
+        with self.assertRaises(SalesValidationError):
+            draft(create_uom(name="Unrelated"))
+        sale = draft(self.unit)
+        self.unit.is_active = False
+        self.unit.save(update_fields=["is_active"])
+        with self.assertRaises(SalesValidationError):
+            finalize_sale(sale=sale)
+        self.assertEqual(stock_for(self.product, self.warehouse), 20)
+
     def test_usd_return_refunded_in_afn_reduces_afn_cash_only(self):
         sale, line = self.make_sale(
             currency=self.usd, payment_mode=PaymentMode.CASH,
@@ -204,6 +226,45 @@ class Phase11WorkflowTests(TestCase):
             refund.journal_entry.lines.get(account__code="1110").credit,
             Decimal("4.00"),
         )
+
+    def test_payment_after_return_respects_invoice_balance_and_reversal_order(self):
+        sale, line = self.make_sale(currency=self.afn, payment_mode=PaymentMode.CREDIT,
+                                    document_number="P11-NET")
+        returned = create_sales_return(sale_line=line, warehouse=self.warehouse, quantity=2,
+                                       return_date=self.day, reason="Partial return")
+        self.assertEqual(invoice_outstanding(sale), Decimal("800.00"))
+        payment = create_payment(party=self.customer, payment_date=self.day,
+                                 currency=self.afn, amount=1000)
+        allocation = allocate_payment(payment=payment, sale=sale, amount=1000,
+                                      idempotency_key="p11-apply-after-return")
+        self.assertEqual((allocation.amount, allocation.credit_amount), (800, 200))
+        self.assertEqual(invoice_outstanding(sale), 0)
+        with self.assertRaises(PaymentValidationError):
+            reverse_payment(payment, reason="Still allocated")
+        with self.assertRaises(JournalValidationError):
+            reverse_journal(payment.journal_entry, "Still allocated", None)
+        reverse_allocation(allocation, reason="Correction", idempotency_key="p11-undo")
+        self.assertEqual(invoice_outstanding(sale), 800)
+        reverse_payment(payment, reason="Released")
+        reverse_sales_return(returned, reversal_date=self.day, reason="Correction")
+        self.assertEqual(invoice_outstanding(sale), 1000)
+        self.assertEqual(party_balance(self.customer, currency=self.afn, balance_type="RECEIVABLE")["balance"], 1000)
+
+    def test_return_refund_and_reversal_cannot_predate_their_source(self):
+        _, line = self.make_sale(currency=self.afn, payment_mode=PaymentMode.CASH,
+                                 document_number="P11-DATES")
+        args = dict(sale_line=line, warehouse=self.warehouse, quantity=2, reason="Dates")
+        with self.assertRaises(ReturnValidationError):
+            create_sales_return(**args, return_date=self.day - timedelta(days=1))
+        returned = create_sales_return(**args, return_date=self.day + timedelta(days=1))
+        with self.assertRaises(ReturnValidationError):
+            create_refund(sales_return=returned, refund_date=self.day, refund_currency=self.afn,
+                          entitlement_amount="200", reason="Too early")
+        with self.assertRaises(ReturnValidationError):
+            reverse_sales_return(returned, reversal_date=self.day, reason="Too early")
+        returned.refresh_from_db()
+        self.assertEqual(returned.status, SalesReturnStatus.POSTED)
+        self.assertFalse(returned.refunds.exists())
 
     def test_unpaid_credit_sale_return_reduces_receivable_without_refund(self):
         _sale, line = self.make_sale(
@@ -326,6 +387,7 @@ class Phase11WorkflowTests(TestCase):
             )
         reversed_refund = reverse_refund(refund, reason="Refund correction")
         self.assertEqual(reversed_refund.status, RefundStatus.REVERSED)
+        self.assertEqual(party_balance(self.customer, currency=self.usd, balance_type="CUSTOMER_CREDIT")["balance"], 200)
         reversal = reverse_sales_return(
             returned, reversal_date=self.day, reason="Return correction",
             document_number="P11-SRV-1", idempotency_key="p11-srv-1",
@@ -333,6 +395,7 @@ class Phase11WorkflowTests(TestCase):
         returned.refresh_from_db()
         self.assertEqual(returned.status, SalesReturnStatus.REVERSED)
         self.assertEqual(reversal.sales_return_id, returned.pk)
+        self.assertEqual(party_balance(self.customer, currency=self.usd, balance_type="CUSTOMER_CREDIT")["balance"], 0)
         self.assertEqual(stock_for(self.product, self.warehouse), 10)
 
 

@@ -36,6 +36,22 @@ class JournalContractTests(TestCase):
             {"account": self.revenue, "credit": amount},
         ]
 
+    def test_post_rejects_lines_that_only_balance_before_storage_rounding(self):
+        for debit, credit in [("debit", "credit"), ("credit", "debit")]:
+            with self.subTest(debit=debit), self.assertRaises(JournalValidationError):
+                post_journal(
+                    number=f"JE-ROUND-{debit}", posting_date="2026-09-09",
+                    description="Unrepresentable money", currency=self.afn,
+                    lines=[{"account": self.cash, debit: "1.004"},
+                           {"account": self.cash, debit: "1.004"},
+                           {"account": self.revenue, credit: "2.008"}],
+                )
+        self.assertFalse(JournalEntry.objects.exists())
+        entry = post_journal(number="JE-EXACT", posting_date="2026-09-09",
+                             description="Exact cents", currency=self.afn,
+                             lines=self._lines(Decimal("2.0100")))
+        verify_entry_totals(entry)
+
     def test_afn_post_stores_full_snapshot(self):
         entry = post_journal(
             number="JE-2201", posting_date="2026-09-09", description="AFN sale",

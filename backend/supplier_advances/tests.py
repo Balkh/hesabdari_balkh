@@ -201,3 +201,47 @@ def test_supplier_advance_idempotency_returns_same_document(setup_supplier_advan
     assert second.pk == first.pk
     assert SupplierAdvance.objects.count() == 1
     assert IdempotencyRecord.objects.filter(key="sadv-idempotent").count() == 1
+
+
+def test_purchase_return_reduces_supplier_advance_allocation_cap(setup_supplier_advance):
+    """A posted AFN 200 return reduces a 1,000 invoice's outstanding payable."""
+    from inventory.models import StockMovement
+    from purchases.services import post_purchase_return
+    from security.audit_chain import verify_audit_chain
+
+    user, afn, _, supplier, product, warehouse = setup_supplier_advance
+    day = date(2026, 9, 28)
+    purchase = create_purchase(
+        supplier=supplier, purchase_date=day, currency=afn, warehouse=warehouse,
+        lines=[{"product": product, "quantity": 5, "unit_price": "200.00"}],
+        user=user, document_number="PI-ADV-RETURN-CAP",
+    )
+    purchase = post_purchase(purchase=purchase, user=user)
+    source = StockMovement.objects.get(reference=f"{purchase.document_number}:LINE:{purchase.lines.get().pk}")
+    returned = post_purchase_return(
+        purchase=purchase, product=product, quantity=1, source_movement=source,
+        return_date=day, reason="Returned one unit", user=user,
+        idempotency_key="supplier-advance-return-cap",
+    )
+    assert returned.amount == Decimal("200.00")
+    assert party_balance(supplier, currency=afn, balance_type="PAYABLE")["balance"] == Decimal("800.00")
+    advance = create_supplier_advance(
+        supplier=supplier, advance_date=day, currency=afn, amount="1000.00",
+        user=user, idempotency_key="supplier-advance-cap-source",
+    )
+    before = JournalEntry.objects.count()
+    with pytest.raises(SupplierAdvanceValidationError):
+        allocate_supplier_advance(
+            advance=advance, purchase=purchase, amount="1000.00",
+            user=user, idempotency_key="supplier-advance-excess-after-return",
+        )
+    assert JournalEntry.objects.count() == before
+    assert not SupplierAdvanceAllocation.objects.filter(purchase=purchase).exists()
+    allocation = allocate_supplier_advance(
+        advance=advance, purchase=purchase, amount="800.00",
+        user=user, idempotency_key="supplier-advance-valid-after-return",
+    )
+    assert allocation.amount == Decimal("800.00")
+    assert party_balance(supplier, currency=afn, balance_type="PAYABLE")["balance"] == Decimal("0.00")
+    assert advance_available(advance) == Decimal("200.00")
+    assert verify_audit_chain()["valid"]

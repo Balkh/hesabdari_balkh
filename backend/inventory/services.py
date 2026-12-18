@@ -71,7 +71,7 @@ from .models import (
     StockMovement,
     WarehouseInventoryAccount,
 )
-from .stock import avco_for, stock_for
+from .stock import avco_for, stock_for, HistoricalValuationError
 
 
 class InventoryValidationError(ValueError):
@@ -384,6 +384,8 @@ def _create_movement(*, movement_type, product, warehouse, signed_quantity,
                      is_temporary_cost, idempotency_key, audit_reason,
                      gross_quantity=None, waste_quantity=None, source_party=None):
     product, warehouse = _lock_stock_identity(product, warehouse)
+    # Immutable running balances follow insertion order for recovery checks.
+    # Outflow eligibility and pricing are checked separately on the effective date.
     before = stock_for(product, warehouse)
     after = before + signed_quantity
     movement = StockMovement.objects.create(
@@ -540,6 +542,21 @@ def receive_stock(*, product, warehouse, quantity, unit_cost, currency,
     )
 
 
+def _check_historical_outflow(product, warehouse, day, resulting):
+    later = StockMovement.objects.filter(product=product, warehouse=warehouse, movement_date__gt=day)
+    if later.filter(quantity__lt=0).exists() or (resulting < 0 and later.exists()):
+        raise InventoryValidationError(
+            "Historical stock insertion requires reconciliation of later posted movements."
+        )
+
+
+def _historical_avco(product, warehouse, day):
+    try:
+        return avco_for(product, warehouse, as_of=day)
+    except HistoricalValuationError as exc:
+        raise InventoryValidationError(str(exc)) from exc
+
+
 @transaction.atomic
 def issue_stock(*, product, warehouse, quantity, movement_date, reference,
                 description="", user=None, idempotency_key=None,
@@ -566,7 +583,7 @@ def issue_stock(*, product, warehouse, quantity, movement_date, reference,
     resolved_product, resolved_warehouse = _lock_stock_identity(
         resolved_product, resolved_warehouse
     )
-    current = stock_for(resolved_product, resolved_warehouse)
+    current = stock_for(resolved_product, resolved_warehouse, as_of=day)
     resulting = current - units
     if resulting < 0:
         if not acknowledge_negative:
@@ -597,7 +614,7 @@ def issue_stock(*, product, warehouse, quantity, movement_date, reference,
     else:
         _require_active_masters(
             resolved_product, resolved_warehouse, _base_currency())
-        average = avco_for(resolved_product, resolved_warehouse)
+        average = _historical_avco(resolved_product, resolved_warehouse, day)
         if average is None:  # pragma: no cover - defensive; qty > 0 here
             raise InventoryValidationError(
                 "No cost basis is available for this issue."
@@ -608,6 +625,7 @@ def issue_stock(*, product, warehouse, quantity, movement_date, reference,
         clean_rate_day = day
         temporary = False
         reason = ""
+    _check_historical_outflow(resolved_product, resolved_warehouse, day, resulting)
     return _post_movement(
         movement_type=MovementType.SALES_ISSUE,
         product=resolved_product, warehouse=resolved_warehouse,
@@ -861,7 +879,7 @@ def transfer_stock(*, product, source_warehouse, destination_warehouse,
         resolved_product, resolved_source, resolved_dest
     )
     resolved_source, resolved_dest = locked_warehouses
-    current = stock_for(resolved_product, resolved_source)
+    current = stock_for(resolved_product, resolved_source, as_of=day)
     resulting = current - units
     if resulting < 0:
         if not acknowledge_negative:
@@ -898,7 +916,7 @@ def transfer_stock(*, product, source_warehouse, destination_warehouse,
             resolved_product, resolved_source, basis_currency)
         _require_active_masters(
             resolved_product, resolved_dest, basis_currency)
-        average = avco_for(resolved_product, resolved_source)
+        average = _historical_avco(resolved_product, resolved_source, day)
         if average is None:  # pragma: no cover - defensive; qty > 0 here
             raise InventoryValidationError(
                 "No cost basis is available for this transfer."
@@ -908,6 +926,9 @@ def transfer_stock(*, product, source_warehouse, destination_warehouse,
         clean_rate_day = day
         temporary = False
         reason = ""
+    _check_historical_outflow(resolved_product, resolved_source, day, resulting)
+    if StockMovement.objects.filter(product=resolved_product, warehouse=resolved_dest, movement_date__gt=day, quantity__lt=0).exists():
+        raise InventoryValidationError("Historical transfer requires reconciliation of later destination movements.")
     execute_kwargs = dict(
         product=resolved_product, source=resolved_source,
         dest=resolved_dest, units=units, day=day, currency=basis_currency,
@@ -985,8 +1006,9 @@ def _adjustment_operation(*, movement_type, product, warehouse, quantity,
         audit_reason = reason_label
         signed = units
     else:
-        current = stock_for(resolved_product, resolved_warehouse)
+        current = stock_for(resolved_product, resolved_warehouse, as_of=day)
         resulting = current - units
+        _check_historical_outflow(resolved_product, resolved_warehouse, day, resulting)
         if resulting < 0 and not acknowledge_negative:
             raise InventoryValidationError(
                 f"WARNING: this adjustment drives stock negative ({current} -> {resulting}); "
@@ -1006,7 +1028,7 @@ def _adjustment_operation(*, movement_type, product, warehouse, quantity,
         else:
             resolved_currency = _base_currency()
             _require_active_masters(resolved_product, resolved_warehouse, resolved_currency)
-            average = avco_for(resolved_product, resolved_warehouse)
+            average = _historical_avco(resolved_product, resolved_warehouse, day)
             if average is None:
                 raise InventoryValidationError("No cost basis is available for this adjustment.")
             cost, rate_value, rate_day, temporary = average, Decimal("1.0000"), day, False
@@ -1228,6 +1250,8 @@ def _post_return(*, return_type, source_type, movement_type, party_role,
     resolved_warehouse = resolve_warehouse(warehouse)
     if source.movement_type != source_type:
         raise InventoryValidationError("Source movement type is invalid for this return.")
+    if day < source.movement_date:
+        raise InventoryValidationError("A return cannot predate its source movement.")
     if source.reference != clean_document:
         raise InventoryValidationError(
             "Source document must match the original source movement reference."
@@ -1254,14 +1278,14 @@ def _post_return(*, return_type, source_type, movement_type, party_role,
             f"Return quantity exceeds remaining returnable quantity ({remaining})."
         )
     _require_active_masters(resolved_product, resolved_warehouse, source.currency)
-    resulting = stock_for(resolved_product, resolved_warehouse) + (
-        units if movement_type == MovementType.SALES_RETURN else -units
-    )
+    signed = units if movement_type == MovementType.SALES_RETURN else -units
+    resulting = stock_for(resolved_product, resolved_warehouse, as_of=day) + signed
+    if signed < 0:
+        _check_historical_outflow(resolved_product, resolved_warehouse, day, resulting)
     if resulting < 0 and not acknowledge_negative:
         raise InventoryValidationError(
             f"WARNING: this return drives stock negative; explicit acknowledgement is required."
         )
-    signed = units if movement_type == MovementType.SALES_RETURN else -units
     movement = _create_movement(
         movement_type=movement_type, product=resolved_product,
         warehouse=resolved_warehouse, signed_quantity=signed, movement_day=day,
@@ -1468,7 +1492,10 @@ def reverse_transit_sales_return_stock(*, return_movement, movement_date,
     assert_posting_date_open(day)
     product, warehouse = _lock_stock_identity(source.product, source.warehouse)
     units = source.quantity
-    current = stock_for(product, warehouse)
+    if day < source.movement_date:
+        raise InventoryValidationError("A reversal cannot predate its return movement.")
+    current = stock_for(product, warehouse, as_of=day)
+    _check_historical_outflow(product, warehouse, day, current - units)
     if current < units:
         raise InventoryValidationError(
             "Cannot reverse Transit return: returned quantity is no longer in warehouse stock."
@@ -1519,7 +1546,10 @@ def _reverse_sales_return_stock(*, inventory_return, movement_date, reference,
         raise InventoryValidationError("The linked movement is not a sales return movement.")
 
     product, warehouse = _lock_stock_identity(original.product, original.warehouse)
-    current = stock_for(product, warehouse)
+    if day < original.movement_date:
+        raise InventoryValidationError("A reversal cannot predate its return movement.")
+    current = stock_for(product, warehouse, as_of=day)
+    _check_historical_outflow(product, warehouse, day, current - return_record.quantity)
     if current < return_record.quantity:
         raise InventoryValidationError(
             "Cannot reverse this return because some returned goods are no longer in this warehouse."

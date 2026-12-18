@@ -16,7 +16,7 @@ via ``accounting.services.verify_entry_totals``.
 """
 
 from django.contrib.auth import get_user_model
-from django.db import transaction
+from django.db import connection, transaction
 
 from accounting.models import JournalEntry
 from core.dates import utc_timestamp
@@ -118,6 +118,41 @@ def find_period_for_date(value):
     return matches[0] if matches else None
 
 
+# Stable application-specific advisory lock namespace. Creation takes the
+# exclusive lock; financial transactions take the shared lock, including
+# bootstrap (when there is no period row to lock).
+_PERIOD_CATALOG_LOCK = 0x4853424C46504552
+
+
+def _lock_period_catalog(*, exclusive):
+    if connection.vendor == "postgresql":
+        if not connection.in_atomic_block:
+            raise PeriodValidationError("Fiscal period locks require an atomic transaction.")
+        sql = ("SELECT pg_advisory_xact_lock(%s)" if exclusive
+               else "SELECT pg_advisory_xact_lock_shared(%s)")
+        with connection.cursor() as cursor:
+            cursor.execute(sql, [_PERIOD_CATALOG_LOCK])
+    # SQLite's configured IMMEDIATE outer transaction serializes writers.
+
+
+def _find_locked_period(day):
+    _lock_period_catalog(exclusive=False)
+    if connection.vendor != "postgresql":
+        return find_period_for_date(day)
+    # Shared row locks permit independent postings in an open period, but
+    # conflict with close/reopen/lock transitions until the outer commit.
+    table = connection.ops.quote_name(FiscalPeriod._meta.db_table)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            f"SELECT id FROM {table} WHERE start_date <= %s AND end_date >= %s "
+            "ORDER BY id FOR SHARE", [day, day],
+        )
+        ids = [row[0] for row in cursor.fetchall()]
+    if len(ids) > 1:
+        raise PeriodValidationError(f"Ambiguous fiscal period resolution for {day}.")
+    return FiscalPeriod.objects.get(pk=ids[0]) if ids else None
+
+
 def assert_posting_date_open(value):
     """Allow posting only when ``value`` falls in an OPEN fiscal period.
 
@@ -126,7 +161,8 @@ def assert_posting_date_open(value):
     including when periods exist but none covers the date (no fallback).
     """
     day = _coerce_date(value, "posting_date")
-    period = find_period_for_date(day)
+    period = (_find_locked_period(day) if connection.in_atomic_block
+              else find_period_for_date(day))
     if period is not None:
         if period.status == PeriodStatus.OPEN:
             return period
@@ -140,13 +176,12 @@ def assert_posting_date_open(value):
 
 def lock_open_posting_period(day):
     """Lock the required open period for a workflow's posting transaction."""
+    if not connection.in_atomic_block:
+        raise PeriodValidationError("Fiscal period locks require an atomic transaction.")
     period = assert_posting_date_open(day)
     if period is None:
         raise PeriodValidationError("An open fiscal period is required for financial posting.")
-    locked = FiscalPeriod.objects.select_for_update().filter(pk=period.pk, status=PeriodStatus.OPEN).first()
-    if locked is None:
-        raise PeriodValidationError("The fiscal period is no longer open.")
-    return locked
+    return period
 
 
 # ---------------------------------------------------------------------------
@@ -170,6 +205,7 @@ def create_period(*, name, start_date, end_date, user=None):
     if start > end:
         raise PeriodValidationError("Fiscal period start_date cannot be after end_date.")
     with transaction.atomic():
+        _lock_period_catalog(exclusive=True)
         clash = FiscalPeriod.objects.filter(
             start_date__lte=end, end_date__gte=start
         ).order_by("id").first()

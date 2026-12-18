@@ -181,6 +181,45 @@ class PurchaseFoundationTests(TestCase):
         self.assertEqual(StockMovement.objects.count(), 0)
         self.assertEqual(PartyLedgerAttribution.objects.count(), 0)
 
+    def test_discount_rounding_cannot_overdraw_the_last_line(self):
+        for discount in ("0.02", "29.99"):
+            with self.subTest(discount=discount):
+                purchase = self._purchase(
+                    lines=[{"product": self.product, "quantity": 1, "unit_price": price}
+                           for price in ("10", "10", "10", "0.01")],
+                    discount=discount,
+                )
+                lines = list(purchase.lines.all())
+                self.assertEqual(sum(line.discount_allocated for line in lines), Decimal(discount))
+                self.assertTrue(all(0 <= line.discount_allocated <= line.line_total for line in lines))
+                self.assertEqual(sum(line.net_total for line in lines), purchase.total)
+
+    def test_partial_purchase_returns_conserve_invoiced_amount_after_reversal(self):
+        from .services import post_purchase_return, reverse_purchase_return
+        purchase = self._purchase(
+            lines=[{"product": self.product, "quantity": 3, "unit_price": "100"}],
+            discount="2", freight="1", document_number="PI-REMAINDER",
+        )
+        post_purchase(purchase=purchase, user=self.user)
+        source = StockMovement.objects.get(reference=f"{purchase.document_number}:LINE:{purchase.lines.get().pk}")
+
+        def claim(key):
+            return post_purchase_return(
+                purchase=purchase, product=self.product, quantity=1, source_movement=source,
+                return_date=self.day, reason="Defective", user=self.user, idempotency_key=key,
+            )
+
+        first = claim("first")
+        second = claim("second")
+        third = claim("third")
+        self.assertEqual([row.amount for row in (first, second, third)],
+                         [Decimal("99.67"), Decimal("99.66"), Decimal("99.67")])
+        reverse_purchase_return(second, reason="Correction", user=self.user, idempotency_key="undo")
+        replacement = claim("replacement")
+        self.assertEqual(first.amount + replacement.amount + third.amount, purchase.total)
+        self.assertEqual(party_balance(self.supplier, currency=self.afn, balance_type="PAYABLE")["balance"], 0)
+        self.assertEqual(stock_for(self.product, self.warehouse), 0)
+
     def test_create_valid_purchase_and_discount_allocation(self):
         purchase = self._purchase(
             discount="40", freight="25",

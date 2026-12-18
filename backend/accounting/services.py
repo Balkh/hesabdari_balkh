@@ -1,7 +1,7 @@
 import hashlib
 import json
 from datetime import date as date_class
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.utils import timezone
@@ -45,6 +45,9 @@ def _persist_entry(*, number, posting_date, description, lines, source_type, sou
                    currency, debit_total, credit_total, afn_total, rate_value,
                    rate_date_value, direction, created_by, idempotency_key=None):
     """Insert one POSTED entry with its lines. Caller owns the transaction."""
+    # Recheck under the transaction-scoped shared period lock. The earlier
+    # preflight is insufficient when another connection closes the period.
+    assert_posting_date_open(posting_date)
     entry = JournalEntry.objects.create(
         number=number, posting_date=posting_date, description=description,
         source_type=source_type, source_id=str(source_id), status=JournalStatus.POSTED,
@@ -149,6 +152,17 @@ def _resolve_idempotent_retry(key, fingerprint):
         raise DuplicateOperationError("Original submission is still in progress; retry") from None
 
 
+def _journal_amount(value):
+    # Each stored line must be representable at the same precision as the header.
+    try:
+        amount = Decimal(str(value))
+        if amount.is_finite() and amount == quantize_half_up(amount, 2):
+            return amount
+    except (InvalidOperation, ValueError, TypeError):
+        pass
+    raise JournalValidationError("Journal amounts must be finite with at most two decimal places")
+
+
 def post_journal(*, number, posting_date, description, lines, source_type="", source_id="",
                  currency=None, rate=None, rate_date=None, created_by=None, idempotency_key=None,
                  allow_unvalued_foreign=False):
@@ -167,10 +181,11 @@ def post_journal(*, number, posting_date, description, lines, source_type="", so
     original entry instead of posting again, and key reuse for a different
     operation is rejected.
     """
+    lines = list(lines or ())
     if not lines:
         raise JournalValidationError("A journal entry requires at least one line")
-    debit_total = sum((Decimal(str(line.get("debit", 0))) for line in lines), Decimal("0"))
-    credit_total = sum((Decimal(str(line.get("credit", 0))) for line in lines), Decimal("0"))
+    debit_total = sum((_journal_amount(line.get("debit", 0)) for line in lines), Decimal("0"))
+    credit_total = sum((_journal_amount(line.get("credit", 0)) for line in lines), Decimal("0"))
     if debit_total != credit_total:
         raise JournalValidationError("Total debit must equal total credit")
     if debit_total <= 0:
@@ -289,6 +304,8 @@ def reverse_journal(entry, reason, user, *, _allow_cross_currency_settlement=Fal
                     "Cross-currency refund journal legs must be reversed through the refund aggregate."
                 )
             payment_document = getattr(original, "payment_document", None)
+            if payment_document is not None and payment_document.allocations.filter(reversal__isnull=True).exists():
+                raise JournalValidationError("Reverse active allocations before reversing a payment journal.")
             if (not _allow_cross_currency_settlement) and payment_document is not None and hasattr(payment_document, "cross_currency_settlement"):
                 raise JournalValidationError(
                     "Cross-currency settlement payment journal must be reversed through the settlement aggregate."
