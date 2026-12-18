@@ -2,7 +2,7 @@ from django.db.models import Q
 from rest_framework import serializers
 
 from core.draft_inputs import MAX_DRAFT_LINES, DraftDocumentInput, DraftLineInput
-from .models import PurchaseDeliveryMode
+from .models import PurchaseDeliveryMode, PurchaseStatus
 from .services import update_purchase
 
 
@@ -42,8 +42,9 @@ def edit_purchase_draft(purchase, **changes):
     return update_purchase(purchase, **changes)
 
 
-def purchase_draft_edit_fields(purchase):
-    if purchase.lines.filter(
+def purchase_draft_edit_fields(purchase, *, include_posted_transit=False):
+    is_posted_transit = purchase.status == PurchaseStatus.POSTED and purchase.delivery_mode == PurchaseDeliveryMode.IN_TRANSIT
+    if not (include_posted_transit and is_posted_transit) and purchase.lines.filter(
         Q(transit_lot__isnull=False) | Q(landed_cost_allocations__isnull=False),
     ).exists():
         return None
@@ -69,3 +70,7 @@ def purchase_draft_edit_fields(purchase):
             "measured_weight_kg": str(line["measured_weight_kg"]) if line["measured_weight_kg"] is not None else None,
         } for line in lines],
     }
+
+
+def purchase_review_fields(purchase):
+    return purchase_draft_edit_fields(purchase, include_posted_transit=True)

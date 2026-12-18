@@ -8,7 +8,7 @@ from security.operation_registry import BINDING_TARGET_PURCHASE
 
 from . import approval_views, evidence_views, landed_cost_views, posting_views, review_views
 from .approval import CANCEL_OPERATION
-from .draft_inputs import PurchaseDraftInput, PurchaseDraftPatch, edit_purchase_draft, purchase_draft_edit_fields
+from .draft_inputs import PurchaseDraftInput, PurchaseDraftPatch, edit_purchase_draft, purchase_draft_edit_fields, purchase_review_fields
 from .models import Purchase, PurchaseStatus
 from .physical_return_views import posted_return_refunds, purchase_returns, reverse_posted_return, reverse_posted_return_refund
 from .posting import POST_OPERATION, workflow_posting_exists
@@ -23,7 +23,7 @@ draft_collection, draft_detail = draft_document_views(
     submitted_statuses=(PurchaseStatus.SUBMITTED, PurchaseStatus.APPROVED, PurchaseStatus.POSTED, PurchaseStatus.CANCELLED),
     submitted_filter=~Q(status=PurchaseStatus.POSTED) | Q(workflow_posting_exists(), posted_at__isnull=False),
     review_version=purchase_review_version, inspect_submission_operations=(POST_OPERATION, CANCEL_OPERATION),
-    review_fields=purchase_draft_edit_fields, submitted_details=review_views.purchase_submission_details,
+    review_fields=purchase_review_fields, submitted_details=review_views.purchase_submission_details,
     correction_status=PurchaseStatus.RETURNED, return_details=review_views.purchase_return_details,
 )
 

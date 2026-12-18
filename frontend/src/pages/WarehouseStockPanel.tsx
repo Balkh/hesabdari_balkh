@@ -18,15 +18,17 @@ const readError = (error: unknown): ReadError => error instanceof ApiRequestErro
 const initialStock: StockQuery = { page: 1, q: "", balance: "all" };
 const initialMovements: MovementQuery = { page: 1, date_from: "", date_to: "", movement_type: "" };
 
-export function WarehouseStockPanel({ warehouseId, language }: { warehouseId: number; language: Language }) {
+export function WarehouseStockPanel({ warehouseId, language, refreshVersion }: {
+  warehouseId: number; language: Language; refreshVersion: number;
+}) {
   const [open, setOpen] = useState(false);
   return <details className="warehouse-stock-panel" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>{warehouseStockLabels[language].stock}</summary>
-    {open && <StockList warehouseId={warehouseId} language={language} />}
+    {open && <StockList warehouseId={warehouseId} language={language} refreshVersion={refreshVersion} />}
   </details>;
 }
 
-function StockList({ warehouseId, language }: { warehouseId: number; language: Language }) {
+function StockList({ warehouseId, language, refreshVersion }: { warehouseId: number; language: Language; refreshVersion: number }) {
   const d = warehouseStockLabels[language], t = translations[language];
   const [query, setQuery] = useState(initialStock);
   const [result, setResult] = useState<StockPage | ReadError | null>(null);
@@ -44,7 +46,7 @@ function StockList({ warehouseId, language }: { warehouseId: number; language: L
       if (!controller.signal.aborted) setResult(readError(error));
     });
     return () => controller.abort();
-  }, [warehouseId, query]);
+  }, [warehouseId, query, refreshVersion]);
 
   function load(next: StockQuery) {
     setResult(null);
@@ -100,7 +102,7 @@ function StockList({ warehouseId, language }: { warehouseId: number; language: L
               </div>
             </div>
             {selected?.product_id === row.product_id && <MovementHistory warehouseId={warehouseId} productId={row.product_id}
-              language={language} />}
+              language={language} refreshVersion={refreshVersion} />}
             {transfer?.product_id === row.product_id && <WarehouseTransferForm warehouseId={warehouseId} item={row}
               language={language} busy={busy} onBusy={setBusy} onCancel={() => load({ ...query })}
               onSaved={reference => { setReceipt(reference); load({ ...query }); }} />}
@@ -112,7 +114,9 @@ function StockList({ warehouseId, language }: { warehouseId: number; language: L
   </div>;
 }
 
-function MovementHistory({ warehouseId, productId, language }: { warehouseId: number; productId: number; language: Language }) {
+function MovementHistory({ warehouseId, productId, language, refreshVersion }: {
+  warehouseId: number; productId: number; language: Language; refreshVersion: number;
+}) {
   const d = warehouseStockLabels[language], t = translations[language];
   const [query, setQuery] = useState(initialMovements);
   const [result, setResult] = useState<MovementPage | ReadError | null>(null);
@@ -130,7 +134,7 @@ function MovementHistory({ warehouseId, productId, language }: { warehouseId: nu
       if (!controller.signal.aborted) setResult(readError(error));
     });
     return () => controller.abort();
-  }, [warehouseId, productId, query]);
+  }, [warehouseId, productId, query, refreshVersion]);
 
   function load(next: MovementQuery) {
     setResult(null);

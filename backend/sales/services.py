@@ -495,7 +495,7 @@ def _finalize_sale(*, sale, user, allocations, approval=None, idempotency_key=No
     """
     actor = _actor(user)
     with transaction.atomic():
-        sale = Sale.objects.select_for_update().select_related("customer", "currency").get(pk=getattr(sale, "pk", sale))
+        sale = Sale.objects.select_for_update().get(pk=getattr(sale, "pk", sale))
         if approval is None:
             if sale.status == SaleStatus.FINALIZED:
                 return sale
@@ -504,6 +504,20 @@ def _finalize_sale(*, sale, user, allocations, approval=None, idempotency_key=No
         elif (sale.status != SaleStatus.APPROVED or sale.pk != approval.sale_id
               or sale.submitted_version != approval.version):
             raise SaleReviewConflict("The approval or sale version changed.")
+        # Receipts and loss finalization lock their lots before the currency
+        # and journal writer. Take the same order, including multi-lot sales.
+        from goods_in_transit.models import GoodsInTransitLot, TransitLotStatus, has_unvalued_transit_loss
+        transit_lines = list(
+            SaleLine.objects.select_for_update().filter(
+                sale_id=sale.pk, transit_lot__isnull=False
+            ).order_by("id")
+        )
+        locked_lots = {
+            lot.pk: lot for lot in GoodsInTransitLot.objects.select_for_update().filter(
+                pk__in={line.transit_lot_id for line in transit_lines}
+            ).order_by("pk")
+        }
+        sale = Sale.objects.select_for_update().select_related("customer", "currency").get(pk=sale.pk)
         before = _sale_audit_snapshot(sale)
         assert_posting_date_open(sale.sale_date)
         revenue = Account.objects.get(code=REVENUE_ACCOUNTS[sale.channel])
@@ -521,15 +535,9 @@ def _finalize_sale(*, sale, user, allocations, approval=None, idempotency_key=No
         if sale.payment_mode == PaymentMode.CREDIT:
             attribute_journal_line(journal.lines.get(account__code=RECEIVABLE_ACCOUNT), party=sale.customer, user=actor)
 
-        from goods_in_transit.models import GoodsInTransitLot, TransitLotStatus, has_unvalued_transit_loss
-        transit_lines = list(
-            SaleLine.objects.select_for_update().filter(
-                sale_id=sale.pk, transit_lot__isnull=False
-            ).order_by("id")
-        )
         from .models import TransitSaleAllocation
         for line in transit_lines:
-            lot = GoodsInTransitLot.objects.select_for_update(of=("self",)).get(pk=line.transit_lot_id)
+            lot = locked_lots[line.transit_lot_id]
             if lot.status != TransitLotStatus.OPEN:
                 raise SalesValidationError("Transit lot is not open.")
             if has_unvalued_transit_loss(lot.pk):
@@ -543,7 +551,11 @@ def _finalize_sale(*, sale, user, allocations, approval=None, idempotency_key=No
                 raise SalesValidationError("Sale exceeds remaining Transit quantity.")
             if line.product_id != lot.product_id:
                 raise SalesValidationError("Transit lot product does not match SaleLine.")
-            cogs_value = quantize_half_up(Decimal(line.quantity) * lot.unit_cost, 2)
+            from goods_in_transit.valuation import allocate_transit_base_value
+            try:
+                cogs_value = allocate_transit_base_value(lot, line.quantity)
+            except ValueError as exc:
+                raise SalesValidationError(str(exc)) from exc
             cogs_journal = post_journal(
                 number=f"JE-TCOGS-{hashlib.sha256(f'{sale.pk}:{line.pk}'.encode()).hexdigest()[:20]}",
                 posting_date=sale.sale_date,

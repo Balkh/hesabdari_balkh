@@ -220,6 +220,7 @@ class OperationSpecValidationTests(SimpleTestCase):
             "inventory.movement.warehouse.transfer_detail",
             "inventory.movement.warehouse.transit_lots",
             "inventory.movement.warehouse.transit_receipts",
+            "inventory.movement.warehouse.transit_receive",
             "products.product.collection.list",
             "products.product.collection.create",
             "products.product.object.retrieve",

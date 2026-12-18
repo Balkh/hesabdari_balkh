@@ -104,7 +104,7 @@ class ProductWarehouseApiTests(TestCase):
         self.assertEqual(row, {
             "id": lot.pk, "status": "OPEN", "ownership_date": day, "original_quantity": 8, "remaining_quantity": 1,
             "received_here": 3, "code": product.code, "name": product.name, "name_fa": product.name_fa,
-            "unit": self.unit.name, "unit_fa": self.unit.name_fa,
+            "unit": self.unit.name, "unit_fa": self.unit.name_fa, "can_receive": True,
         })
         self.assertEqual(client.get(first_url, {"status": "CLOSED"}).data["count"], 0)
         self.assertEqual(client.get(first_url, {"q": supplier.name}).data["count"], 0)
@@ -123,7 +123,10 @@ class ProductWarehouseApiTests(TestCase):
         self.assertEqual(client.get(receipt_url).data["results"], [{
             "id": receive.pk, "receipt_date": day, "quantity": 3, "company_quantity": 1, "customer_custody_quantity": 2,
         }])
-        receive_transit(lot=lot, quantity=2, receipt_date=day, user=keeper, idempotency_key="tr-final")
+        receive_final = client.post(receipt_url, {"quantity": 2, "receipt_date": day.isoformat()}, format="json",
+                                    HTTP_IDEMPOTENCY_KEY="tr-final")
+        self.assertEqual(receive_final.status_code, 201, receive_final.data)
+        self.assertEqual((receive_final.data["company_quantity"], receive_final.data["customer_custody_quantity"]), (0, 2))
         close_period(period, user=keeper, reason="Test historical receipt access")
         before = self.financial_counts()
         self.assertEqual(client.get(second_url).data["count"], 0)

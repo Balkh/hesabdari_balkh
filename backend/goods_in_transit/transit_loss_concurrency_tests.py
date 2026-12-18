@@ -143,3 +143,44 @@ class TransitLossConcurrentPostingTests(AuditTriggerAwareTransactionTestCase):
         for thread in threads:
             thread.join(timeout=60)
         self.assertEqual(sorted(kind for kind, _ in results), ["ok", "ok"])
+
+    def test_sale_waits_for_loss_without_holding_the_currency_or_journal_writer(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from django.db import connections, transaction
+        from sales.models import PaymentMode, SalesChannel
+        from sales.services import SalesValidationError, create_sale, finalize_sale
+
+        customer = create_party(name="Transit Customer", is_customer=True, user=self.user)
+        sale = create_sale(
+            customer=customer, sale_date=date(2026, 2, 4), currency=self.afn,
+            channel=SalesChannel.WHOLESALE, payment_mode=PaymentMode.CREDIT,
+            lines=[{"product": self.product, "unit": self.product.primary_uom,
+                    "quantity": 2, "unit_price": "150", "transit_lot": self.lot}],
+            user=self.user,
+        )
+        waiting = threading.Event()
+
+        def observe_lock(execute, sql, params, many, context):
+            if GoodsInTransitLot._meta.db_table in sql and "FOR UPDATE" in sql:
+                waiting.set()
+            return execute(sql, params, many, context)
+
+        def sell():
+            try:
+                with connection.execute_wrapper(observe_lock):
+                    finalize_sale(sale=sale, user=self.user)
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with transaction.atomic():
+                GoodsInTransitLot.objects.select_for_update().get(pk=self.lot.pk)
+                attempt = pool.submit(sell)
+                self.assertTrue(waiting.wait(timeout=10))
+                record_transit_loss(lot=self.lot, quantity=2, loss_date=date(2026, 2, 4),
+                                    reason="Confirmed loss", idempotency_key="loss-sale", user=self.user)
+            with self.assertRaisesRegex(SalesValidationError, "not open"):
+                attempt.result(timeout=15)
+        self.assertFalse(self.lot.sale_allocations.exists())
+        self.assertFalse(JournalEntry.objects.filter(source_type="SALE", source_id=sale.document_number).exists())
+        self.assertEqual(TransitLossEvent.objects.get().valuation_status, "POSTED")

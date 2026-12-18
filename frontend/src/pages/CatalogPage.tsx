@@ -74,6 +74,7 @@ export function CatalogPage({ resource, language, onDenied }: { resource: Catalo
   const [list, setList] = useState<Load>({ state: "loading" });
   const [panel, setPanel] = useState<Panel>({ type: "none" });
   const [version, setVersion] = useState(0);
+  const [stockVersion, setStockVersion] = useState(0);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
   const listRequest = useRef<AbortController | null>(null);
@@ -190,8 +191,9 @@ export function CatalogPage({ resource, language, onDenied }: { resource: Catalo
           {row.can_set_active && <Button variant={row.is_active ? "danger" : "secondary"} onClick={() => { setNotice(null); setPanel({ type: "status", row, reason: "" }); }}>{row.is_active ? t.deactivate : t.activate}</Button>}
         </div>}
         {resource === "warehouses" && row.can_view_stock && <>
-          <WarehouseStockPanel key={`stock-${row.id}`} warehouseId={row.id} language={language} />
-          <WarehouseTransitPanel key={`transit-${row.id}`} warehouseId={row.id} language={language} />
+          <WarehouseStockPanel key={`stock-${row.id}`} warehouseId={row.id} language={language} refreshVersion={stockVersion} />
+          <WarehouseTransitPanel key={`transit-${row.id}`} warehouseId={row.id} language={language}
+            onStockReceived={() => setStockVersion(current => current + 1)} />
         </>}
         {resource === "warehouses" && row.can_issue_sale_checks &&
           <WarehouseCheckQueue key={`issue-${row.id}`} warehouseId={row.id} language={language} />}

@@ -6,7 +6,7 @@ import hashlib
 from django.db import transaction
 
 from accounting.models import Account
-from accounting.services import post_journal
+from accounting.services import _as_date, post_journal
 from core.idempotency import DuplicateOperationError, idempotent_operation
 from core.models import IdempotencyRecord
 from core.money import quantize_half_up
@@ -18,11 +18,16 @@ from security.services import record_audit_event
 from customer_custody.models import CustomerCustodyEvent, CustomerOwnershipEntitlement, CustodyEventType
 from customer_custody.services import place_customer_custody
 
+from .valuation import allocate_transit_base_value, transit_base_evidence, validate_custody_arrival
 from .models import GoodsInTransitLot, TransitCustomerCustody, TransitDestinationTransfer, TransitLotStatus, TransitReceipt, TransitLossEvent, TransitPurchaseCompletion, has_unvalued_transit_loss
 
 
 class TransitValidationError(ValueError):
     """Deterministic Goods in Transit rejection."""
+
+
+class TransitDestinationChanged(RuntimeError):
+    """The requested warehouse is no longer the lot's receiving destination."""
 
 
 TRANSIT_ACCOUNT = "1430"
@@ -121,6 +126,10 @@ def _receive_transit_legacy(*, lot, quantity, receipt_date, user=None,
                 warehouse_account = resolve_warehouse_account(warehouse)
                 base_before = lot.remaining_quantity
                 movement_reference = f"TRANSIT:{lot.purchase.document_number}:LOT:{lot.pk}:RECEIPT:{idempotency_key}"
+                try:
+                    amount = allocate_transit_base_value(lot, quantity)
+                except ValueError as exc:
+                    raise TransitValidationError(str(exc)) from exc
                 movement = receive_stock(
                     product=lot.product, warehouse=warehouse, quantity=quantity,
                     unit_cost=lot.unit_cost, currency=lot.currency,
@@ -132,7 +141,6 @@ def _receive_transit_legacy(*, lot, quantity, receipt_date, user=None,
                 )
                 from sales.services import resolve_negative_obligations
                 resolve_negative_obligations(receipt_movement=movement)
-                amount = quantize_half_up(lot.unit_cost * quantity, 2)
                 entry = post_journal(
                     number=f"JE-TR-{lot.pk}-{hashlib.sha256(idempotency_key.encode()).hexdigest()[:12]}",
                     posting_date=receipt_date,
@@ -224,19 +232,59 @@ def transfer_transit_destination(*, lot, warehouse, quantity, transfer_date, use
             return row
 
 
+def pending_transit_custody(lot):
+    """Sold units still to arrive, by sale line. Caller holds the lot lock."""
+    from django.db.models import Sum
+
+    allocations = list(lot.sale_allocations.order_by("id"))
+    if not allocations:
+        return []
+    sale_line_ids = [a.sale_line_id for a in allocations]
+    # Legacy rows remain readable for historical receipts, while all new
+    # receipts write to the unified customer-custody event ledger only.
+    # Track cumulative physical receipts, not current custody balance.
+    # Releasing customer goods does not return them to Transit. Include legacy
+    # receipt rows, but exclude their bridge events to avoid double counting.
+    custody_by_line = {
+        row["sale_line_id"]: int(row["total"] or 0)
+        for row in TransitCustomerCustody.objects.filter(
+            sale_line_id__in=sale_line_ids
+        ).values("sale_line_id").annotate(total=Sum("quantity"))
+    }
+    for row in CustomerCustodyEvent.objects.filter(
+        entitlement__sale_line_id__in=sale_line_ids,
+        event_type=CustodyEventType.PLACED,
+        reference__startswith="TRANSIT:",
+    ).exclude(
+        idempotency_key__startswith="legacy-transit-custody:"
+    ).values("entitlement__sale_line_id").annotate(total=Sum("quantity")):
+        line_id = row["entitlement__sale_line_id"]
+        custody_by_line[line_id] = custody_by_line.get(line_id, 0) + int(row["total"] or 0)
+    return [
+        (row.sale_line_id, row.quantity - custody_by_line.get(row.sale_line_id, 0))
+        for row in allocations if row.quantity > custody_by_line.get(row.sale_line_id, 0)
+    ]
+
+
 @transaction.atomic
-def _receive_transit_core(*, lot, quantity, receipt_date, user=None, idempotency_key=None):
+def _receive_transit_core(*, lot, quantity, receipt_date, user=None, idempotency_key=None, expected_warehouse_id=None):
     actor = _actor(user)
     if not isinstance(quantity, int) or isinstance(quantity, bool) or quantity <= 0:
         raise TransitValidationError("Receipt quantity must be a positive integer.")
     if not isinstance(idempotency_key, str) or not idempotency_key:
         raise TransitValidationError("A valid idempotency key is required.")
-    from django.db.models import Sum
-    from sales.models import TransitSaleAllocation
     lot_id = getattr(lot, "pk", lot)
     with idempotent_operation(key=idempotency_key, operation=TRANSIT_RECEIPT_OPERATION) as record:
         with transaction.atomic():
-            lot = GoodsInTransitLot.objects.select_for_update().select_related("purchase", "product", "currency", "destination_warehouse").get(pk=lot_id)
+            # The invoice number is immutable. Locking the joined purchase
+            # after its lot would invert the supplier-return lock order.
+            lot = GoodsInTransitLot.objects.select_for_update(
+                of=("self", "product", "currency", "destination_warehouse"),
+            ).select_related("purchase", "product", "currency", "destination_warehouse").get(pk=lot_id)
+            if expected_warehouse_id is not None and lot.destination_warehouse_id != expected_warehouse_id:
+                raise TransitDestinationChanged("The transit lot destination changed.")
+            if not lot.destination_warehouse.is_active or receipt_date < lot.ownership_date:
+                raise TransitValidationError("Choose an active destination and a receipt date on or after ownership.")
             if lot.status != TransitLotStatus.OPEN:
                 raise TransitValidationError("Transit lot is not open.")
             if has_unvalued_transit_loss(lot.pk):
@@ -245,35 +293,8 @@ def _receive_transit_core(*, lot, quantity, receipt_date, user=None, idempotency
                     "a posted purchase-wide loss valuation replay."
                 )
             assert_posting_date_open(receipt_date)
-            allocations = list(TransitSaleAllocation.objects.select_related("sale_line__sale__customer").filter(transit_lot=lot).order_by("id"))
-            sale_line_ids = [a.sale_line_id for a in allocations]
-            # Legacy rows remain readable for historical receipts, while all new
-            # receipts write to the unified customer-custody event ledger only.
-            # Track cumulative physical receipts, not current custody balance.
-            # Releasing customer goods does not return them to Transit. Include legacy
-            # receipt rows, but exclude their bridge events to avoid double counting.
-            custody_by_line = {
-                row["sale_line_id"]: int(row["total"] or 0)
-                for row in TransitCustomerCustody.objects.filter(
-                    sale_line_id__in=sale_line_ids
-                ).values("sale_line_id").annotate(total=Sum("quantity"))
-            }
-            receipt_totals = {}
-            for row in CustomerCustodyEvent.objects.filter(
-                entitlement__sale_line_id__in=sale_line_ids,
-                event_type=CustodyEventType.PLACED,
-                reference__startswith="TRANSIT:",
-            ).exclude(
-                idempotency_key__startswith="legacy-transit-custody:"
-            ).values("entitlement__sale_line_id").annotate(total=Sum("quantity")):
-                line_id = row["entitlement__sale_line_id"]
-                receipt_totals[line_id] = int(row["total"] or 0)
-            for line_id, total in receipt_totals.items():
-                custody_by_line[line_id] = custody_by_line.get(line_id, 0) + total
-            outstanding = sum(
-                max(0, allocation.quantity - custody_by_line.get(allocation.sale_line_id, 0))
-                for allocation in allocations
-            )
+            pending = pending_transit_custody(lot)
+            outstanding = sum(units for _, units in pending)
             company_qty = min(quantity, lot.remaining_quantity)
             custody_qty = quantity - company_qty
             if custody_qty > outstanding:
@@ -283,11 +304,35 @@ def _receive_transit_core(*, lot, quantity, receipt_date, user=None, idempotency
             entry = None
             reference = f"TRANSIT:{lot.purchase.document_number}:LOT:{lot.pk}:RECEIPT:{idempotency_key}"
             if company_qty:
+                try:
+                    amount = allocate_transit_base_value(lot, company_qty)
+                except ValueError as exc:
+                    raise TransitValidationError(str(exc)) from exc
                 movement = receive_stock(product=lot.product, warehouse=warehouse, quantity=company_qty, unit_cost=lot.unit_cost, currency=lot.currency, rate=lot.rate, rate_date=lot.rate_date, movement_date=receipt_date, reference=reference, description=f"Goods in Transit receipt for {lot.purchase.document_number}", user=actor, party=lot.supplier, idempotency_key=f"{idempotency_key}:movement")
                 from sales.services import resolve_negative_obligations
                 resolve_negative_obligations(receipt_movement=movement)
-                amount = quantize_half_up(lot.unit_cost * company_qty, 2)
-                entry = post_journal(number=f"JE-TR-{lot.pk}-{hashlib.sha256(idempotency_key.encode()).hexdigest()[:12]}", posting_date=receipt_date, description=f"Goods in Transit receipt {lot.purchase.document_number}", lines=[{"account": resolve_warehouse_account(warehouse), "debit": amount, "reference": reference}, {"account": Account.objects.get(code=TRANSIT_ACCOUNT), "credit": amount, "reference": reference}], source_type="GOODS_IN_TRANSIT_RECEIPT", source_id=reference, currency=lot.currency, rate=lot.rate, rate_date=lot.rate_date, created_by=actor, idempotency_key=f"{idempotency_key}:journal")
+                key_digest = hashlib.sha256(idempotency_key.encode()).hexdigest()
+                source_id = reference
+                if len(source_id) > 80:
+                    source_id = f"TRANSIT:LOT:{lot.pk}:RECEIPT:{key_digest[:32]}"
+                entry = post_journal(
+                    number=f"JE-TR-{lot.pk}-{key_digest[:12]}", posting_date=receipt_date,
+                    description=f"Goods in Transit receipt {lot.purchase.document_number}",
+                    lines=[
+                        {"account": resolve_warehouse_account(warehouse), "debit": amount, "reference": reference},
+                        {"account": Account.objects.get(code=TRANSIT_ACCOUNT), "credit": amount, "reference": reference},
+                    ],
+                    source_type="GOODS_IN_TRANSIT_RECEIPT", source_id=source_id,
+                    currency=lot.currency, rate=lot.rate, rate_date=lot.rate_date, created_by=actor,
+                    idempotency_key=f"{idempotency_key}:journal",
+                )
+            else:
+                # A custody-only trip posts no inventory journal, but the
+                # ownership entitlement still depends on a live sale.
+                try:
+                    validate_custody_arrival(lot)
+                except ValueError as exc:
+                    raise TransitValidationError(str(exc)) from exc
             before = lot.remaining_quantity
             lot.remaining_quantity = before - company_qty
             outstanding_after_receipt = outstanding - custody_qty
@@ -299,12 +344,11 @@ def _receive_transit_core(*, lot, quantity, receipt_date, user=None, idempotency
             lot.save(allow_state_transition=True, update_fields={"remaining_quantity", "status"})
             receipt = TransitReceipt.objects.create(lot=lot, warehouse=warehouse, quantity=quantity, company_quantity=company_qty, customer_custody_quantity=custody_qty, receipt_date=receipt_date, stock_movement=movement, journal_entry=entry, idempotency_key=idempotency_key, created_by=actor)
             left = custody_qty
-            for allocation in allocations:
-                available = allocation.quantity - custody_by_line.get(allocation.sale_line_id, 0)
+            for sale_line_id, available in pending:
                 take = min(available, left)
                 if take:
                     entitlement = CustomerOwnershipEntitlement.objects.get(
-                        sale_line_id=allocation.sale_line_id
+                        sale_line_id=sale_line_id
                     )
                     place_customer_custody(
                         entitlement=entitlement,
@@ -315,7 +359,7 @@ def _receive_transit_core(*, lot, quantity, receipt_date, user=None, idempotency
                         user=actor,
                         idempotency_key=(
                             f"transit-receipt:{receipt.pk}:line:"
-                            f"{allocation.sale_line_id}:custody"
+                            f"{sale_line_id}:custody"
                         ),
                     )
                     left -= take
@@ -337,13 +381,24 @@ def _receive_transit_core(*, lot, quantity, receipt_date, user=None, idempotency
 
 
 @transaction.atomic
-def receive_transit(*, lot, quantity, receipt_date, user=None, idempotency_key=None):
+def receive_transit(*, lot, quantity, receipt_date, user=None, idempotency_key=None, expected_warehouse_id=None):
+    receipt_date = _as_date(receipt_date, "receipt_date")
     try:
-        return _receive_transit_core(lot=lot, quantity=quantity, receipt_date=receipt_date, user=user, idempotency_key=idempotency_key)
+        return _receive_transit_core(
+            lot=lot, quantity=quantity, receipt_date=receipt_date, user=user, idempotency_key=idempotency_key,
+            expected_warehouse_id=expected_warehouse_id,
+        )
     except DuplicateOperationError:
         record = IdempotencyRecord.objects.filter(key=idempotency_key).first()
-        if record is not None and (record.response_body or {}).get("receipt_id"):
-            return TransitReceipt.objects.get(pk=record.response_body["receipt_id"])
+        if (record is not None and record.operation == TRANSIT_RECEIPT_OPERATION
+                and (record.response_body or {}).get("receipt_id")):
+            receipt = TransitReceipt.objects.get(pk=record.response_body["receipt_id"])
+            if (receipt.lot_id != getattr(lot, "pk", lot) or receipt.quantity != quantity
+                    or receipt.receipt_date != receipt_date or receipt.created_by_id != getattr(user, "pk", None)):
+                raise TransitValidationError("This key was used for a different Transit receipt.")
+            if expected_warehouse_id is not None and receipt.warehouse_id != expected_warehouse_id:
+                raise TransitDestinationChanged("The receipt belongs to another warehouse.")
+            return receipt
         raise
 
 
@@ -364,7 +419,8 @@ def complete_transit_purchase(*, purchase, completion_date, reason, idempotency_
         locked_purchase = Purchase.objects.select_for_update().get(pk=purchase_id)
         existing = TransitPurchaseCompletion.objects.filter(purchase=locked_purchase).first()
         if existing:
-            if existing.idempotency_key == key and existing.completion_date == completion_date and existing.reason == reason.strip():
+            if (existing.idempotency_key == key and existing.completion_date == completion_date
+                    and existing.reason == reason.strip() and existing.completed_by_id == getattr(actor, "pk", None)):
                 return existing
             raise TransitValidationError("This transit purchase has already been marked complete.")
         if locked_purchase.status != PurchaseStatus.POSTED:
@@ -389,6 +445,10 @@ def complete_transit_purchase(*, purchase, completion_date, reason, idempotency_
                 raise TransitValidationError(
                     "Purchase cannot be completed: received, supplier-returned, and remaining company-owned transit quantities do not reconcile; sold goods still in transit must be physically received first."
                 )
+            try:
+                transit_base_evidence(lot, remaining_quantity=lot.remaining_quantity)
+            except ValueError as exc:
+                raise TransitValidationError(str(exc)) from exc
             if TransitLossEvent.objects.filter(lot=lot).exists():
                 raise TransitValidationError("Purchase completion must be confirmed before recording final transit loss.")
         completion = TransitPurchaseCompletion(
@@ -421,7 +481,13 @@ def record_transit_loss(*, lot, quantity, loss_date, reason, idempotency_key, us
 
     actor = _actor(user)
     lot_id = getattr(lot, "pk", lot)
-    locked_lot = GoodsInTransitLot.objects.select_for_update().get(pk=lot_id)
+    # Match completion and supplier claims: purchase first, then lots in
+    # stable order. A later sale can invalidate the original attestation.
+    from purchases.models import Purchase
+    purchase_id, lot_id = GoodsInTransitLot.objects.values_list("purchase_id", "pk").get(pk=lot_id)
+    Purchase.objects.select_for_update().get(pk=purchase_id)
+    lots = list(GoodsInTransitLot.objects.select_for_update().filter(purchase_id=purchase_id).order_by("pk"))
+    locked_lot = next(row for row in lots if row.pk == lot_id)
     if not isinstance(idempotency_key, str) or not idempotency_key.strip():
         raise TransitValidationError("A non-empty idempotency key is required.")
     idempotency_key = idempotency_key.strip()
@@ -443,12 +509,20 @@ def record_transit_loss(*, lot, quantity, loss_date, reason, idempotency_key, us
     existing = TransitLossEvent.objects.filter(idempotency_key=idempotency_key).first()
     if existing is not None:
         if (existing.lot_id != locked_lot.pk or existing.quantity != quantity
-                or existing.loss_date != loss_date or existing.reason != reason):
+                or existing.loss_date != loss_date or existing.reason != reason
+                or existing.created_by_id != getattr(actor, "pk", None)):
             raise TransitValidationError("Idempotency key was already used for different loss evidence.")
         return existing
 
-    if not TransitPurchaseCompletion.objects.filter(purchase_id=locked_lot.purchase_id).exists():
+    completion = TransitPurchaseCompletion.objects.filter(purchase_id=purchase_id).first()
+    if completion is None:
         raise TransitValidationError("Transit loss is blocked until the whole purchase is marked complete after all goods arrive.")
+    if completion.completion_date > loss_date or TransitReceipt.objects.filter(
+        lot__purchase_id=purchase_id, receipt_date__gt=loss_date
+    ).exists():
+        raise TransitValidationError("Transit loss cannot precede purchase completion or a physical receipt.")
+    if any(pending_transit_custody(row) for row in lots):
+        raise TransitValidationError("Sold Transit goods must be physically received before final loss.")
     # A genuine retry of an already-recorded event is safe even if the fiscal
     # period has since closed; only a new posting must pass the open-period gate.
     assert_posting_date_open(loss_date)

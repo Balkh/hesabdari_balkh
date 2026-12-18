@@ -236,6 +236,13 @@ def _post_entitlement_journal(*, sale, customer, amount, posting_day, reference,
     return entry, receivable_amount, credit_amount
 
 
+def _locked_transit_allocation(line):
+    # Match the lot-before-stock order used by freight and loss posting.
+    return TransitSaleAllocation.objects.select_for_update(of=("transit_lot", "cogs_journal")).select_related(
+        "transit_lot", "cogs_journal"
+    ).filter(sale_line=line).first()
+
+
 def create_sales_return(*, sale_line, warehouse, quantity, return_date,
                         reason, user=None, document_number=None,
                         idempotency_key=None, acknowledge_negative=False):
@@ -250,7 +257,7 @@ def create_sales_return(*, sale_line, warehouse, quantity, return_date,
 
     with transaction.atomic():
         warehouse = resolve_warehouse(warehouse)
-        line = sale_line.__class__.objects.select_for_update().select_related(
+        line = sale_line.__class__.objects.select_for_update(of=("self", "sale")).select_related(
             "sale", "product", "unit", "sale__customer", "sale__currency"
         ).get(pk=getattr(sale_line, "pk", sale_line))
         sale = line.sale
@@ -273,15 +280,15 @@ def create_sales_return(*, sale_line, warehouse, quantity, return_date,
                     raise ReturnValidationError("This idempotency key was used for a different return")
                 return existing
 
+        allocation = _locked_transit_allocation(line)
+        if line.transit_lot_id and allocation is None:
+            raise ReturnValidationError("Missing the original Transit allocation")
         amount = _returned_entitlement_amount(line, quantity)
         if document_number is None:
             document_number = next_document_number("SR", _jalali_year(day))
         if SalesReturn.objects.filter(document_number=document_number).exists():
             raise ReturnValidationError("Sales return document number already exists")
 
-        allocation = TransitSaleAllocation.objects.select_related(
-            "transit_lot"
-        ).filter(sale_line=line).first()
         released_by_warehouse = allocation is not None or line.warehouse_checks.filter(requires_handover=True).exists()
         released_remaining = _remaining_released_quantity(line, warehouse=warehouse if released_by_warehouse else None)
         if quantity > released_remaining:
@@ -307,7 +314,12 @@ def create_sales_return(*, sale_line, warehouse, quantity, return_date,
                 raise ReturnValidationError(
                     "Transit goods can only be returned to a warehouse from which they were physically released"
                 )
+            from goods_in_transit.valuation import transit_return_cost_afn
             lot = allocation.transit_lot
+            try:
+                cogs_value = transit_return_cost_afn(allocation, quantity)
+            except ValueError as exc:
+                raise ReturnValidationError(str(exc)) from exc
             return_movement = transit_sales_return(
                 product=line.product, warehouse=warehouse, customer=sale.customer,
                 quantity=quantity, unit_cost=allocation.unit_cost,
@@ -316,9 +328,6 @@ def create_sales_return(*, sale_line, warehouse, quantity, return_date,
                 description=reason, user=actor,
                 idempotency_key=_child_idempotency_key("transit-sales-return-stock", idempotency_key)
                 if idempotency_key else None,
-            )
-            cogs_value = quantize_half_up(
-                return_movement.unit_cost_afn * Decimal(quantity), 2
             )
         else:
             # Ordinary stock sales remain tied to the original SALES_ISSUE
@@ -384,7 +393,6 @@ def create_sales_return(*, sale_line, warehouse, quantity, return_date,
             raise ReturnValidationError("No base currency is configured")
         inventory_account = resolve_warehouse_account(warehouse)
         cogs_account = _usable("5100")
-        cogs_value = quantize_half_up(return_movement.unit_cost_afn * Decimal(quantity), 2)
         cogs_entry = post_journal(
             number=next_document_number("JE", _jalali_year(day)),
             posting_date=day,
@@ -688,8 +696,8 @@ def reverse_sales_return(sales_return, *, reversal_date, reason, user=None,
         raise ReturnValidationError("A valid idempotency key is required")
 
     with transaction.atomic():
-        ret = SalesReturn.objects.select_for_update(of=("self",)).select_related(
-            "sale__customer", "inventory_return", "return_movement",
+        ret = SalesReturn.objects.select_for_update(of=("self", "sale_line", "sale")).select_related(
+            "sale_line", "sale__customer", "inventory_return", "return_movement",
             "entitlement_journal", "cogs_journal"
         ).get(pk=getattr(sales_return, "pk", sales_return))
         existing = None
@@ -713,9 +721,7 @@ def reverse_sales_return(sales_return, *, reversal_date, reason, user=None,
         if ret.status != SalesReturnStatus.POSTED:
             raise ReturnValidationError("Only a posted Sales Return can be reversed")
         if ret.inventory_return_id is None:
-            allocation = TransitSaleAllocation.objects.select_related("transit_lot").filter(
-                sale_line=ret.sale_line
-            ).first()
+            allocation = _locked_transit_allocation(ret.sale_line)
             if allocation is not None:
                 from goods_in_transit.models import has_unvalued_transit_loss
                 if has_unvalued_transit_loss(allocation.transit_lot_id):
@@ -751,10 +757,16 @@ def reverse_sales_return(sales_return, *, reversal_date, reason, user=None,
                 idempotency_key=stock_key,
             )
         else:
+            if allocation is None:
+                raise ReturnValidationError("Missing the original Transit allocation")
             movement = reverse_transit_sales_return_stock(
                 return_movement=ret.return_movement,
                 movement_date=day, reference=document_number,
                 description=reason, user=actor, idempotency_key=stock_key,
+            )
+            from purchases.landed_cost_posting import reverse_transit_return_layers
+            reverse_transit_return_layers(
+                lot=allocation.transit_lot, sales_return=ret, movement=movement, user=actor,
             )
         entitlement_reversal = reverse_journal(
             ret.entitlement_journal, reason, actor
