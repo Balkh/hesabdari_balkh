@@ -128,7 +128,7 @@ def _reprice_stock(lot, document, post, baseline, revised, returned_shares, rece
             receipt_changes[transfers[pk].pk] = delta
             post("TRANSFER", movement, resolve_warehouse_account(transfers[pk].warehouse), source, delta)
         elif kind == MovementType.SALES_ISSUE:
-            costs._issue_adjustment_type(movement, allow_allocation=True)
+            costs._issue_adjustment_type(movement)
             post("ISSUE", movement, cogs, source, delta)
         elif kind == MovementType.PURCHASE_RETURN:
             # A different purchase may share this AVCO. Its own claim must
