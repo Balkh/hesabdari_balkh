@@ -10,6 +10,7 @@ import hashlib
 from collections import defaultdict
 from decimal import Decimal
 from functools import partial
+from itertools import groupby
 
 from django.db import transaction
 from django.db.models import Q, Sum
@@ -216,6 +217,8 @@ def _extra_cost_map(lines, allocations, *, lock=True, denominator_by_line_id=Non
             denominator = Decimal(denominator_by_line_id[line_id])
         else:
             denominator = Decimal(_good_quantity_for_line(line))
+        if allocated_afn and denominator <= 0:
+            raise LandedCostPostingError("Cannot allocate freight without surviving units.")
         delta_per_unit = _q4(allocated_afn / denominator) if allocated_afn else Decimal("0")
         lot_for_loss = GoodsInTransitLot.objects.filter(purchase_line_id=line_id).first()
         if lot_for_loss is not None and line_id not in extra_delta_by_line_id:
@@ -418,6 +421,11 @@ def _post_adjustment(*, document, adjustment_type, reference, movement,
         if existing.amount_afn != value or existing.movement_id != getattr(movement, "pk", None):
             raise LandedCostPostingError("Existing valuation adjustment does not match the planned adjustment.")
         return existing
+    link = getattr(movement, "pk", reference)
+    if adjustment_type.startswith("CLAIM_"):
+        # Several claims and their reversals can reprice the same movement.
+        # Keep the complete event reference on the adjustment and its lines.
+        link = hashlib.sha256(fingerprint_ref.encode()).hexdigest()[:24]
     number = next_document_number("JE", _jalali_year(posting_day))
     entry = post_journal(
         number=number, posting_date=posting_day,
@@ -429,10 +437,10 @@ def _post_adjustment(*, document, adjustment_type, reference, movement,
              "description": f"Landed cost {document.document_number}"},
         ],
         source_type="LANDED_COST_VALUATION_ADJUSTMENT",
-        source_id=f"{document.document_number}:{adjustment_type}:{getattr(movement, 'pk', reference)}",
+        source_id=f"{document.document_number}:{adjustment_type}:{link}",
         currency=base, rate=Decimal("1.0000"), rate_date=posting_day,
         created_by=actor,
-        idempotency_key=f"landed-cost:{document.pk}:adjustment:{adjustment_type}:{getattr(movement, 'pk', reference)}",
+        idempotency_key=f"landed-cost:{document.pk}:adjustment:{adjustment_type}:{link}",
     )
     if party is not None:
         attribute_journal_line(
@@ -536,6 +544,42 @@ class _CostShares:
         return share
 
 
+def _net_credit(rows, code):
+    """Count both directions, verifying each linked two-leg AFN journal."""
+    lines = rows.order_by("pk", "journal_entry__lines__pk").values_list(
+        "pk", "amount_afn", "adjustment_type", "journal_entry__status", "journal_entry__afn_total",
+        "journal_entry__lines__account__code", "journal_entry__lines__debit", "journal_entry__lines__credit",
+    )
+    total = Decimal("0.00")
+    for _, entries in groupby(lines, key=lambda row: row[0]):
+        pair = list(entries)
+        _, amount, kind, status, afn = pair[0][:5]
+        legs = {row[5]: row[7] - row[6] for row in pair if row[5] is not None}
+        if (status != "POSTED" or afn != amount or len(pair) != 2 or len(legs) != 2
+                or abs(legs.get(code, 0)) != amount or sum(legs.values()) != 0
+                or (kind in ("TRANSIT_SALE", "CLAIM_SALE") and COGS_ACCOUNT not in legs)
+                or (not kind.startswith("CLAIM_") and legs[code] < 0)):
+            raise LandedCostPostingError("Inconsistent Transit adjustment journal evidence.")
+        total += legs[code]
+    if total < 0:
+        raise LandedCostPostingError("Transit cost corrections exceed the original release.")
+    return total
+
+
+def _sale_layer_amount(layer, line_id):
+    rows = layer.valuation_adjustments.filter(
+        Q(adjustment_type="TRANSIT_SALE", source_reference=f"TRANSIT-SALE:{line_id}")
+        | Q(adjustment_type="CLAIM_SALE", source_reference__startswith=f"SALE:{line_id}:")
+    )
+    return _net_credit(rows, TRANSIT_ACCOUNT)
+
+
+def _return_layers(layer, movement_ids):
+    return layer.valuation_adjustments.filter(
+        adjustment_type__in=("SALES_RETURN", "CLAIM_RETURN"), movement_id__in=movement_ids,
+    )
+
+
 class _TransitCostPool(_CostShares):
     """Release one cost allocation from 1430 in cents under the lot lock.
 
@@ -565,8 +609,11 @@ class _TransitCostPool(_CostShares):
             Q(adjustment_type="TRANSIT_RECEIPT", movement_id__in=movements)
             | Q(adjustment_type="TRANSIT_SALE", source_reference__in=sales)
             | Q(adjustment_type="NEGATIVE_COGS_OBLIGATION", source_reference__in=resolved)
-        ).filter(journal_entry__lines__account__code=TRANSIT_ACCOUNT)
-        return rows.aggregate(amount=Sum("journal_entry__lines__credit"))["amount"] or Decimal("0.00")
+            | Q(adjustment_type="CLAIM_RECEIPT", movement_id__in=movements)
+            | Q(adjustment_type="CLAIM_SALE", source_reference__contains=f":LOT:{lot.pk}:")
+            | Q(adjustment_type="CLAIM_NEGATIVE", source_reference__startswith=f"LOT:{lot.pk}:")
+        )
+        return _net_credit(rows, TRANSIT_ACCOUNT)
 
 
 def _issue_adjustment_type(movement, *, allow_allocation=False):
@@ -1197,19 +1244,9 @@ def post_transit_sales_return_landed_cost_adjustments(*, lot, sales_return, user
     used = prior.aggregate(units=Sum("quantity"))["units"] or 0
     created = []
     for layer, post in _active_transit_layers(lot):
-        sale = layer.valuation_adjustments.filter(
-            adjustment_type="TRANSIT_SALE", source_reference=f"TRANSIT-SALE:{sales_return.sale_line_id}",
-        ).select_related("journal_entry").first()
-        if sale is None:
-            # A rounded zero share deliberately has no journal.
-            continue
-        if (sale.journal_entry.status != "POSTED" or sale.journal_entry.afn_total != sale.amount_afn
-                or not sale.journal_entry.lines.filter(account__code=COGS_ACCOUNT, debit=sale.amount_afn).exists()):
-            raise LandedCostPostingError("Transit sale adjustment has inconsistent journal evidence.")
-        restored = layer.valuation_adjustments.filter(
-            adjustment_type="SALES_RETURN", movement_id__in=prior.values("return_movement_id"),
-        ).aggregate(total=Sum("amount_afn"))["total"] or Decimal("0.00")
-        pool = _CostShares(sale.amount_afn, sales_return.sale_line.quantity, used=used, released=restored)
+        sale_amount = _sale_layer_amount(layer, sales_return.sale_line_id)
+        restored = _net_credit(_return_layers(layer, prior.values("return_movement_id")), COGS_ACCOUNT)
+        pool = _CostShares(sale_amount, sales_return.sale_line.quantity, used=used, released=restored)
         amount = pool.take(sales_return.quantity)
         if amount:
             created.append(post(
@@ -1229,22 +1266,20 @@ def reverse_transit_return_layers(*, lot, sales_return, movement, user):
     An account mapping may have changed since the original journal.
     """
     for layer, post in _active_transit_layers(lot):
-        original = layer.valuation_adjustments.filter(
-            adjustment_type="SALES_RETURN", movement_id=sales_return.return_movement_id,
-        ).select_related("journal_entry").first()
-        if original is None:
+        rows = _return_layers(layer, [sales_return.return_movement_id])
+        amount = _net_credit(rows, COGS_ACCOUNT)
+        if not amount:
             continue
-        journal = original.journal_entry
-        lines = list(journal.lines.select_related("account").order_by("-debit"))
-        if (journal.status != "POSTED" or len(lines) != 2
-                or lines[0].debit != original.amount_afn or lines[1].credit != original.amount_afn
-                or lines[1].account.code != COGS_ACCOUNT):
-            raise LandedCostPostingError("Transit return adjustment has inconsistent journal evidence.")
+        accounts = Account.objects.filter(
+            pk__in=rows.values("journal_entry__lines__account_id")
+        ).exclude(code=COGS_ACCOUNT)
+        if accounts.count() != 1:
+            raise LandedCostPostingError("Transit return has ambiguous inventory account evidence.")
         post(
             adjustment_type="SALES_RETURN_REVERSAL",
             reference=movement.reference, movement=movement,
-            debit_account=lines[1].account, credit_account=lines[0].account,
-            amount=original.amount_afn, posting_day=movement.movement_date, actor=user,
+            debit_account=_account(COGS_ACCOUNT), credit_account=accounts.get(),
+            amount=amount, posting_day=movement.movement_date, actor=user,
         )
 
 

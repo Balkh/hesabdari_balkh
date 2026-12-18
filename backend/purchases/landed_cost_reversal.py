@@ -163,7 +163,9 @@ def reverse_landed_cost(*, cost_document, reversal_date, reason, user=None,
     if len(idempotency_key) > 128:
         raise LandedCostPostingError("Idempotency key must be at most 128 characters.")
 
-    document = LandedCostDocument.objects.select_for_update(of=("self",)).select_related(
+    # Serialize reversals while allowing a claim that already holds the
+    # product lock to commit its adjustment FK to this immutable document.
+    document = LandedCostDocument.objects.select_for_update(of=("self",), no_key=True).select_related(
         "currency", "payee", "journal_entry"
     ).get(pk=document_id)
 
@@ -187,6 +189,8 @@ def reverse_landed_cost(*, cost_document, reversal_date, reason, user=None,
         raise LandedCostPostingError("Reversal date cannot precede the landed-cost date.")
     assert_posting_date_open(reversal_date)
     _assert_no_later_activity(document=document)
+    if document.valuation_adjustments.filter(journal_entry__posting_date__gt=reversal_date).exists():
+        raise LandedCostPostingError("Reversal date cannot precede a landed-cost valuation adjustment.")
 
     source_reversal = _post_mirror(
         original=document.journal_entry,

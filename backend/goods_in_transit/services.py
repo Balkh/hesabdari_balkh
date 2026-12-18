@@ -276,7 +276,11 @@ def _receive_transit_core(*, lot, quantity, receipt_date, user=None, idempotency
     lot_id = getattr(lot, "pk", lot)
     with idempotent_operation(key=idempotency_key, operation=TRANSIT_RECEIPT_OPERATION) as record:
         with transaction.atomic():
-            lot = GoodsInTransitLot.objects.select_for_update().select_related("purchase", "product", "currency", "destination_warehouse").get(pk=lot_id)
+            # The invoice number is immutable. Locking the joined purchase
+            # after its lot would invert the supplier-return lock order.
+            lot = GoodsInTransitLot.objects.select_for_update(
+                of=("self", "product", "currency", "destination_warehouse"),
+            ).select_related("purchase", "product", "currency", "destination_warehouse").get(pk=lot_id)
             if expected_warehouse_id is not None and lot.destination_warehouse_id != expected_warehouse_id:
                 raise TransitDestinationChanged("The transit lot destination changed.")
             if not lot.destination_warehouse.is_active or receipt_date < lot.ownership_date:

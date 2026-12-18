@@ -729,6 +729,16 @@ def post_purchase_return(*, purchase, product, quantity, source_movement,
 
 
 
+def _reprice_transit_freight(lot, claim, actor):
+    from .landed_cost_posting import LandedCostPostingError
+    from .transit_claim_costs import reprice_transit_freight
+
+    try:
+        reprice_transit_freight(lot=lot, claim=claim, actor=actor)
+    except LandedCostPostingError as exc:
+        raise PurchaseValidationError(str(exc)) from exc
+
+
 @transaction.atomic
 def post_transit_purchase_return(*, purchase, transit_lot, quantity, return_date, reason, user=None, document_number=None, idempotency_key=None):
     """Return owned goods that are still in Transit; creates the same supplier claim as a warehouse return."""
@@ -749,10 +759,14 @@ def post_transit_purchase_return(*, purchase, transit_lot, quantity, return_date
     try:
         with idempotent_operation(key=idempotency_key, operation="purchase-return.transit.post") as idem:
             with transaction.atomic():
-                purchase = Purchase.objects.select_for_update().select_related("supplier", "warehouse", "currency").get(pk=purchase_id)
+                purchase = Purchase.objects.select_for_update(of=("self",)).select_related(
+                    "supplier", "warehouse", "currency"
+                ).get(pk=purchase_id)
                 if purchase.status != PurchaseStatus.POSTED:
                     raise PurchaseValidationError("Only a posted purchase can be returned.")
-                lot = GoodsInTransitLot.objects.select_for_update().select_related("product", "currency", "destination_warehouse").get(pk=lot_id)
+                lot = GoodsInTransitLot.objects.select_for_update(of=("self",)).select_related(
+                    "currency"
+                ).get(pk=lot_id)
                 if lot.purchase_id != purchase.pk or lot.status != TransitLotStatus.OPEN:
                     raise PurchaseValidationError("Transit lot does not belong to the posted purchase or is not open.")
                 if quantity > lot.remaining_quantity:
@@ -761,6 +775,8 @@ def post_transit_purchase_return(*, purchase, transit_lot, quantity, return_date
                     raise PurchaseValidationError("Return date cannot precede the purchase date.")
                 if lot.currency_id != purchase.currency_id:
                     raise PurchaseValidationError("Purchase return currency must match the purchase.")
+                # Serialize valuation before reserving journal numbers or writing audit rows.
+                Product.objects.select_for_update().get(pk=lot.product_id)
                 if document_number is None:
                     document_number = next_document_number("PRTN", _purchase_return_year(day))
                 if PurchaseReturn.objects.filter(document_number=document_number).exists():
@@ -799,6 +815,7 @@ def post_transit_purchase_return(*, purchase, transit_lot, quantity, return_date
                     return_date=day, quantity=quantity, amount=amount, journal_entry=journal,
                     status=PurchaseReturnStatus.POSTED, reason=reason.strip(), idempotency_key=idempotency_key, created_by=actor,
                 )
+                _reprice_transit_freight(lot, result, actor)
                 idem.response_body = {"purchase_return_id": result.pk, "fingerprint": fingerprint}
                 idem.save(update_fields=["response_body"])
                 record_audit_event(user=actor, action=AuditAction.CREATE, entity="PurchaseReturn", entity_id=result.pk, reference=document_number, previous_state=None,
@@ -831,7 +848,9 @@ def reverse_purchase_return(purchase_return, *, reason, user=None, idempotency_k
     try:
         with idempotent_operation(key=idempotency_key, operation=PURCHASE_RETURN_REVERSE_OPERATION) as idem:
             with transaction.atomic():
-                result = PurchaseReturn.objects.select_for_update().select_related(
+                purchase_id = PurchaseReturn.objects.values_list("purchase_id", flat=True).get(pk=return_id)
+                Purchase.objects.select_for_update().get(pk=purchase_id)
+                result = PurchaseReturn.objects.select_for_update(of=("self",)).select_related(
                     "purchase", "supplier", "currency", "journal_entry"
                 ).get(pk=return_id)
                 if result.status == PurchaseReturnStatus.REVERSED:
@@ -866,6 +885,7 @@ def reverse_purchase_return(purchase_return, *, reason, user=None, idempotency_k
                         raise PurchaseValidationError(
                             "Reverse the dependent Transit loss valuation before restoring supplier-returned goods."
                         )
+                    Product.objects.select_for_update().get(pk=lot.product_id)
                     lot.remaining_quantity += result.quantity
                     lot.status = TransitLotStatus.OPEN
                     lot.save(allow_state_transition=True, update_fields={"remaining_quantity", "status"})
@@ -878,6 +898,8 @@ def reverse_purchase_return(purchase_return, *, reason, user=None, idempotency_k
                 )
                 result.status = PurchaseReturnStatus.REVERSED
                 result.save(allow_reversal=True, update_fields=["status"])
+                if result.transit_lot_id:
+                    _reprice_transit_freight(lot, result, actor)
                 row = PurchaseReturnReversal.objects.create(
                     purchase_return=result, journal_entry=reversal,
                     stock_movement=restored, reason=reason.strip(),
